@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::SeekFrom,
     path::PathBuf,
-    sync::LazyLock,
+    sync::{LazyLock, atomic::Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -3267,7 +3267,15 @@ async fn start_re_render_job(
 /// A store failure mid-job fails the job with the reason recorded; failed
 /// jobs are terminal and the caller starts a new one, which is cheap for
 /// exactly the same reason.
+fn restore_replaced(state: &AppState, epoch: u64) -> bool {
+    state.restore_epoch.load(Ordering::Acquire) != epoch
+}
+
 async fn run_re_render_job(state: AppState, job_id: String) {
+    // A restore replaces the row set this job was selected from. Work that
+    // started before that must stop rather than write old job ids into the
+    // restored database.
+    let epoch = state.restore_epoch.load(Ordering::Acquire);
     let now = match crate::unix_now() {
         Ok(now) => now,
         Err(error) => {
@@ -3275,7 +3283,14 @@ async fn run_re_render_job(state: AppState, job_id: String) {
             return;
         }
     };
-    match state.store.mark_re_render_job_running(&job_id, now).await {
+    let claim_gate = state.restore_gate.read().await;
+    if restore_replaced(&state, epoch) {
+        tracing::info!(job = %job_id, "dropping a re-render job replaced by a restore");
+        return;
+    }
+    let claimed = state.store.mark_re_render_job_running(&job_id, now).await;
+    drop(claim_gate);
+    match claimed {
         // Already terminal (finished, or pruned): never run it twice.
         Ok(0) => {
             tracing::debug!(job = %job_id, "re-render job is not runnable; not starting it");
@@ -3288,7 +3303,17 @@ async fn run_re_render_job(state: AppState, job_id: String) {
         }
     }
 
-    let items = match state.store.re_render_job(&job_id).await {
+    if restore_replaced(&state, epoch) {
+        tracing::info!(job = %job_id, "dropping a re-render job replaced by a restore");
+        return;
+    }
+    let items_gate = state.restore_gate.read().await;
+    if restore_replaced(&state, epoch) {
+        return;
+    }
+    let items = state.store.re_render_job(&job_id).await;
+    drop(items_gate);
+    let items = match items {
         Ok(Some((_, items))) => items,
         Ok(None) => {
             tracing::warn!(job = %job_id, "re-render job disappeared before it ran");
@@ -3299,6 +3324,7 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                 &state,
                 &job_id,
                 &format!("could not read job items: {error}"),
+                epoch,
             )
             .await;
             return;
@@ -3334,6 +3360,7 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                 &state,
                 &job_id,
                 &format!("job items are unreadable: {error}"),
+                epoch,
             )
             .await;
             return;
@@ -3348,15 +3375,27 @@ async fn run_re_render_job(state: AppState, job_id: String) {
             async move {
                 // A restore applying takes the write side of this gate, so a
                 // background conversion cannot be writing generation files
-                // while the asset directories are swapped.
+                // while the asset directories are swapped. The epoch check
+                // after acquiring it catches a restore that finished first.
                 let _gate = state.restore_gate.read().await;
+                if restore_replaced(&state, epoch) {
+                    return (position, id, None);
+                }
                 let outcome = re_encode_conditionally(&state, &id, expect_generation).await;
-                (position, id, outcome)
+                (position, id, Some(outcome))
             }
         })
         .buffer_unordered(concurrency);
 
     while let Some((position, id, outcome)) = stream.next().await {
+        if restore_replaced(&state, epoch) {
+            tracing::info!(job = %job_id, "stopping a re-render job replaced by a restore");
+            return;
+        }
+        let Some(outcome) = outcome else {
+            tracing::info!(job = %job_id, "stopping a re-render job replaced by a restore");
+            return;
+        };
         let (outcome, generation, code, message) = match outcome {
             Ok(ReEncodeOutcome::ReEncoded(response)) => {
                 tracing::info!(job = %job_id, asset = %id, generation = response.generation, "job item re-encoded");
@@ -3388,12 +3427,17 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                     &state,
                     &job_id,
                     &format!("cannot timestamp an item outcome: {error}"),
+                    epoch,
                 )
                 .await;
                 return;
             }
         };
-        if let Err(error) = state
+        let update_gate = state.restore_gate.read().await;
+        if restore_replaced(&state, epoch) {
+            return;
+        }
+        let updated = state
             .store
             .update_re_render_job_item(
                 &job_id,
@@ -3404,12 +3448,14 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                 code,
                 message.as_deref(),
             )
-            .await
-        {
+            .await;
+        drop(update_gate);
+        if let Err(error) = updated {
             fail_re_render_job(
                 &state,
                 &job_id,
                 &format!("could not record an item outcome: {error}"),
+                epoch,
             )
             .await;
             return;
@@ -3423,11 +3469,16 @@ async fn run_re_render_job(state: AppState, job_id: String) {
             return;
         }
     };
-    if let Err(error) = state
+    let finish_gate = state.restore_gate.read().await;
+    if restore_replaced(&state, epoch) {
+        return;
+    }
+    let finished = state
         .store
         .finish_re_render_job(&job_id, now, ReRenderJobState::Completed, None)
-        .await
-    {
+        .await;
+    drop(finish_gate);
+    if let Err(error) = finished {
         tracing::error!(job = %job_id, %error, "could not finish the re-render job");
         return;
     }
@@ -3437,7 +3488,11 @@ async fn run_re_render_job(state: AppState, job_id: String) {
 /// Record a job-level failure. Best effort by design: if even this cannot be
 /// written, the job simply stays `running`, and a restart re-claims it — the
 /// failure is loud in the log either way.
-async fn fail_re_render_job(state: &AppState, job_id: &str, message: &str) {
+async fn fail_re_render_job(state: &AppState, job_id: &str, message: &str, epoch: u64) {
+    let _gate = state.restore_gate.read().await;
+    if restore_replaced(state, epoch) {
+        return;
+    }
     tracing::error!(job = %job_id, error = %message, "re-render job failed");
     let now = match crate::unix_now() {
         Ok(now) => now,

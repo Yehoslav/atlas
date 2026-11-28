@@ -501,11 +501,20 @@ impl Store {
     pub async fn reload(&self, path: &Path) -> Result<(), StoreError> {
         self.close_pool().await;
         let pool = Self::open_pool(path).await?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
+            pool.close().await;
+            return Err(error.into());
+        }
         let candidate = Self {
             pool: Arc::new(ArcSwap::from_pointee(pool)),
         };
-        candidate.check_integrity().await?;
+        if let Err(error) = candidate.check_integrity().await {
+            // The candidate never becomes live, so close it here: an idle
+            // connection left behind can keep a `-wal` beside a file the next
+            // step is about to rename.
+            candidate.close_pool().await;
+            return Err(error);
+        }
         self.pool.store(candidate.pool.load_full());
         Ok(())
     }

@@ -375,11 +375,18 @@ collections.
   `integrity_check`/`foreign_key_check`, a newer schema, or a snapshot naming
   missing live or trashed directories are refused. A valid bundle answers counts,
   configuration differences and the data-loss warning, and touches nothing
-  live.
+  live. Chunked uploads check free space while streaming, unapplied uploads
+  expire after 24 hours and are swept hourly, and both creation and validation
+  cap the archive at 1,000,000 members.
 - `POST /api/v1/backups/restore/{upload_id}/apply` — authenticated all-or-
   nothing swap of the staged database and directories by rename, then
   migrations and the startup recovery path. A failed swap restores the
   previous files; a failure before that point leaves the instance untouched.
+  New requests fail fast with `503 restore_in_progress` while an apply is
+  pending or swapping; `/healthz` and `/readyz` stay available. The write gate
+  waits at most 30 seconds for requests already in flight and answers
+  `503 restore_busy` otherwise. Jobs from the replaced database stop, and jobs
+  carried by the bundle resume.
 - `GET /api/v1/images/{id}/srcset` — authenticated `srcset` for one image, one
   candidate per distinct actual output width, described by the width actually
   produced. Without a `widths` parameter it describes the instance's

@@ -178,10 +178,13 @@ as an attachment instead of being re-encoded into a picture.
   Returns `204`, or `404 backup_not_found`.
 - `POST /api/v1/backups/restore` — authenticated raw-body upload of a bundle,
   `Content-Type: application/x-tar`, streamed to staging under
-  `ATLAS_BACKUP_UPLOAD_MAX_BYTES`. It validates and extracts only; nothing live
-  is touched. A valid bundle answers `200` with an `upload_id`, counts,
-  configuration differences, and the warning that everything after the
-  snapshot will be lost. Traversal, symlinks, devices, unexpected members,
+  `ATLAS_BACKUP_UPLOAD_MAX_BYTES`. Free space is checked while a chunked body
+  streams, so a missing `Content-Length` cannot fill the disk. It validates and
+  extracts only; nothing live is touched. A valid bundle answers `200` with an
+  `upload_id`, counts, configuration differences, and the warning that
+  everything after the snapshot will be lost. A validated upload that is never
+  applied expires after 24 hours; an hourly background sweep removes it even if
+  no further upload arrives. Traversal, symlinks, devices, unexpected members,
   truncation, a wrong SHA-256, a database failing `integrity_check` or
   `foreign_key_check`, a newer schema, and a database naming missing live or
   trashed asset directories are refused before an upload id exists.
@@ -189,7 +192,11 @@ as an attachment instead of being re-encoded into a picture.
   validated upload. Requests are held while the database and directories are
   replaced by rename; the new database is opened, migrations and the startup
   recovery path run, and serving resumes. A failure restores the previous
-  files. A missing or already-applied upload is `404 restore_not_found`.
+  files. New requests answer `503 restore_in_progress` immediately while an
+  apply is pending or swapping, rather than queueing behind it; `/healthz` and
+  `/readyz` stay available. The apply waits at most 30 seconds for requests
+  already in flight, then answers `503 restore_busy`; retry when they finish.
+  A missing or already-applied upload is `404 restore_not_found`.
 - `GET /media/{id}/original` — public original delivery.
 - `GET /media/{id}/w{width}` — public width rendition. Atlas selects a
   pre-generated JXL, AVIF, WebP, or JPEG/PNG fallback using `Accept` and returns
@@ -761,8 +768,11 @@ duration, because a sweep or a directory move between the snapshot and the copy
 would ship a bundle whose database and files disagree. After the copy, every
 directory the snapshot names is checked once — live rows in `assets/`, trashed
 rows in `trash/`; a missing one fails the backup loudly instead of producing a
-broken bundle. Extra directories uploaded after the snapshot
-are harmless: startup recovery sweeps them after a restore.
+broken bundle. Entries that disappear during the walk, such as a file deleted
+concurrently, are skipped. Both creation and validation cap an archive at
+1,000,000 members, so a backup cannot be produced that restore would refuse.
+Extra directories uploaded after the snapshot are harmless: startup recovery
+sweeps them after a restore.
 
 Restore is a replacement at a point in time, never a merge. Upload the archive
 to validate it; the response report says what would change and warns that
@@ -774,8 +784,9 @@ are restored as-is, so public URLs do not change. A database from a newer
 Atlas is refused rather than opened: downgrading a schema is not a restore.
 The refusals are `422 invalid_backup`, except a newer schema, which is `409
 backup_schema_too_new` with the version in the message. An interrupted swap is
-undone by a journal at startup before the database is opened. The apply gate
-holds other requests, including `/readyz`, while the swap runs.
+undone by a journal at startup before the database is opened. Requests fail
+fast with `503 restore_in_progress` while the swap runs; liveness and readiness
+stay answerable.
 
 Scheduling is deliberately outside Atlas. A systemd timer or cron job can call
 `POST /api/v1/backups`, download the archive, and prune old bundles; Atlas
