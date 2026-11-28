@@ -1142,6 +1142,19 @@ impl Store {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
+    /// How many upload jobs are converting, and how many of those were
+    /// accepted before `before`.
+    pub async fn converting_upload_ages(&self, before: i64) -> Result<(i64, i64), StoreError> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS converting, COALESCE(SUM(created_at < ?), 0) AS stale
+             FROM upload_jobs WHERE state = 'converting'",
+        )
+        .bind(before)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((row.try_get("converting")?, row.try_get("stale")?))
+    }
+
     /// One upload job, or `None` if Atlas has never heard of the id.
     pub async fn upload_job(&self, id: &str) -> Result<Option<UploadJobRow>, StoreError> {
         let row = sqlx::query(

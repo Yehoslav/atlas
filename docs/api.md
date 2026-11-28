@@ -100,6 +100,10 @@ as an attachment instead of being re-encoded into a picture.
   deployment setting it cannot read. Both free-space fields are `null` if the
   filesystem cannot be read: the counts are still useful without them. The
   floor itself is described under [Configuration](configuration.md).
+  `upload_jobs` counts the async uploads still `converting`, and how many of
+  them are `stale`: accepted more than `stale_after_secs` (an hour) ago. A
+  stale count that does not fall is a job that will not finish before the
+  next restart.
 - `GET /api/v1/formats` — authenticated list of what each collection accepts,
   the `mime` groups they answer to, and whether they get renditions. Derived
   from the same table the upload path validates against, so it cannot

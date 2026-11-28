@@ -1821,6 +1821,12 @@ pub(super) async fn summary(
 ) -> Result<Json<SummaryResponse>, ApiError> {
     authorize(&state, &headers)?;
     let rows = state.store.summary().await.map_err(ApiError::internal)?;
+    let now = crate::unix_now().map_err(ApiError::internal)?;
+    let (converting, stale) = state
+        .store
+        .converting_upload_ages(now - STALE_UPLOAD_JOB_SECS)
+        .await
+        .map_err(ApiError::internal)?;
     // Free space is advisory, so a filesystem Atlas cannot read must not turn
     // a counts endpoint into a 500: the disk fields go null and the counts
     // still answer. The floor is configuration and is always reported.
@@ -1852,7 +1858,29 @@ pub(super) async fn summary(
         data_dir_free_bytes: free_bytes,
         data_dir_total_bytes: total_bytes,
         min_free_bytes: state.config.min_free_bytes,
+        upload_jobs: UploadJobsSummary {
+            converting,
+            stale,
+            stale_after_secs: STALE_UPLOAD_JOB_SECS,
+        },
     }))
+}
+
+/// How long an async upload may stay `converting` before the summary counts
+/// it as stale. A conversion takes seconds once it has a permit, so a job
+/// this old is either behind a very deep queue or stranded, and either is
+/// worth a look.
+const STALE_UPLOAD_JOB_SECS: i64 = 60 * 60;
+
+/// Async uploads still converting, for spotting a stuck queue.
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct UploadJobsSummary {
+    /// Accepted async uploads that are not `ready` or `failed` yet.
+    converting: i64,
+    /// Those of them accepted more than `stale_after_secs` ago.
+    stale: i64,
+    /// The age past which a converting upload counts as stale.
+    stale_after_secs: i64,
 }
 
 /// The summary's disk fields, from a volume reading.
@@ -1978,6 +2006,10 @@ pub(super) struct SummaryResponse {
     /// cannot read. Zero means the floor is disabled, and uploads are then
     /// refused only by the filesystem itself.
     min_free_bytes: u64,
+    /// Async uploads still converting, and how many of them are stale. A
+    /// stale count that does not fall is a job that will not finish before
+    /// the next restart.
+    upload_jobs: UploadJobsSummary,
 }
 
 /// Apply an action to many assets at once.
@@ -7177,6 +7209,47 @@ mod tests {
             512 * 1024 * 1024,
             "the floor travels with the reading so a caller can render headroom"
         );
+        assert_eq!(
+            body["upload_jobs"],
+            json!({"converting": 0, "stale": 0, "stale_after_secs": 3600})
+        );
+    }
+
+    /// A job converting for longer than the threshold is counted apart, so a
+    /// stranded one shows up without a restart.
+    #[tokio::test]
+    async fn the_summary_counts_stale_converting_uploads() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        let now = crate::unix_now().unwrap();
+        for created_at in [now - 2 * 60 * 60, now - 60] {
+            let job_id = AssetId::generate(18).unwrap().to_string();
+            let asset_id = AssetId::generate(18).unwrap();
+            state
+                .store
+                .create_upload_job(
+                    &crate::store::NewUploadJob {
+                        id: &job_id,
+                        asset_id: &asset_id,
+                        created_at,
+                        source_format: SourceFormat::Png,
+                        bytes: 1,
+                        sha256: &job_id,
+                        original_name: None,
+                    },
+                    10,
+                )
+                .await
+                .unwrap();
+        }
+        let router = app(state);
+
+        let (status, body) = send(&router, authorized("GET", "/api/v1/summary")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["upload_jobs"]["converting"], 2);
+        assert_eq!(body["upload_jobs"]["stale"], 1);
     }
 
     /// The floor is checked before the body is read, and a full disk does not
