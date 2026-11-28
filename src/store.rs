@@ -46,6 +46,25 @@ pub enum StoreError {
     ForeignKeys(Vec<ForeignKeyViolation>),
 }
 
+impl StoreError {
+    /// Whether the same write could succeed if it were simply tried again:
+    /// another writer held the database (`SQLITE_BUSY`, `SQLITE_LOCKED`) or
+    /// no pooled connection came free in time. A full disk, a read-only or
+    /// failing file, or corruption is persistent; trying again only repeats
+    /// the error.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Database(sqlx::Error::PoolTimedOut) => true,
+            // Extended result codes carry the primary code in the low byte.
+            Self::Database(sqlx::Error::Database(error)) => error
+                .code()
+                .and_then(|code| code.parse::<i32>().ok())
+                .is_some_and(|code| matches!(code & 0xff, 5 | 6)),
+            _ => false,
+        }
+    }
+}
+
 impl fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -171,6 +190,94 @@ pub struct ReRenderJobItemRow {
     pub generation: Option<i64>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
+}
+
+/// The lifecycle of an asynchronous upload conversion.
+///
+/// There is no `queued` state apart from `converting`: an accepted upload is
+/// either waiting for a conversion permit or holding one, and the difference
+/// is not something a consumer can act on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UploadJobState {
+    Converting,
+    Ready,
+    Failed,
+}
+
+impl UploadJobState {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Converting => "converting",
+            Self::Ready => "ready",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value {
+            "converting" => Some(Self::Converting),
+            "ready" => Some(Self::Ready),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// One accepted upload as stored: what intake learned about the bytes, the id
+/// it reserved, and how the conversion ended.
+#[derive(Clone, Debug)]
+pub struct UploadJobRow {
+    pub id: String,
+    pub asset_id: AssetId,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub state: UploadJobState,
+    pub source_format: SourceFormat,
+    pub bytes: u64,
+    pub sha256: String,
+    pub original_name: Option<String>,
+    /// The asset a `ready` job resolved to.
+    pub result_id: Option<AssetId>,
+    pub deduplicated: bool,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+
+/// The fields intake hands to a new upload job.
+pub struct NewUploadJob<'a> {
+    pub id: &'a str,
+    pub asset_id: &'a AssetId,
+    pub created_at: i64,
+    pub source_format: SourceFormat,
+    pub bytes: u64,
+    pub sha256: &'a str,
+    pub original_name: Option<&'a str>,
+}
+
+/// Why an upload job was or was not written.
+#[derive(Debug, Eq, PartialEq)]
+pub enum CreateUploadJob {
+    Created,
+    /// The reserved asset id is already an asset or another job's: generate
+    /// a new one and try again.
+    DuplicateId,
+    /// As many uploads as the cap allows are already waiting to convert.
+    Full,
+}
+
+/// How promoting a converted upload ended.
+#[derive(Debug, Eq, PartialEq)]
+pub enum PromoteUpload {
+    /// The asset row and its renditions are committed under the reserved id.
+    Created,
+    /// A live image with the same bytes was committed while this one was
+    /// converting; the job resolved to it and nothing was inserted.
+    Deduplicated(AssetId),
+    /// The reserved id was taken by an asset after the job reserved it.
+    DuplicateId,
+    /// The job is no longer converting — promoted or failed already — so
+    /// nothing was written. A second promotion is refused here.
+    NotConverting,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -336,8 +443,21 @@ fn escape_like(value: &str) -> String {
 
 /// Outcome of an insert, distinguishing a lost ID race from a real failure so
 /// the caller can retry with a freshly generated ID.
+#[derive(Debug, Eq, PartialEq)]
 pub enum InsertOutcome {
     Created,
+    DuplicateId,
+}
+
+/// How publishing a synchronous upload ended.
+#[derive(Debug, Eq, PartialEq)]
+pub enum PublishAsset {
+    /// The asset row and its renditions are committed.
+    Created,
+    /// A live asset with the same bytes in the same collection was committed
+    /// while this one was being converted; nothing was inserted.
+    Deduplicated(AssetId),
+    /// The id lost a race; the caller retries under a fresh one.
     DuplicateId,
 }
 
@@ -427,12 +547,77 @@ impl Store {
             .collect())
     }
 
+    /// Publish a synchronous upload: the hash is checked again and the rows
+    /// are inserted in one transaction.
+    ///
+    /// The lookup before conversion is only an optimisation. Two uploads of
+    /// the same bytes can both pass it and then wait for conversion permits
+    /// side by side, so the check that decides is this one. The transaction
+    /// is immediate, as [`Self::promote_upload_job`]'s is: SQLite admits one
+    /// writer at a time, so a second publish of the same bytes, sync or
+    /// async, reads the first one's row instead of racing it.
+    pub async fn publish_asset(
+        &self,
+        asset: &AssetRecord,
+        renditions: &[RenditionRecord],
+    ) -> Result<PublishAsset, StoreError> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let kind = asset.kind.unwrap_or(Kind::Image);
+        if let Some(existing) = Self::live_by_sha256(&mut transaction, &asset.sha256, kind).await? {
+            return Ok(PublishAsset::Deduplicated(existing));
+        }
+        match Self::insert_asset_rows(&mut transaction, asset, renditions).await? {
+            InsertOutcome::Created => {
+                transaction.commit().await?;
+                Ok(PublishAsset::Created)
+            }
+            InsertOutcome::DuplicateId => Ok(PublishAsset::DuplicateId),
+        }
+    }
+
+    /// Insert an asset without the hash check, for tests that need several
+    /// assets with the same bytes.
+    #[cfg(test)]
     pub async fn insert_asset(
         &self,
         asset: &AssetRecord,
         renditions: &[RenditionRecord],
     ) -> Result<InsertOutcome, StoreError> {
         let mut transaction = self.pool.begin().await?;
+        let outcome = Self::insert_asset_rows(&mut transaction, asset, renditions).await?;
+        if outcome == InsertOutcome::Created {
+            transaction.commit().await?;
+        }
+        Ok(outcome)
+    }
+
+    /// The oldest live asset with these bytes in this collection, read inside
+    /// a caller's transaction.
+    async fn live_by_sha256(
+        connection: &mut sqlx::SqliteConnection,
+        sha256: &str,
+        kind: Kind,
+    ) -> Result<Option<AssetId>, StoreError> {
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM assets
+             WHERE sha256 = ? AND kind = ? AND deleted_at IS NULL
+             ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(sha256)
+        .bind(kind.key())
+        .fetch_optional(&mut *connection)
+        .await?;
+        Ok(existing.and_then(|id| AssetId::parse(&id).ok()))
+    }
+
+    /// The asset row and its renditions, inside a caller's transaction. A
+    /// lost id race is reported before anything else is written, and the
+    /// caller rolls back by dropping the transaction.
+    async fn insert_asset_rows(
+        connection: &mut sqlx::SqliteConnection,
+        asset: &AssetRecord,
+        renditions: &[RenditionRecord],
+    ) -> Result<InsertOutcome, StoreError> {
         let insert = sqlx::query(
             "INSERT INTO assets (id, source_format, bytes, sha256, width, height, created_at,
                                  original_name, kind)
@@ -447,7 +632,7 @@ impl Store {
         .bind(asset.created_at)
         .bind(&asset.original_name)
         .bind(asset.kind.map(Kind::key))
-        .execute(&mut *transaction)
+        .execute(&mut *connection)
         .await;
 
         if let Err(error) = insert {
@@ -472,11 +657,10 @@ impl Store {
             .bind(i64::try_from(rendition.bytes).unwrap_or(i64::MAX))
             .bind(&rendition.sha256)
             .bind(&rendition.file_name)
-            .execute(&mut *transaction)
+            .execute(&mut *connection)
             .await?;
         }
 
-        transaction.commit().await?;
         Ok(InsertOutcome::Created)
     }
 
@@ -890,6 +1074,210 @@ impl Store {
         Ok(result.rows_affected() as usize)
     }
 
+    /// Accept an upload for detached conversion, unless the queue is full or
+    /// the reserved id is already somebody's.
+    ///
+    /// The count and the insert share one transaction, and the caller holds
+    /// the process's upload-jobs lock around it, so the cap is exact rather
+    /// than a number two concurrent intakes can both slip under.
+    pub async fn create_upload_job(
+        &self,
+        job: &NewUploadJob<'_>,
+        cap: usize,
+    ) -> Result<CreateUploadJob, StoreError> {
+        // Immediate, because it reads before it writes: a deferred
+        // transaction would fail with `SQLITE_BUSY_SNAPSHOT`, which the busy
+        // timeout does not retry, if any other connection committed between
+        // the two.
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let converting: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM upload_jobs WHERE state = 'converting'")
+                .fetch_one(&mut *transaction)
+                .await?;
+        if converting >= i64::try_from(cap).unwrap_or(i64::MAX) {
+            return Ok(CreateUploadJob::Full);
+        }
+        let taken: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM assets WHERE id = ?)")
+            .bind(job.asset_id.as_str())
+            .fetch_one(&mut *transaction)
+            .await?;
+        if taken {
+            return Ok(CreateUploadJob::DuplicateId);
+        }
+        let insert = sqlx::query(
+            "INSERT INTO upload_jobs
+                 (id, asset_id, created_at, updated_at, state, source_format, bytes, sha256,
+                  original_name)
+             VALUES (?, ?, ?, ?, 'converting', ?, ?, ?, ?)",
+        )
+        .bind(job.id)
+        .bind(job.asset_id.as_str())
+        .bind(job.created_at)
+        .bind(job.created_at)
+        .bind(job.source_format.key())
+        .bind(i64::try_from(job.bytes).unwrap_or(i64::MAX))
+        .bind(job.sha256)
+        .bind(job.original_name)
+        .execute(&mut *transaction)
+        .await;
+        if let Err(error) = insert {
+            return if Self::is_unique_violation(&error) {
+                Ok(CreateUploadJob::DuplicateId)
+            } else {
+                Err(StoreError::Database(error))
+            };
+        }
+        transaction.commit().await?;
+        Ok(CreateUploadJob::Created)
+    }
+
+    /// How many accepted uploads are waiting to convert, for refusing a new
+    /// one before its body is read. [`Self::create_upload_job`] repeats the
+    /// count where it is authoritative.
+    pub async fn converting_upload_count(&self) -> Result<usize, StoreError> {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM upload_jobs WHERE state = 'converting'")
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// How many upload jobs are converting, and how many of those were
+    /// accepted before `before`.
+    pub async fn converting_upload_ages(&self, before: i64) -> Result<(i64, i64), StoreError> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS converting, COALESCE(SUM(created_at < ?), 0) AS stale
+             FROM upload_jobs WHERE state = 'converting'",
+        )
+        .bind(before)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((row.try_get("converting")?, row.try_get("stale")?))
+    }
+
+    /// One upload job, or `None` if Atlas has never heard of the id.
+    pub async fn upload_job(&self, id: &str) -> Result<Option<UploadJobRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, asset_id, created_at, updated_at, state, source_format, bytes, sha256,
+                    original_name, result_id, deduplicated, error_code, error_message
+             FROM upload_jobs WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(upload_job_from_row).transpose()
+    }
+
+    /// Uploads a restarted process converts again: every job still
+    /// `converting`, oldest first, so they are promoted in the order they
+    /// were accepted.
+    pub async fn converting_upload_jobs(&self) -> Result<Vec<UploadJobRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, asset_id, created_at, updated_at, state, source_format, bytes, sha256,
+                    original_name, result_id, deduplicated, error_code, error_message
+             FROM upload_jobs WHERE state = 'converting' ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(upload_job_from_row).collect()
+    }
+
+    /// Publish a converted upload: the asset row, its renditions and the
+    /// job's `ready` state in one transaction, so a poll never sees `ready`
+    /// without the asset and the asset never exists without its job saying
+    /// so.
+    ///
+    /// The hash is checked again here, against assets committed while this
+    /// one converted, and the caller holds the upload-jobs lock: two async
+    /// uploads of the same bytes converge on the first one promoted.
+    pub async fn promote_upload_job(
+        &self,
+        job_id: &str,
+        asset: &AssetRecord,
+        renditions: &[RenditionRecord],
+        updated_at: i64,
+    ) -> Result<PromoteUpload, StoreError> {
+        // Immediate for the reason `create_upload_job` is: a sync upload or a
+        // metadata edit committing between the reads and the insert would
+        // otherwise fail a conversion that already succeeded.
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM upload_jobs WHERE id = ?")
+                .bind(job_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+        if state.as_deref() != Some(UploadJobState::Converting.key()) {
+            return Ok(PromoteUpload::NotConverting);
+        }
+
+        let kind = asset.kind.unwrap_or(Kind::Image);
+        let existing = Self::live_by_sha256(&mut transaction, &asset.sha256, kind).await?;
+
+        let (result_id, deduplicated) = match &existing {
+            Some(existing) => (existing.clone(), true),
+            None => {
+                match Self::insert_asset_rows(&mut transaction, asset, renditions).await? {
+                    InsertOutcome::Created => {}
+                    InsertOutcome::DuplicateId => return Ok(PromoteUpload::DuplicateId),
+                }
+                (asset.id.clone(), false)
+            }
+        };
+        sqlx::query(
+            "UPDATE upload_jobs SET state = 'ready', result_id = ?, deduplicated = ?,
+                                    updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(result_id.as_str())
+        .bind(deduplicated)
+        .bind(updated_at)
+        .bind(job_id)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(match existing {
+            Some(existing) => PromoteUpload::Deduplicated(existing),
+            None => PromoteUpload::Created,
+        })
+    }
+
+    /// Record why a conversion failed. Only a converting job moves, so a late
+    /// failure cannot overwrite a promotion.
+    pub async fn fail_upload_job(
+        &self,
+        id: &str,
+        updated_at: i64,
+        code: &str,
+        message: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE upload_jobs SET state = 'failed', error_code = ?, error_message = ?,
+                                    updated_at = ?
+             WHERE id = ? AND state = 'converting'",
+        )
+        .bind(code)
+        .bind(message)
+        .bind(updated_at)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Drop terminal upload jobs last touched before `before`, the same
+    /// retention bargain re-render jobs make. Converting jobs are never
+    /// touched: their reserved id is a promise still being kept.
+    pub async fn prune_upload_jobs(&self, before: i64) -> Result<usize, StoreError> {
+        let result = sqlx::query(
+            "DELETE FROM upload_jobs
+             WHERE state IN ('ready', 'failed') AND updated_at < ?",
+        )
+        .bind(before)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() as usize)
+    }
+
     /// SQLite extended result codes for a primary-key or unique constraint failure.
     fn is_unique_violation(error: &sqlx::Error) -> bool {
         match error {
@@ -922,7 +1310,8 @@ impl Store {
     /// the file again, not to resurrect an old one. The kind is part of the
     /// lookup because identical bytes mean different things in different
     /// collections - a document must never answer a request for an image that
-    /// needs renditions. This is best effort by design: see
+    /// needs renditions. Uploads ask this before converting, to save the
+    /// conversion; [`Self::publish_asset`] asks again where it decides. See
     /// `migrations/README.md` for why a unique index is not an option.
     pub async fn find_live_by_sha256(
         &self,
@@ -1433,6 +1822,38 @@ impl Store {
     }
 }
 
+/// Decode an upload job row. A row that does not parse is corruption, not a
+/// miss: a status poll must not read a damaged job as an unknown one.
+fn upload_job_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<UploadJobRow, StoreError> {
+    let id: String = row.try_get("id")?;
+    let corrupt = |what: &str| StoreError::Corrupt(format!("upload job {id:?} has {what}"));
+    let asset_id = AssetId::parse(&row.try_get::<String, _>("asset_id")?)
+        .map_err(|_| corrupt("an invalid asset id"))?;
+    let state = row.try_get::<String, _>("state")?;
+    let state = UploadJobState::from_key(&state).ok_or_else(|| corrupt("an unknown state"))?;
+    let source_format = SourceFormat::from_database(&row.try_get::<String, _>("source_format")?)
+        .ok_or_else(|| corrupt("an unknown source format"))?;
+    let result_id = row
+        .try_get::<Option<String>, _>("result_id")?
+        .map(|value| AssetId::parse(&value).map_err(|_| corrupt("an invalid result id")))
+        .transpose()?;
+    Ok(UploadJobRow {
+        asset_id,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        state,
+        source_format,
+        bytes: row.try_get::<i64, _>("bytes")?.max(0) as u64,
+        sha256: row.try_get("sha256")?,
+        original_name: row.try_get("original_name")?,
+        result_id,
+        deduplicated: row.try_get::<bool, _>("deduplicated")?,
+        error_code: row.try_get("error_code")?,
+        error_message: row.try_get("error_message")?,
+        id,
+    })
+}
+
 /// Build an `AssetRecord` from a row that selected the asset columns.
 ///
 /// `None` means the row cannot be trusted: an unknown format or an identifier
@@ -1547,7 +1968,9 @@ fn state_from(row: &sqlx::sqlite::SqliteRow) -> AssetState {
 mod tests {
     use sqlx::{Acquire, Row};
 
-    use super::{InsertOutcome, ReRenderJobOutcome, ReRenderJobState, Store, StoreError};
+    use super::{
+        InsertOutcome, PublishAsset, ReRenderJobOutcome, ReRenderJobState, Store, StoreError,
+    };
     use crate::{
         MIGRATION_FILES,
         ident::{AssetId, DEFAULT_LENGTH},
@@ -1614,6 +2037,109 @@ mod tests {
         let mut sorted = MIGRATION_FILES.to_vec();
         sorted.sort_unstable();
         assert_eq!(sorted, MIGRATION_FILES, "migrations are applied in order");
+    }
+
+    /// The publish is where a synchronous upload's dedup is decided: a live
+    /// asset with the same bytes in the same collection wins, and nothing is
+    /// inserted. A trashed one or one in the other collection does not.
+    #[tokio::test]
+    async fn publish_resolves_to_a_live_asset_with_the_same_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, existing) = store_with_asset(directory.path()).await;
+
+        let late = AssetId::generate(DEFAULT_LENGTH).unwrap();
+        let outcome = store
+            .publish_asset(&record(&late), &[rendition()])
+            .await
+            .unwrap();
+        assert_eq!(outcome, PublishAsset::Deduplicated(existing.clone()));
+        assert!(store.get_asset(&late).await.unwrap().is_none());
+
+        let document = AssetId::generate(DEFAULT_LENGTH).unwrap();
+        let mut document_record = record(&document);
+        document_record.kind = Some(Kind::Document);
+        let outcome = store.publish_asset(&document_record, &[]).await.unwrap();
+        assert_eq!(outcome, PublishAsset::Created, "another collection");
+
+        store.mark_deleted(&existing, 1_700_000_100).await.unwrap();
+        let outcome = store
+            .publish_asset(&record(&late), &[rendition()])
+            .await
+            .unwrap();
+        assert_eq!(outcome, PublishAsset::Created, "a trashed asset");
+        assert!(store.get_asset(&late).await.unwrap().is_some());
+
+        let mut taken = record(&late);
+        taken.sha256 = "other".to_owned();
+        let outcome = store.publish_asset(&taken, &[]).await.unwrap();
+        assert_eq!(outcome, PublishAsset::DuplicateId);
+    }
+
+    /// Busy and locked databases and pool timeouts pass; a full database or
+    /// a constraint does not. The errors come from SQLite itself.
+    #[tokio::test]
+    async fn only_errors_that_pass_are_transient() {
+        use sqlx::{
+            ConnectOptions,
+            sqlite::{SqliteConnectOptions, SqliteJournalMode},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("atlas.sqlite3");
+        let (_store, id) = store_with_asset(directory.path()).await;
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::ZERO);
+        let mut holder = options.connect().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        let mut waiter = options.connect().await.unwrap();
+        let busy = sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut waiter)
+            .await
+            .unwrap_err();
+        assert_eq!(busy.as_database_error().unwrap().code().unwrap(), "5");
+        assert!(StoreError::Database(busy).is_transient());
+        sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
+
+        assert!(StoreError::Database(sqlx::Error::PoolTimedOut).is_transient());
+
+        let mut full = SqliteConnectOptions::new()
+            .in_memory(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE t (b BLOB)")
+            .execute(&mut full)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA max_page_count = 2")
+            .execute(&mut full)
+            .await
+            .unwrap();
+        let error = sqlx::query("INSERT INTO t VALUES (zeroblob(100000))")
+            .execute(&mut full)
+            .await
+            .unwrap_err();
+        assert_eq!(error.as_database_error().unwrap().code().unwrap(), "13");
+        assert!(!StoreError::Database(error).is_transient());
+
+        let duplicate = sqlx::query(
+            "INSERT INTO assets (id, source_format, bytes, sha256, created_at)
+             VALUES (?, 'jpeg', 1, 'x', 1)",
+        )
+        .bind(id.as_str())
+        .execute(&mut waiter)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            duplicate.as_database_error().unwrap().code().unwrap(),
+            "1555"
+        );
+        assert!(!StoreError::Database(duplicate).is_transient());
     }
 
     #[tokio::test]
