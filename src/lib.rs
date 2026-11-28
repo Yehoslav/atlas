@@ -55,6 +55,9 @@ pub struct AppState {
     pub(crate) upload_jobs_lock: Arc<Mutex<()>>,
     /// How many accepted async uploads may wait to convert at once.
     pub(crate) max_pending_uploads: usize,
+    /// Cancelled when the process begins shutting down, so background work
+    /// stops waiting to retry instead of holding up the exit.
+    pub(crate) shutdown: tokio_util::sync::CancellationToken,
     pub(crate) last_purge: Arc<Mutex<Option<Instant>>>,
     /// The OpenAPI document, built once in `app()` from the same handlers the
     /// router serves. Empty until then, which is why the handler expects it.
@@ -96,6 +99,7 @@ impl AppState {
             asset_conversion_locks: Arc::new(Mutex::new(HashMap::new())),
             upload_jobs_lock: Arc::new(Mutex::new(())),
             max_pending_uploads: api::MAX_PENDING_UPLOADS,
+            shutdown: tokio_util::sync::CancellationToken::new(),
             last_purge: Arc::new(Mutex::new(None)),
             openapi: Arc::new(OnceLock::new()),
         };
@@ -131,6 +135,12 @@ impl AppState {
         api::resume_upload_jobs(state.clone()).await;
 
         Ok(state)
+    }
+
+    /// Tell background work the process is going away. Jobs interrupted by
+    /// it are left as they are, for the next process to resume.
+    pub fn begin_shutdown(&self) {
+        self.shutdown.cancel();
     }
 
     pub(crate) fn asset_dir(&self, id: &AssetId) -> PathBuf {

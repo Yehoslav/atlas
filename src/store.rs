@@ -46,6 +46,25 @@ pub enum StoreError {
     ForeignKeys(Vec<ForeignKeyViolation>),
 }
 
+impl StoreError {
+    /// Whether the same write could succeed if it were simply tried again:
+    /// another writer held the database (`SQLITE_BUSY`, `SQLITE_LOCKED`) or
+    /// no pooled connection came free in time. A full disk, a read-only or
+    /// failing file, or corruption is persistent; trying again only repeats
+    /// the error.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Database(sqlx::Error::PoolTimedOut) => true,
+            // Extended result codes carry the primary code in the low byte.
+            Self::Database(sqlx::Error::Database(error)) => error
+                .code()
+                .and_then(|code| code.parse::<i32>().ok())
+                .is_some_and(|code| matches!(code & 0xff, 5 | 6)),
+            _ => false,
+        }
+    }
+}
+
 impl fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -2041,6 +2060,73 @@ mod tests {
         taken.sha256 = "other".to_owned();
         let outcome = store.publish_asset(&taken, &[]).await.unwrap();
         assert_eq!(outcome, PublishAsset::DuplicateId);
+    }
+
+    /// Busy and locked databases and pool timeouts pass; a full database or
+    /// a constraint does not. The errors come from SQLite itself.
+    #[tokio::test]
+    async fn only_errors_that_pass_are_transient() {
+        use sqlx::{
+            ConnectOptions,
+            sqlite::{SqliteConnectOptions, SqliteJournalMode},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("atlas.sqlite3");
+        let (_store, id) = store_with_asset(directory.path()).await;
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::ZERO);
+        let mut holder = options.connect().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        let mut waiter = options.connect().await.unwrap();
+        let busy = sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut waiter)
+            .await
+            .unwrap_err();
+        assert_eq!(busy.as_database_error().unwrap().code().unwrap(), "5");
+        assert!(StoreError::Database(busy).is_transient());
+        sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
+
+        assert!(StoreError::Database(sqlx::Error::PoolTimedOut).is_transient());
+
+        let mut full = SqliteConnectOptions::new()
+            .in_memory(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE t (b BLOB)")
+            .execute(&mut full)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA max_page_count = 2")
+            .execute(&mut full)
+            .await
+            .unwrap();
+        let error = sqlx::query("INSERT INTO t VALUES (zeroblob(100000))")
+            .execute(&mut full)
+            .await
+            .unwrap_err();
+        assert_eq!(error.as_database_error().unwrap().code().unwrap(), "13");
+        assert!(!StoreError::Database(error).is_transient());
+
+        let duplicate = sqlx::query(
+            "INSERT INTO assets (id, source_format, bytes, sha256, created_at)
+             VALUES (?, 'jpeg', 1, 'x', 1)",
+        )
+        .bind(id.as_str())
+        .execute(&mut waiter)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            duplicate.as_database_error().unwrap().code().unwrap(),
+            "1555"
+        );
+        assert!(!StoreError::Database(duplicate).is_transient());
     }
 
     #[tokio::test]

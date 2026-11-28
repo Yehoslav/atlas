@@ -27,7 +27,8 @@ use tokio::{
     fs::{self, File},
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
 };
-use tokio_util::io::ReaderStream;
+use tokio_util::{io::ReaderStream, sync::CancellationToken};
+use tracing::Instrument;
 
 use crate::{
     AppState, disk,
@@ -3687,7 +3688,22 @@ async fn run_upload_job(state: AppState, job_id: String) {
     }
 }
 
+/// How long to wait before each retry of recording an upload's failure.
+/// Each attempt can already wait out the database's busy timeout, so a few
+/// widening gaps cover a writer that holds the database for a while without
+/// keeping the job's slot for long.
+const FAILURE_RECORD_RETRY_DELAYS: [std::time::Duration; 4] = [
+    std::time::Duration::from_millis(100),
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(5),
+];
+
 /// Record a failed conversion; `true` when the job is now terminal.
+///
+/// A job left `converting` holds a pending-upload slot until a restart
+/// converts it again, so a write that failed because the database was busy
+/// is tried again. One that cannot succeed by waiting is not.
 async fn record_upload_failure(state: &AppState, job_id: &str, error: &ApiError) -> bool {
     let now = match crate::unix_now() {
         Ok(now) => now,
@@ -3696,15 +3712,85 @@ async fn record_upload_failure(state: &AppState, job_id: &str, error: &ApiError)
             return false;
         }
     };
-    match state
-        .store
-        .fail_upload_job(job_id, now, error.code(), error.detail())
-        .await
-    {
+    let written = retry_transient(&state.shutdown, &FAILURE_RECORD_RETRY_DELAYS, || {
+        state
+            .store
+            .fail_upload_job(job_id, now, error.code(), error.detail())
+    })
+    .instrument(tracing::info_span!("record_upload_failure", job = %job_id))
+    .await;
+    let consequence = "the job stays converting and holds a pending-upload slot until \
+                       Atlas restarts and converts it again";
+    match written {
         Ok(()) => true,
-        Err(store) => {
-            tracing::error!(job = %job_id, error = %store, "could not record the upload failure");
+        Err(WriteFailure::Persistent(store)) => {
+            tracing::error!(
+                job = %job_id,
+                error = %store,
+                consequence,
+                "could not record the upload failure; the error is not transient, so it was not retried"
+            );
             false
+        }
+        Err(WriteFailure::Exhausted(store)) => {
+            tracing::error!(
+                job = %job_id,
+                error = %store,
+                attempts = FAILURE_RECORD_RETRY_DELAYS.len() + 1,
+                consequence,
+                "could not record the upload failure; the database stayed busy through every retry"
+            );
+            false
+        }
+        Err(WriteFailure::ShuttingDown(store)) => {
+            tracing::warn!(
+                job = %job_id,
+                error = %store,
+                consequence = "the job stays converting and converts again at the next start",
+                "shutting down before the upload failure was recorded"
+            );
+            false
+        }
+    }
+}
+
+/// Why [`retry_transient`] gave up, with the last error.
+#[derive(Debug)]
+enum WriteFailure {
+    /// Waiting would not help, so the write was not tried again.
+    Persistent(StoreError),
+    /// The error was transient every time, and the retries ran out.
+    Exhausted(StoreError),
+    /// Atlas began shutting down while the write waited to be retried.
+    ShuttingDown(StoreError),
+}
+
+/// Run a write, and run it again after each of `delays` while it fails with
+/// a transient error. Shutdown ends the wait at once: the process is going
+/// away, and the next one picks up whatever the write was for.
+async fn retry_transient<F, Fut>(
+    shutdown: &CancellationToken,
+    delays: &[std::time::Duration],
+    mut write: F,
+) -> Result<(), WriteFailure>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), StoreError>>,
+{
+    let mut delays = delays.iter();
+    loop {
+        let error = match write().await {
+            Ok(()) => return Ok(()),
+            Err(error) if error.is_transient() => error,
+            Err(error) => return Err(WriteFailure::Persistent(error)),
+        };
+        let Some(delay) = delays.next() else {
+            return Err(WriteFailure::Exhausted(error));
+        };
+        tracing::warn!(%error, ?delay, "a database write was refused for now; trying again");
+        tokio::select! {
+            () = shutdown.cancelled() => return Err(WriteFailure::ShuttingDown(error)),
+            () = tokio::time::sleep(*delay) => {}
         }
     }
 }
@@ -4700,8 +4786,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ByteRange, HashEntryResponse, ORIGINAL_FILENAME_HEADER, PLACEHOLDER_PNG, echoed,
-        parse_range, ready_disk, rename_rejected, select_format, summary_disk_fields,
+        ByteRange, CancellationToken, HashEntryResponse, ORIGINAL_FILENAME_HEADER, PLACEHOLDER_PNG,
+        StoreError, UploadJobState, WriteFailure, echoed, parse_range, ready_disk, rename_rejected,
+        retry_transient, select_format, summary_disk_fields,
     };
 
     fn rendition(format: RenditionFormat) -> RenditionRecord {
@@ -9154,6 +9241,141 @@ mod tests {
         assert_eq!(first["asset"]["id"], winner.as_str());
         let (status, _) = send(&router, authorized("GET", &asset_uri("images", loser))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// A store holding one converting upload job, and that job's id.
+    async fn store_with_converting_job(
+        directory: &std::path::Path,
+    ) -> (crate::store::Store, String) {
+        let store = crate::store::Store::connect(&directory.join("atlas.sqlite3"))
+            .await
+            .unwrap();
+        let job_id = AssetId::generate(18).unwrap().to_string();
+        let asset_id = AssetId::generate(18).unwrap();
+        let created = store
+            .create_upload_job(
+                &crate::store::NewUploadJob {
+                    id: &job_id,
+                    asset_id: &asset_id,
+                    created_at: 1_700_000_000,
+                    source_format: SourceFormat::Png,
+                    bytes: 1,
+                    sha256: "abc",
+                    original_name: None,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(created, crate::store::CreateUploadJob::Created);
+        (store, job_id)
+    }
+
+    fn retry_delays() -> [Duration; 3] {
+        [Duration::from_millis(1); 3]
+    }
+
+    /// A busy database while a failure is recorded is waited out: the job
+    /// still reaches `failed` instead of holding its slot until a restart.
+    #[tokio::test]
+    async fn a_transient_error_recording_a_failure_is_retried() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, job_id) = store_with_converting_job(directory.path()).await;
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+
+        let written = retry_transient(&CancellationToken::new(), &retry_delays(), || {
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (store, job_id) = (&store, &job_id);
+            async move {
+                if call < 2 {
+                    return Err(StoreError::Database(sqlx::Error::PoolTimedOut));
+                }
+                store
+                    .fail_upload_job(job_id, 1_700_000_100, "image_too_large", "too large")
+                    .await
+            }
+        })
+        .await;
+        assert!(written.is_ok(), "{written:?}");
+        assert_eq!(calls.into_inner(), 3);
+        let job = store.upload_job(&job_id).await.unwrap().unwrap();
+        assert_eq!(job.state, UploadJobState::Failed);
+    }
+
+    /// A full database will not empty itself by waiting: it is tried once
+    /// and reported, not retried.
+    #[tokio::test]
+    async fn a_full_database_recording_a_failure_is_not_retried() {
+        use sqlx::{ConnectOptions, sqlite::SqliteConnectOptions};
+
+        let full = tokio::sync::Mutex::new(
+            SqliteConnectOptions::new()
+                .in_memory(true)
+                .connect()
+                .await
+                .unwrap(),
+        );
+        for statement in ["CREATE TABLE t (b BLOB)", "PRAGMA max_page_count = 2"] {
+            sqlx::query(statement)
+                .execute(&mut *full.lock().await)
+                .await
+                .unwrap();
+        }
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+
+        let written = retry_transient(&CancellationToken::new(), &retry_delays(), || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let full = &full;
+            async move {
+                sqlx::query("INSERT INTO t VALUES (zeroblob(100000))")
+                    .execute(&mut *full.lock().await)
+                    .await
+                    .map(|_| ())
+                    .map_err(StoreError::Database)
+            }
+        })
+        .await;
+        let Err(WriteFailure::Persistent(StoreError::Database(error))) = written else {
+            panic!("expected a persistent failure, got {written:?}");
+        };
+        assert_eq!(error.as_database_error().unwrap().code().unwrap(), "13");
+        assert_eq!(calls.into_inner(), 1);
+    }
+
+    /// Retries are bounded, and shutdown ends the wait for the next one.
+    #[tokio::test]
+    async fn retrying_a_transient_error_stops() {
+        let busy = || async { Err(StoreError::Database(sqlx::Error::PoolTimedOut)) };
+
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let written = retry_transient(&CancellationToken::new(), &retry_delays(), || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            busy()
+        })
+        .await;
+        assert!(
+            matches!(written, Err(WriteFailure::Exhausted(_))),
+            "{written:?}"
+        );
+        assert_eq!(calls.into_inner(), retry_delays().len() + 1);
+
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let written = tokio::time::timeout(
+            Duration::from_secs(5),
+            retry_transient(&shutdown, &[Duration::from_secs(3600)], || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                busy()
+            }),
+        )
+        .await
+        .expect("shutdown does not wait out the delay");
+        assert!(
+            matches!(written, Err(WriteFailure::ShuttingDown(_))),
+            "{written:?}"
+        );
+        assert_eq!(calls.into_inner(), 1);
     }
 
     /// Two synchronous uploads of the same bytes both pass the lookup before

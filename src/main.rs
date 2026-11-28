@@ -22,8 +22,12 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     tracing::info!(%bound_address, "Atlas API listening");
 
+    let stopping = state.clone();
     axum::serve(listener, app(state))
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            stopping.begin_shutdown();
+        })
         .await?;
 
     Ok(())
