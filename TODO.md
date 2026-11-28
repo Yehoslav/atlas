@@ -83,6 +83,16 @@ Placed at `examples/family-album/`.
       be shallow: the snapshot and originals only, with renditions regenerated
       after restore.
 
+### Video as documents
+
+- [x] **Accept MP4 and WebM as untouched documents.** Two more format values,
+      not a video collection and not a transcoder. MP4 is recognised by an
+      `ftyp` video brand and WebM by EBML magic plus a `webm` `DocType`; a
+      renamed container is refused. Video has its own
+      `ATLAS_MAX_VIDEO_BYTES` cap, is served inline with byte ranges, and keeps
+      the normal lifecycle. No duration, resolution, codec, poster frame or
+      thumbnail work is attempted.
+
 ### The example app
 
 - [x] **Scaffold.** `examples/family-album/` with Flask, `requirements.txt`, a

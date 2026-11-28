@@ -14,6 +14,9 @@ pub struct Config {
     pub id_length: usize,
     pub max_image_bytes: u64,
     pub max_document_bytes: u64,
+    /// Video files are stored untouched, so their cap is separate from the
+    /// document default and can be far larger.
+    pub max_video_bytes: u64,
     pub max_consumer_data_bytes: u64,
     /// The largest restore archive Atlas will accept, streamed to staging.
     /// Must exceed the source instance's data size; 0 is not allowed.
@@ -126,6 +129,15 @@ impl Config {
                 )?,
                 "ATLAS_MAX_DOCUMENT_BYTES",
             )?,
+            max_video_bytes: positive(
+                setting(
+                    &file.max_video_bytes,
+                    "ATLAS_MAX_VIDEO_BYTES",
+                    512 * 1024 * 1024,
+                    parse_u64,
+                )?,
+                "ATLAS_MAX_VIDEO_BYTES",
+            )?,
             max_consumer_data_bytes: positive(
                 setting(
                     &file.max_consumer_data_bytes,
@@ -221,6 +233,7 @@ struct FileConfig {
     id_length: Option<usize>,
     max_image_bytes: Option<u64>,
     max_document_bytes: Option<u64>,
+    max_video_bytes: Option<u64>,
     max_consumer_data_bytes: Option<u64>,
     backup_upload_max_bytes: Option<u64>,
     min_free_bytes: Option<u64>,
@@ -437,6 +450,7 @@ mod tests {
             "ATLAS_ID_LENGTH",
             "ATLAS_MAX_IMAGE_BYTES",
             "ATLAS_MAX_DOCUMENT_BYTES",
+            "ATLAS_MAX_VIDEO_BYTES",
             "ATLAS_MAX_CONSUMER_DATA_BYTES",
             "ATLAS_BACKUP_UPLOAD_MAX_BYTES",
             "ATLAS_MIN_FREE_BYTES",
@@ -469,6 +483,7 @@ mod tests {
         let config = Config::from_env().unwrap();
         assert_eq!(config.listen_addr, "127.0.0.1:3000");
         assert_eq!(config.id_length, super::DEFAULT_LENGTH);
+        assert_eq!(config.max_video_bytes, 512 * 1024 * 1024);
         assert_eq!(config.max_consumer_data_bytes, 64 * 1024);
         assert_eq!(config.backup_upload_max_bytes, 4 * 1024 * 1024 * 1024);
         assert_eq!(config.variant_widths, vec![320, 640, 960, 1280]);
@@ -487,6 +502,7 @@ mod tests {
             listen_addr = "0.0.0.0:9000"
             variant_widths = [400, 800]
             max_image_bytes = 1234
+            max_video_bytes = 5678
             max_consumer_data_bytes = 8192
             backup_upload_max_bytes = 12345
             min_free_bytes = 4096
@@ -500,6 +516,7 @@ mod tests {
         assert_eq!(config.listen_addr, "0.0.0.0:9000");
         assert_eq!(config.variant_widths, vec![400, 800]);
         assert_eq!(config.max_image_bytes, 1234);
+        assert_eq!(config.max_video_bytes, 5678);
         assert_eq!(config.max_consumer_data_bytes, 8192);
         assert_eq!(config.backup_upload_max_bytes, 12345);
         assert_eq!(config.min_free_bytes, 4096);

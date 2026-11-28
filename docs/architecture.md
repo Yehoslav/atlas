@@ -12,8 +12,9 @@ design record — the decisions and the reasoning behind them — is
   `trash`, are untyped, because they exist precisely to span collections.
 - **Kind and format are different things.** The *kind* is what an asset is for:
   images get renditions, documents do not. The *format* is its media type. The
-  documents collection accepts images too, so a diagram can be stored whole and
-  served as an attachment instead of being re-encoded into a picture.
+  documents collection accepts images and video too, so a diagram or a clip can
+  be stored whole and served untouched; video is container-checked and served
+  inline with byte ranges, never decoded.
 - **Content-addressed originals.** Identical bytes are the same asset. An upload
   whose original matches a live asset returns that asset, costs a hash rather
   than a conversion, and makes a retry after a timeout idempotent.

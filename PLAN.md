@@ -25,8 +25,10 @@ media files and media metadata only.
 - Preserve originals. Accept only web-ready image formats for processing, and
   those are exactly the formats Atlas itself produces, so a rendition can be
   uploaded again; reject camera RAW and other unconfigured formats even if
-  ImageMagick can read them. Accept PDF, legacy Word, and DOCX as unconverted
-  originals. `GET /api/v1/formats` reports the list from the same table the
+  ImageMagick can read them. Accept PDF, legacy Word, DOCX, MP4 and WebM as
+  unconverted originals. Video is container-checked only — no decoder, no
+  duration or codec inspection, no transcoding — and served inline with byte
+  ranges. `GET /api/v1/formats` reports the list from the same table the
   upload path validates against, so it cannot drift from it.
 - Generate fixed maximum-width renditions, defaulting to 320, 640, 960, and
   1280 pixels. Preserve aspect ratio, never upscale, and report actual output
@@ -308,8 +310,9 @@ collections.
   `201` after creating an asset, or `200` with the existing asset and
   `deduplicated: true` when those bytes are already live in this collection.
 - `POST /api/v1/documents` — the same upload for documents. `Content-Type` may
-  be any allowlisted format, images included; the file is stored and served
-  untouched, with no renditions.
+  be any allowlisted format, images and MP4/WebM video included; the file is
+  stored and served untouched, with no renditions. Video is container-checked
+  only and served inline with byte ranges.
 - `GET /api/v1/{kind}` — authenticated listing of that collection with `limit`,
   `offset`, `total`, `state` (`active`, `deleted`, `purged` or `all`), a `q`
   filename substring, a `mime` filter taking an exact media type or a group
@@ -416,11 +419,10 @@ collections.
 Public files support `ETag`, conditional requests, single byte ranges, a
 one-year immutable cache policy, and `X-Content-Type-Options: nosniff`. The one
 exception is a rendition URL that names no generation, which follows the
-current one and is cached for an hour. PDFs are
-served inline; Word files are served as attachments. Media paths use only
-opaque lowercase base36 IDs and a configured width profile, never filesystem
-paths or user-controlled names. Anything that fails ID validation resolves to
-`404`.
+current one and is cached for an hour. PDFs and MP4/WebM video are served
+inline; Word files are served as attachments. Media paths use only opaque
+lowercase base36 IDs and a configured width profile, never filesystem paths or
+user-controlled names. Anything that fails ID validation resolves to `404`.
 
 A retired asset — trashed or purged — is still a known ID, so its URLs resolve
 to an embedded placeholder with `Cache-Control: public, max-age=60` rather than
@@ -441,9 +443,9 @@ uploads, or arbitrary URL transformations.
   produces a clean error. Startup warns below the floor but still starts, so a
   restart onto a full disk can serve reads and be purged. `summary` reports the
   same free and total figures and the floor.
-- Defaults: 20 MiB per image, 50 MiB per document, 40 megapixels, and 12,000
-  pixels maximum on either image edge. Configure byte/pixel limits with
-  environment variables.
+- Defaults: 20 MiB per image, 50 MiB per document, 512 MiB per video, 40
+  megapixels, and 12,000 pixels maximum on either image edge. Configure
+  byte/pixel limits with environment variables.
 - Verify file signatures against the declared type. Signature mismatches,
   unsupported formats, empty files, byte overages, and decoded-dimension
   overages return clear errors.
@@ -570,7 +572,9 @@ do with media, and only a consumer with its own content database can answer.
 - Browser upload grants
 - Rich tagging and folder hierarchy beyond the flat opaque labels above
 - PDF/office rendering, OCR, and document conversion
-- Video transcoding and thumbnail pipelines
+- Video transcoding, poster frames and thumbnail pipelines. Storing and
+  delivering MP4/WebM untouched is implemented; anything that needs to decode
+  or re-encode the video is still a different product.
 - Remote object storage, multiple service instances, multi-tenancy, and
   distributed job queues. In-process re-render jobs and async upload
   conversions with SQLite state are implemented; a scheduler that coordinates

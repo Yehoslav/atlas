@@ -84,6 +84,8 @@ pub enum SourceFormat {
     Pdf,
     Doc,
     Docx,
+    Mp4,
+    Webm,
 }
 
 impl SourceFormat {
@@ -123,6 +125,8 @@ impl SourceFormat {
             Self::Docx => {
                 &["application/vnd.openxmlformats-officedocument.wordprocessingml.document"]
             }
+            Self::Mp4 => &["video/mp4"],
+            Self::Webm => &["video/webm"],
         }
     }
 
@@ -137,6 +141,8 @@ impl SourceFormat {
             "pdf" => Some(Self::Pdf),
             "doc" => Some(Self::Doc),
             "docx" => Some(Self::Docx),
+            "mp4" => Some(Self::Mp4),
+            "webm" => Some(Self::Webm),
             _ => None,
         }
     }
@@ -152,6 +158,8 @@ impl SourceFormat {
             Self::Pdf => "pdf",
             Self::Doc => "doc",
             Self::Docx => "docx",
+            Self::Mp4 => "mp4",
+            Self::Webm => "webm",
         }
     }
 
@@ -166,6 +174,8 @@ impl SourceFormat {
             Self::Pdf => "pdf",
             Self::Doc => "doc",
             Self::Docx => "docx",
+            Self::Mp4 => "mp4",
+            Self::Webm => "webm",
         }
     }
 
@@ -186,7 +196,7 @@ impl SourceFormat {
             Self::Avif => Some("AVIF"),
             Self::Jxl => Some("JXL"),
             Self::Heic => Some("HEIC"),
-            Self::Pdf | Self::Doc | Self::Docx => None,
+            Self::Pdf | Self::Doc | Self::Docx | Self::Mp4 | Self::Webm => None,
         }
     }
 
@@ -195,7 +205,7 @@ impl SourceFormat {
     /// Queries about what an upload *could* be — "which media types may this
     /// collection contain" — are answered from this list rather than a second
     /// one written beside it, which is how the two start disagreeing.
-    pub const ALL: [SourceFormat; 9] = [
+    pub const ALL: [SourceFormat; 11] = [
         SourceFormat::Jpeg,
         SourceFormat::Png,
         SourceFormat::Webp,
@@ -205,6 +215,8 @@ impl SourceFormat {
         SourceFormat::Pdf,
         SourceFormat::Doc,
         SourceFormat::Docx,
+        SourceFormat::Mp4,
+        SourceFormat::Webm,
     ];
 
     /// The collection a file of this format belongs in by default.
@@ -216,12 +228,17 @@ impl SourceFormat {
             Self::Jpeg | Self::Png | Self::Webp | Self::Avif | Self::Jxl | Self::Heic => {
                 Kind::Image
             }
-            Self::Pdf | Self::Doc | Self::Docx => Kind::Document,
+            Self::Pdf | Self::Doc | Self::Docx | Self::Mp4 | Self::Webm => Kind::Document,
         }
     }
 
     pub fn is_image(self) -> bool {
         self.magick_name().is_some()
+    }
+
+    /// A container Atlas stores and serves without decoding its contents.
+    pub fn is_video(self) -> bool {
+        matches!(self, Self::Mp4 | Self::Webm)
     }
 
     pub fn fallback(self, opaque: bool) -> RenditionFormat {
@@ -232,7 +249,7 @@ impl SourceFormat {
             // too; an opaque source is better served by JPEG's ubiquity.
             Self::Webp | Self::Avif | Self::Jxl | Self::Heic if opaque => RenditionFormat::Jpeg,
             Self::Webp | Self::Avif | Self::Jxl | Self::Heic => RenditionFormat::Png,
-            Self::Pdf | Self::Doc | Self::Docx => RenditionFormat::Png,
+            Self::Pdf | Self::Doc | Self::Docx | Self::Mp4 | Self::Webm => RenditionFormat::Png,
         }
     }
 }

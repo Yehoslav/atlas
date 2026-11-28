@@ -36,6 +36,7 @@ variant_widths = [320, 640, 960, 1280]
 
 max_image_bytes = 20971520
 max_document_bytes = 52428800
+max_video_bytes = 536870912
 max_consumer_data_bytes = 65536
 backup_upload_max_bytes = 4294967296
 min_free_bytes = 1073741824
@@ -64,6 +65,7 @@ Environment variables override the file, which is useful for per-host values:
 | `ATLAS_ID_LENGTH` | `18` | Asset ID length, 12–24 characters |
 | `ATLAS_MAX_IMAGE_BYTES` | 20 MiB | Streaming image-upload limit |
 | `ATLAS_MAX_DOCUMENT_BYTES` | 50 MiB | Streaming document-upload limit |
+| `ATLAS_MAX_VIDEO_BYTES` | 512 MiB | Streaming limit for `video/mp4` and `video/webm`; stored untouched |
 | `ATLAS_MAX_CONSUMER_DATA_BYTES` | 64 KiB | Cap on a consumer's opaque `data` |
 | `ATLAS_BACKUP_UPLOAD_MAX_BYTES` | 4 GiB | Streaming limit for a restore bundle; must exceed the source instance's data size |
 | `ATLAS_MIN_FREE_BYTES` | 1 GiB | Free space the data volume must keep before uploads are refused; `0` disables the check |

@@ -484,7 +484,81 @@ pub fn validate_signature(format: SourceFormat, prefix: &[u8]) -> bool {
             .any(|window| window == b"%PDF-"),
         SourceFormat::Doc => prefix.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
         SourceFormat::Docx => prefix.starts_with(b"PK\x03\x04"),
+        SourceFormat::Mp4 => mp4_video(prefix),
+        SourceFormat::Webm => webm_video(prefix),
     }
+}
+
+/// An ISO base media file whose brands say video, not a still image.
+///
+/// MP4 and the still-image ISOBMFF formats share the `ftyp` box, so a brand
+/// list is the only decoder-free way to tell them apart. The image brands are
+/// excluded explicitly: an AVIF or HEIC renamed `.mp4` must not slip into the
+/// documents collection.
+fn mp4_video(prefix: &[u8]) -> bool {
+    const VIDEO_BRANDS: &[&str] = &[
+        "isom", "iso2", "iso3", "iso4", "iso5", "iso6", "iso8", "iso9", "mp41", "mp42", "avc1",
+        "M4V ", "M4VP", "dash", "mmp4", "MSNV",
+    ];
+    const IMAGE_BRANDS: &[&str] = &[
+        "avif", "avis", "heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs",
+    ];
+    iso_brand(prefix, VIDEO_BRANDS) && !iso_brand(prefix, IMAGE_BRANDS)
+}
+
+/// A WebM file: the EBML magic plus a `DocType` of exactly `webm`.
+///
+/// Matroska (`DocType` `matroska`) is refused: it is a general-purpose
+/// container, not the web profile browsers play. No codec is inspected.
+fn webm_video(prefix: &[u8]) -> bool {
+    prefix.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+        && ebml_doctype(prefix) == Some(b"webm".as_slice())
+}
+
+/// The EBML header's `DocType` value, without decoding the document.
+fn ebml_doctype(bytes: &[u8]) -> Option<&[u8]> {
+    // Element IDs in the EBML header are two bytes, so the walk is a simple
+    // sequence of (id, size, body) pairs inside the header element.
+    let mut offset = 4;
+    let (size, length) = ebml_vint(&bytes[offset..])?;
+    let header_end = offset + length + usize::try_from(size).ok()?;
+    if header_end > bytes.len() {
+        return None;
+    }
+    offset += length;
+    while offset + 2 <= header_end {
+        let id = u16::from_be_bytes([bytes[offset], bytes[offset + 1]]);
+        let (size, length) = ebml_vint(&bytes[offset + 2..])?;
+        let start = offset + 2 + length;
+        let end = start + usize::try_from(size).ok()?;
+        if end > header_end {
+            return None;
+        }
+        if id == 0x4282 {
+            return Some(&bytes[start..end]);
+        }
+        offset = end;
+    }
+    None
+}
+
+/// Decode one EBML variable-length integer: the value and its byte length.
+fn ebml_vint(bytes: &[u8]) -> Option<(u64, usize)> {
+    let first = *bytes.first()?;
+    let length = first.leading_zeros() as usize + 1;
+    if length > 8 || bytes.len() < length {
+        return None;
+    }
+    let mask = if length == 8 {
+        0
+    } else {
+        (0xFF_u16 >> length) as u8
+    };
+    let mut value = u64::from(first & mask);
+    for byte in &bytes[1..length] {
+        value = (value << 8) | u64::from(*byte);
+    }
+    Some((value, length))
 }
 
 /// Whether the file is an ISO base media file carrying one of `brands`.
@@ -532,7 +606,9 @@ pub fn detect_multiframe(format: SourceFormat, bytes: &[u8]) -> Option<String> {
         | SourceFormat::Jxl
         | SourceFormat::Pdf
         | SourceFormat::Doc
-        | SourceFormat::Docx => None,
+        | SourceFormat::Docx
+        | SourceFormat::Mp4
+        | SourceFormat::Webm => None,
     }
 }
 
@@ -837,6 +913,51 @@ pub(crate) mod tests {
         assert!(validate_signature(SourceFormat::Webp, b"RIFF\0\0\0\0WEBP"));
     }
 
+    /// An EBML header with one `DocType` element, for the WebM check.
+    fn webm_with_doctype(doc_type: &[u8]) -> Vec<u8> {
+        let mut body = vec![0x42, 0x82, 0x80 | doc_type.len() as u8];
+        body.extend_from_slice(doc_type);
+        let mut bytes = vec![0x1a, 0x45, 0xdf, 0xa3, 0x80 | body.len() as u8];
+        bytes.extend(body);
+        bytes.extend_from_slice(b"\0\0\0\0");
+        bytes
+    }
+
+    #[test]
+    fn video_containers_are_told_apart_by_brand_and_doctype() {
+        let mp4 = b"\0\0\0\x18ftypisom\0\0\0\0isommp42";
+        assert!(validate_signature(SourceFormat::Mp4, mp4));
+        assert!(!validate_signature(SourceFormat::Webm, mp4));
+        assert!(!validate_signature(
+            SourceFormat::Mp4,
+            &webm_with_doctype(b"webm")
+        ));
+
+        // Still-image brands share `ftyp` and must not become videos.
+        for image_brand in [b"avif".as_slice(), b"avis", b"heic", b"hevc"] {
+            let mut bytes = b"\0\0\0\x18ftyp".to_vec();
+            bytes.extend_from_slice(image_brand);
+            bytes.extend_from_slice(b"\0\0\0\0");
+            bytes.extend_from_slice(image_brand);
+            bytes.extend_from_slice(b"mif1");
+            assert!(
+                !validate_signature(SourceFormat::Mp4, &bytes),
+                "{:?} was accepted as MP4",
+                String::from_utf8_lossy(image_brand)
+            );
+        }
+
+        assert!(validate_signature(
+            SourceFormat::Webm,
+            &webm_with_doctype(b"webm")
+        ));
+        assert!(!validate_signature(
+            SourceFormat::Webm,
+            &webm_with_doctype(b"matroska")
+        ));
+        assert!(!validate_signature(SourceFormat::Webm, b"\x1a\x45\xdf\xa3"));
+    }
+
     #[test]
     fn image_dimensions_are_parsed() {
         let dimensions = parse_dimensions(b"640 480 true").unwrap();
@@ -1010,6 +1131,8 @@ pub(crate) mod tests {
             SourceFormat::Pdf,
             SourceFormat::Doc,
             SourceFormat::Docx,
+            SourceFormat::Mp4,
+            SourceFormat::Webm,
         ] {
             assert!(detect_multiframe(format, &isobmff(b"hevc", Some(b"pict"), 9)).is_none());
         }
