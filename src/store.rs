@@ -430,6 +430,18 @@ pub enum InsertOutcome {
     DuplicateId,
 }
 
+/// How publishing a synchronous upload ended.
+#[derive(Debug, Eq, PartialEq)]
+pub enum PublishAsset {
+    /// The asset row and its renditions are committed.
+    Created,
+    /// A live asset with the same bytes in the same collection was committed
+    /// while this one was being converted; nothing was inserted.
+    Deduplicated(AssetId),
+    /// The id lost a race; the caller retries under a fresh one.
+    DuplicateId,
+}
+
 impl Store {
     pub async fn connect(path: &Path) -> Result<Self, StoreError> {
         let options = SqliteConnectOptions::new()
@@ -516,6 +528,37 @@ impl Store {
             .collect())
     }
 
+    /// Publish a synchronous upload: the hash is checked again and the rows
+    /// are inserted in one transaction.
+    ///
+    /// The lookup before conversion is only an optimisation. Two uploads of
+    /// the same bytes can both pass it and then wait for conversion permits
+    /// side by side, so the check that decides is this one. The transaction
+    /// is immediate, as [`Self::promote_upload_job`]'s is: SQLite admits one
+    /// writer at a time, so a second publish of the same bytes, sync or
+    /// async, reads the first one's row instead of racing it.
+    pub async fn publish_asset(
+        &self,
+        asset: &AssetRecord,
+        renditions: &[RenditionRecord],
+    ) -> Result<PublishAsset, StoreError> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let kind = asset.kind.unwrap_or(Kind::Image);
+        if let Some(existing) = Self::live_by_sha256(&mut transaction, &asset.sha256, kind).await? {
+            return Ok(PublishAsset::Deduplicated(existing));
+        }
+        match Self::insert_asset_rows(&mut transaction, asset, renditions).await? {
+            InsertOutcome::Created => {
+                transaction.commit().await?;
+                Ok(PublishAsset::Created)
+            }
+            InsertOutcome::DuplicateId => Ok(PublishAsset::DuplicateId),
+        }
+    }
+
+    /// Insert an asset without the hash check, for tests that need several
+    /// assets with the same bytes.
+    #[cfg(test)]
     pub async fn insert_asset(
         &self,
         asset: &AssetRecord,
@@ -527,6 +570,25 @@ impl Store {
             transaction.commit().await?;
         }
         Ok(outcome)
+    }
+
+    /// The oldest live asset with these bytes in this collection, read inside
+    /// a caller's transaction.
+    async fn live_by_sha256(
+        connection: &mut sqlx::SqliteConnection,
+        sha256: &str,
+        kind: Kind,
+    ) -> Result<Option<AssetId>, StoreError> {
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM assets
+             WHERE sha256 = ? AND kind = ? AND deleted_at IS NULL
+             ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(sha256)
+        .bind(kind.key())
+        .fetch_optional(&mut *connection)
+        .await?;
+        Ok(existing.and_then(|id| AssetId::parse(&id).ok()))
     }
 
     /// The asset row and its renditions, inside a caller's transaction. A
@@ -1117,16 +1179,7 @@ impl Store {
         }
 
         let kind = asset.kind.unwrap_or(Kind::Image);
-        let existing: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM assets
-             WHERE sha256 = ? AND kind = ? AND deleted_at IS NULL
-             ORDER BY created_at ASC LIMIT 1",
-        )
-        .bind(&asset.sha256)
-        .bind(kind.key())
-        .fetch_optional(&mut *transaction)
-        .await?;
-        let existing = existing.and_then(|id| AssetId::parse(&id).ok());
+        let existing = Self::live_by_sha256(&mut transaction, &asset.sha256, kind).await?;
 
         let (result_id, deduplicated) = match &existing {
             Some(existing) => (existing.clone(), true),
@@ -1225,7 +1278,8 @@ impl Store {
     /// the file again, not to resurrect an old one. The kind is part of the
     /// lookup because identical bytes mean different things in different
     /// collections - a document must never answer a request for an image that
-    /// needs renditions. This is best effort by design: see
+    /// needs renditions. Uploads ask this before converting, to save the
+    /// conversion; [`Self::publish_asset`] asks again where it decides. See
     /// `migrations/README.md` for why a unique index is not an option.
     pub async fn find_live_by_sha256(
         &self,
@@ -1882,7 +1936,9 @@ fn state_from(row: &sqlx::sqlite::SqliteRow) -> AssetState {
 mod tests {
     use sqlx::{Acquire, Row};
 
-    use super::{InsertOutcome, ReRenderJobOutcome, ReRenderJobState, Store, StoreError};
+    use super::{
+        InsertOutcome, PublishAsset, ReRenderJobOutcome, ReRenderJobState, Store, StoreError,
+    };
     use crate::{
         MIGRATION_FILES,
         ident::{AssetId, DEFAULT_LENGTH},
@@ -1949,6 +2005,42 @@ mod tests {
         let mut sorted = MIGRATION_FILES.to_vec();
         sorted.sort_unstable();
         assert_eq!(sorted, MIGRATION_FILES, "migrations are applied in order");
+    }
+
+    /// The publish is where a synchronous upload's dedup is decided: a live
+    /// asset with the same bytes in the same collection wins, and nothing is
+    /// inserted. A trashed one or one in the other collection does not.
+    #[tokio::test]
+    async fn publish_resolves_to_a_live_asset_with_the_same_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, existing) = store_with_asset(directory.path()).await;
+
+        let late = AssetId::generate(DEFAULT_LENGTH).unwrap();
+        let outcome = store
+            .publish_asset(&record(&late), &[rendition()])
+            .await
+            .unwrap();
+        assert_eq!(outcome, PublishAsset::Deduplicated(existing.clone()));
+        assert!(store.get_asset(&late).await.unwrap().is_none());
+
+        let document = AssetId::generate(DEFAULT_LENGTH).unwrap();
+        let mut document_record = record(&document);
+        document_record.kind = Some(Kind::Document);
+        let outcome = store.publish_asset(&document_record, &[]).await.unwrap();
+        assert_eq!(outcome, PublishAsset::Created, "another collection");
+
+        store.mark_deleted(&existing, 1_700_000_100).await.unwrap();
+        let outcome = store
+            .publish_asset(&record(&late), &[rendition()])
+            .await
+            .unwrap();
+        assert_eq!(outcome, PublishAsset::Created, "a trashed asset");
+        assert!(store.get_asset(&late).await.unwrap().is_some());
+
+        let mut taken = record(&late);
+        taken.sha256 = "other".to_owned();
+        let outcome = store.publish_asset(&taken, &[]).await.unwrap();
+        assert_eq!(outcome, PublishAsset::DuplicateId);
     }
 
     #[tokio::test]

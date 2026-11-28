@@ -42,9 +42,9 @@ use crate::{
         AssetRecord, AssetState, Kind, RenditionFormat, RenditionRecord, SourceFormat, StoredAsset,
     },
     store::{
-        CreateUploadJob, DEFAULT_LIST_LIMIT, InsertOutcome, ListQuery, MAX_LIST_LIMIT,
-        NewUploadJob, Order, PromoteUpload, ReRenderJobOutcome, ReRenderJobState, Sort,
-        StateFilter, StoreError, UploadJobRow, UploadJobState,
+        CreateUploadJob, DEFAULT_LIST_LIMIT, ListQuery, MAX_LIST_LIMIT, NewUploadJob, Order,
+        PromoteUpload, PublishAsset, ReRenderJobOutcome, ReRenderJobState, Sort, StateFilter,
+        StoreError, UploadJobRow, UploadJobState,
     },
 };
 
@@ -896,14 +896,30 @@ async fn create_asset(
     // The bytes on disk are already final. If this ID lost a race, generate a
     // new one and rename the directory rather than reprocessing the upload.
     let stored = loop {
-        match state.store.insert_asset(&record, &renditions).await {
-            Ok(InsertOutcome::Created) => {
+        match state.store.publish_asset(&record, &renditions).await {
+            Ok(PublishAsset::Created) => {
                 break StoredAsset {
                     asset: record,
                     renditions,
                 };
             }
-            Ok(InsertOutcome::DuplicateId) if attempts < MAX_ID_ATTEMPTS => {
+            // The same bytes were published while these converted. The answer
+            // is the one the lookup before conversion would have given.
+            Ok(PublishAsset::Deduplicated(existing)) => {
+                let _ = fs::remove_dir_all(&final_dir).await;
+                let asset = state
+                    .store
+                    .get_asset(&existing)
+                    .await
+                    .map_err(ApiError::internal)?
+                    .ok_or_else(|| ApiError::internal("the duplicate asset vanished mid-upload"))?;
+                return Ok((
+                    StatusCode::OK,
+                    Json(AssetResponse::from(&asset).deduplicated()),
+                )
+                    .into_response());
+            }
+            Ok(PublishAsset::DuplicateId) if attempts < MAX_ID_ATTEMPTS => {
                 attempts += 1;
                 let next = AssetId::generate(state.config.id_length).map_err(ApiError::internal)?;
                 let next_dir = state.asset_dir(&next);
@@ -913,7 +929,7 @@ async fn create_asset(
                 record.id = next;
                 final_dir = next_dir;
             }
-            Ok(InsertOutcome::DuplicateId) => {
+            Ok(PublishAsset::DuplicateId) => {
                 let _ = fs::remove_dir_all(&final_dir).await;
                 return Err(ApiError::internal(
                     "could not allocate a unique asset ID after repeated collisions",
@@ -9138,6 +9154,59 @@ mod tests {
         assert_eq!(first["asset"]["id"], winner.as_str());
         let (status, _) = send(&router, authorized("GET", &asset_uri("images", loser))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// Two synchronous uploads of the same bytes both pass the lookup before
+    /// conversion and then wait for a permit; the publish looks again, so
+    /// the second one answers with the first one's asset.
+    #[tokio::test]
+    async fn concurrent_identical_sync_uploads_converge_on_one_asset() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("atlas");
+        let state = AppState::new(test_config(data_dir.clone())).await.unwrap();
+        let held = hold_conversions(&state).await;
+        let router = app(state);
+        let bytes = write_test_image(&directory.path().join("twin.png"), "400x300");
+
+        let uploads: Vec<_> = (0..2)
+            .map(|_| {
+                let router = router.clone();
+                let bytes = bytes.clone();
+                tokio::spawn(async move { send(&router, upload_request("image/png", bytes)).await })
+            })
+            .collect();
+        // Both are staged and past the lookup, waiting for a permit.
+        for _ in 0..100 {
+            if std::fs::read_dir(data_dir.join("staging")).unwrap().count() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(uploads.iter().all(|upload| !upload.is_finished()));
+
+        drop(held);
+        let mut answers = Vec::new();
+        for upload in uploads {
+            answers.push(upload.await.unwrap());
+        }
+        answers.sort_by_key(|(status, _)| status.as_u16());
+        let [(ok, repeated), (created, first)] = <[_; 2]>::try_from(answers).unwrap();
+        assert_eq!(created, StatusCode::CREATED, "{first}");
+        assert_eq!(ok, StatusCode::OK, "{repeated}");
+        assert_eq!(repeated["id"], first["id"]);
+        assert_eq!(repeated["deduplicated"], true, "{repeated}");
+        assert_eq!(image_total(&router).await, 1);
+
+        assert_eq!(
+            std::fs::read_dir(data_dir.join("assets")).unwrap().count(),
+            1,
+            "the second conversion's files are not left behind"
+        );
+        assert_eq!(
+            std::fs::read_dir(data_dir.join("staging")).unwrap().count(),
+            0
+        );
     }
 
     /// Refusal stays synchronous: bytes, signature and frame count are

@@ -248,7 +248,8 @@ Uploads are content-addressed within their collection. If the exact bytes are
 already live there, nothing is written or converted and the response is `200`
 with the existing asset and `"deduplicated": true`. A duplicate is not an
 error, and the alternative is paying for a conversion and storing the result
-twice. `POST /api/v1/assets/by-hash` asks the same question before the bytes
+twice. Identical bytes uploaded at the same time converge too: one upload is
+`201`, the others `200` with its asset. `POST /api/v1/assets/by-hash` asks the same question before the bytes
 are sent.
 
 The default rendition widths are 320, 640, 960, and 1280 pixels. They preserve
