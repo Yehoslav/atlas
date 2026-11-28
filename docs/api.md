@@ -164,8 +164,10 @@ as an attachment instead of being re-encoded into a picture.
   archive. A second concurrent backup is `409 backup_in_progress`, and a
   volume that cannot hold another copy is `507 insufficient_storage`. The
   bundle is an uncompressed `application/x-tar` pairing a `VACUUM INTO`
-  database snapshot with `assets/` and `trash/`. See [Backup and
-  restore](#backup-and-restore).
+  database snapshot with `assets/` and `trash/`. With `?shallow=true` it keeps
+  the snapshot and every original, but omits rendition files and rendition
+  rows, trading restore-time regeneration for a much smaller bundle. See
+  [Backup and restore](#backup-and-restore).
 - `GET /api/v1/backups` — authenticated listing of stored bundles with `id`,
   `bytes`, and `created_at`, newest first. There is no automatic retention: a
   bundle costs roughly the data directory, and deleting one is the operator's
@@ -754,13 +756,15 @@ different set of `assets/` directories makes every asset undeliverable. A
 backup bundle therefore pairs both halves in one `application/x-tar`:
 
 - `manifest.json` — `format_version`, `created_at`, row counts, the snapshot's
-  `schema_version`, the SHA-256 of `atlas.sqlite3`, and informational instance
-  facts (ID length, rendition widths, accepted formats).
+  `schema_version`, the SHA-256 of `atlas.sqlite3`, informational instance
+  facts (ID length, rendition widths, accepted formats), and whether the bundle
+  is shallow.
 - `atlas.sqlite3` — a `VACUUM INTO` snapshot taken first. WAL mode means
   copying the live database file alone can miss committed rows; `VACUUM INTO`
   is the consistent cut, and it compacts.
 - `assets/…` and `trash/…` — copied after the snapshot at their on-disk
-  layout. `staging/` and the generated sRGB profile are excluded.
+  layout. `staging/` and the generated sRGB profile are excluded. A shallow
+  bundle includes only the `original.…` file in each asset directory.
 
 Creation refuses when another backup is running or when the volume cannot hold
 a second copy. Purges, deletes and restores from the trash are held for the
@@ -776,7 +780,10 @@ sweeps them after a restore.
 
 Restore is a replacement at a point in time, never a merge. Upload the archive
 to validate it; the response report says what would change and warns that
-assets and edits created after the snapshot will be lost. Applying takes the
+assets and edits created after the snapshot will be lost. Async uploads that
+were still converting are not in the bundle, so restore marks those jobs
+failed and the file must be uploaded again. A shallow bundle is accepted, but
+its images have no renditions until they are generated again. Applying takes the
 requests out of service while the staged directories and database are renamed
 into place. The restored database is opened, migrations for an older snapshot
 apply, and the startup recovery path runs before serving resumes. Asset IDs

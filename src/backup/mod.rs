@@ -77,6 +77,11 @@ pub(crate) struct BackupManifest {
     pub database_sha256: String,
     /// Informational facts about the instance that made the bundle.
     pub instance: InstanceFacts,
+    /// A shallow bundle carries the database snapshot and originals, but no
+    /// renditions. Restore leaves the assets without renditions until they are
+    /// regenerated.
+    #[serde(default)]
+    pub shallow: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, utoipa::ToSchema)]
@@ -736,6 +741,98 @@ mod tests {
             );
             assert!(!journal_path(&data).exists());
         }
+    }
+
+    #[tokio::test]
+    async fn a_shallow_backup_restores_originals_without_renditions() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        let router = app(state);
+
+        let (status, image) = send(&router, generated_png()).await;
+        assert_eq!(status, StatusCode::CREATED, "{image}");
+        let id = image["id"].as_str().unwrap().to_owned();
+        assert!(!image["renditions"].as_array().unwrap().is_empty());
+
+        let (status, backup) = send(&router, request("POST", "/api/v1/backups?shallow=true")).await;
+        assert_eq!(status, StatusCode::CREATED, "{backup}");
+        assert_eq!(backup["manifest"]["shallow"], true);
+        assert_eq!(backup["manifest"]["counts"]["renditions"], 0);
+        let backup_id = backup["id"].as_str().unwrap().to_owned();
+
+        let (status, archive) =
+            download(&router, &format!("/api/v1/backups/{backup_id}/archive")).await;
+        assert_eq!(status, StatusCode::OK);
+        let restore = Request::builder()
+            .method("POST")
+            .uri("/api/v1/backups/restore")
+            .header("authorization", "Bearer prototype-test-token")
+            .header("content-type", "application/x-tar")
+            .body(Body::from(archive))
+            .unwrap();
+        let (status, report) = send(&router, restore).await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert_eq!(report["manifest"]["shallow"], true);
+        assert!(
+            report["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|warning| warning.as_str().unwrap().contains("shallow"))
+        );
+        let upload_id = report["upload_id"].as_str().unwrap().to_owned();
+        let (status, applied) = send(
+            &router,
+            request(
+                "POST",
+                &format!("/api/v1/backups/restore/{upload_id}/apply"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+
+        let (status, restored) =
+            send(&router, request("GET", &format!("/api/v1/images/{id}"))).await;
+        assert_eq!(status, StatusCode::OK, "{restored}");
+        assert_eq!(restored["renditions"].as_array().unwrap().len(), 0);
+        let (status, body) = download(&router, &format!("/media/{id}/original")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restoring_marks_in_flight_uploads_failed() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        let asset_id = crate::ident::AssetId::generate(18).unwrap();
+        let job_id = "uploadjob000000001";
+        let now = crate::unix_now().unwrap();
+        let created = state
+            .store
+            .create_upload_job(
+                &crate::store::NewUploadJob {
+                    id: job_id,
+                    asset_id: &asset_id,
+                    created_at: now,
+                    source_format: crate::model::SourceFormat::Png,
+                    bytes: 10,
+                    sha256: "abc",
+                    original_name: None,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(created, crate::store::CreateUploadJob::Created);
+
+        crate::api::fail_restored_upload_jobs(&state).await;
+        let job = state.store.upload_job(job_id).await.unwrap().unwrap();
+        assert_eq!(job.state, crate::store::UploadJobState::Failed);
+        assert_eq!(job.error_code.as_deref(), Some("restore_dropped_upload"));
     }
 
     #[tokio::test]

@@ -1934,6 +1934,33 @@ impl Store {
         Ok(())
     }
 
+    /// Make a snapshot shallow: keep the assets but drop every rendition row.
+    ///
+    /// A shallow bundle carries only originals, so the restored database must
+    /// not advertise renditions whose files were not copied. The original and
+    /// its dimensions stay; the consumer can generate renditions again.
+    pub async fn strip_renditions(path: &Path) -> Result<(), StoreError> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        let mut transaction = pool.begin().await?;
+        sqlx::query("DELETE FROM renditions")
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("DELETE FROM superseded_renditions")
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        pool.close().await;
+        Ok(())
+    }
+
     /// Check and describe a database snapshot without touching the live store.
     ///
     /// Read-only on purpose: a restore upload is untrusted input, and opening

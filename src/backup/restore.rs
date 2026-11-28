@@ -282,6 +282,11 @@ async fn validate(
             "The database row counts do not match the manifest.",
         ));
     }
+    if manifest.shallow && (inspection.renditions != 0 || inspection.superseded_renditions != 0) {
+        return Err(invalid_backup(
+            "A shallow bundle must not carry rendition rows; its snapshot would name files it does not contain.",
+        ));
+    }
     verify_directories(
         &tree,
         &inspection.live_asset_ids,
@@ -289,11 +294,21 @@ async fn validate(
     )?;
 
     let configuration_differences = configuration_differences(&manifest.instance, state);
-    let warnings = vec![
+    let mut warnings = vec![
         "Applying this restore replaces the live database and all asset files; assets and \
          edits created after the bundle's snapshot will be lost."
             .to_owned(),
+        "Async uploads that were still converting are not part of the bundle; they will be \
+         marked failed and must be uploaded again."
+            .to_owned(),
     ];
+    if manifest.shallow {
+        warnings.push(
+            "This is a shallow bundle: renditions were not copied. Restored images have no \
+             renditions until they are regenerated."
+                .to_owned(),
+        );
+    }
 
     let report = RestoreReport {
         upload_id: upload_id.to_owned(),

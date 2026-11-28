@@ -10,19 +10,29 @@ use std::{
 
 use axum::{
     Json,
-    extract::{Path as AxumPath, State},
+    extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode},
     response::Response,
 };
+use serde::Deserialize;
 use tar::{Builder, EntryType, Header, HeaderMode};
 use tokio::fs as async_fs;
 
 use crate::{AppState, api, disk, error::ApiError, media::sha256_file};
 
+/// Whether a new bundle may omit rendition files.
+#[derive(Deserialize, utoipa::IntoParams)]
+pub(crate) struct CreateBackupQuery {
+    /// Bundle only the database snapshot and originals. Restored assets have
+    /// no renditions until they are regenerated.
+    shallow: Option<bool>,
+}
+
 /// `POST /api/v1/backups`.
 #[utoipa::path(
     post,
     path = "/api/v1/backups",
+    params(CreateBackupQuery),
     responses((status = 201, description = "A consistent bundle was written.", body = CreatedBackup),
         (status = 401, description = "Missing or invalid token.", body = crate::error::ErrorResponse),
         (status = 409, description = "Another backup is already running.", body = crate::error::ErrorResponse),
@@ -31,8 +41,10 @@ use crate::{AppState, api, disk, error::ApiError, media::sha256_file};
 pub(crate) async fn create_backup(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<CreateBackupQuery>,
 ) -> Result<(StatusCode, Json<CreatedBackup>), ApiError> {
     api::authorize(&state, &headers)?;
+    let shallow = query.shallow.unwrap_or(false);
     // Detach the work from this connection. A client that disconnects must not
     // drop the backup or restore gate while the copy is still running.
     tokio::spawn(async move {
@@ -42,13 +54,16 @@ pub(crate) async fn create_backup(
         let Ok(_gate) = state.restore_gate.try_read() else {
             return Err(restore_in_progress());
         };
-        create(&state).await
+        create(&state, shallow).await
     })
     .await
     .map_err(ApiError::internal)?
 }
 
-async fn create(state: &AppState) -> Result<(StatusCode, Json<CreatedBackup>), ApiError> {
+async fn create(
+    state: &AppState,
+    shallow: bool,
+) -> Result<(StatusCode, Json<CreatedBackup>), ApiError> {
     // A second backup would double the disk cost and race the purge pause.
     let _backup_guard = state.backup_lock.clone().try_lock_owned().map_err(|_| {
         ApiError::conflict(
@@ -60,7 +75,7 @@ async fn create(state: &AppState) -> Result<(StatusCode, Json<CreatedBackup>), A
     // Keep delete and restore-from-trash out of the snapshot-and-copy window.
     let _lifecycle = state.lifecycle_lock.write().await;
 
-    ensure_backup_space(state).await?;
+    ensure_backup_space(state, shallow).await?;
 
     let created_at = crate::unix_now().map_err(ApiError::internal)?;
     let id = random_id().map_err(ApiError::internal)?;
@@ -71,7 +86,7 @@ async fn create(state: &AppState) -> Result<(StatusCode, Json<CreatedBackup>), A
 
     let snapshot = staging.join(format!("{id}.sqlite3"));
     let tar_path = staging.join(format!("{id}.tar"));
-    let result = create_inner(state, &id, created_at, &snapshot, &tar_path).await;
+    let result = create_inner(state, &id, created_at, shallow, &snapshot, &tar_path).await;
     if result.is_err() {
         let _ = async_fs::remove_file(&snapshot).await;
         let _ = async_fs::remove_file(&tar_path).await;
@@ -89,6 +104,7 @@ async fn create_inner(
     state: &AppState,
     id: &str,
     created_at: i64,
+    shallow: bool,
     snapshot: &Path,
     tar_path: &Path,
 ) -> Result<CreatedBackup, ApiError> {
@@ -102,6 +118,11 @@ async fn create_inner(
         .snapshot_to(snapshot)
         .await
         .map_err(ApiError::internal)?;
+    if shallow {
+        crate::store::Store::strip_renditions(snapshot)
+            .await
+            .map_err(ApiError::internal)?;
+    }
     let inspection = crate::store::Store::inspect_snapshot(snapshot)
         .await
         .map_err(ApiError::internal)?;
@@ -125,6 +146,7 @@ async fn create_inner(
                 .map(|format| format.mime_type().to_owned())
                 .collect(),
         },
+        shallow,
     };
 
     let data_dir = state.config.data_dir.clone();
@@ -141,6 +163,7 @@ async fn create_inner(
             &manifest_for_tar,
             &live_ids,
             &trashed_ids,
+            shallow,
         )
     })
     .await
@@ -271,38 +294,43 @@ pub(crate) async fn delete_backup(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn ensure_backup_space(state: &AppState) -> Result<(), ApiError> {
+async fn ensure_backup_space(state: &AppState, shallow: bool) -> Result<(), ApiError> {
     let data_dir = state.config.data_dir.clone();
-    let needed = tokio::task::spawn_blocking(move || bundle_size(&data_dir))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(ApiError::internal)?;
+    let (media, database) = tokio::task::spawn_blocking(move || {
+        let media = bundle_size(&data_dir, shallow)?;
+        let database = fs::metadata(data_dir.join(DATABASE_MEMBER))
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        Ok::<_, io::Error>((media, database))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
     let floor = state.config.min_free_bytes;
     let space = disk::space(&state.config.data_dir).map_err(ApiError::internal)?;
-    // The staging tar is the second full copy; the snapshot is a third but
-    // small next to the media. Refusing before the snapshot is what protects
-    // the live data the backup exists to save.
-    if space.free_bytes < needed.saturating_mul(2).saturating_add(floor) {
-        return Err(not_enough_space(
-            space.free_bytes,
-            needed.saturating_mul(2).saturating_add(floor),
-        ));
+    // The tar is one copy of the media, and the snapshot is one database-sized
+    // file beside it. Nothing else is written, so the floor is the only other
+    // reservation.
+    let needed = media
+        .saturating_add(database.saturating_mul(2))
+        .saturating_add(floor);
+    if space.free_bytes < needed {
+        return Err(not_enough_space(space.free_bytes, needed));
     }
     Ok(())
 }
 
-fn bundle_size(data_dir: &Path) -> io::Result<u64> {
+/// Bytes of the media directories only. The database is counted separately
+/// because backup creation writes a second database-sized snapshot.
+fn bundle_size(data_dir: &Path, shallow: bool) -> io::Result<u64> {
     let mut total = 0_u64;
     for name in [ASSETS_MEMBER, TRASH_MEMBER] {
-        total = total.saturating_add(directory_size(&data_dir.join(name))?);
-    }
-    if let Ok(metadata) = fs::metadata(data_dir.join(DATABASE_MEMBER)) {
-        total = total.saturating_add(metadata.len());
+        total = total.saturating_add(directory_size(&data_dir.join(name), shallow)?);
     }
     Ok(total)
 }
 
-fn directory_size(path: &Path) -> io::Result<u64> {
+fn directory_size(path: &Path, shallow: bool) -> io::Result<u64> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -324,8 +352,16 @@ fn directory_size(path: &Path) -> io::Result<u64> {
             Err(error) => return Err(error),
         };
         if file_type.is_dir() {
-            total = total.saturating_add(directory_size(&entry.path())?);
+            total = total.saturating_add(directory_size(&entry.path(), shallow)?);
         } else if file_type.is_file() {
+            if shallow
+                && !entry
+                    .file_name()
+                    .to_str()
+                    .is_none_or(|name| name.starts_with("original."))
+            {
+                continue;
+            }
             match entry.metadata() {
                 Ok(metadata) => total = total.saturating_add(metadata.len()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -345,6 +381,7 @@ fn write_bundle(
     manifest: &BackupManifest,
     live_ids: &[String],
     trashed_ids: &[String],
+    shallow: bool,
 ) -> io::Result<u64> {
     let file = File::create(tar_path)?;
     let mut builder = Builder::new(file);
@@ -361,6 +398,7 @@ fn write_bundle(
         ASSETS_MEMBER,
         Some(&mut added_assets),
         &mut members,
+        shallow,
     )?;
     append_tree(
         &mut builder,
@@ -368,6 +406,7 @@ fn write_bundle(
         TRASH_MEMBER,
         Some(&mut added_trash),
         &mut members,
+        shallow,
     )?;
 
     for (label, expected, added) in [
@@ -487,6 +526,7 @@ fn append_tree(
     member: &str,
     mut asset_ids: Option<&mut HashSet<String>>,
     members: &mut usize,
+    shallow: bool,
 ) -> io::Result<()> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
@@ -541,8 +581,12 @@ fn append_tree(
                 &child_member,
                 asset_ids.as_deref_mut(),
                 members,
+                shallow,
             )?;
         } else if file_type.is_file() {
+            if shallow && !name.starts_with("original.") {
+                continue;
+            }
             match append_file(builder, &entry.path(), &child_member, members) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,

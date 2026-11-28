@@ -79,7 +79,9 @@ Placed at `examples/family-album/`.
       and verifies every live and trashed directory the snapshot names. Restore uploads are streamed under
       `ATLAS_BACKUP_UPLOAD_MAX_BYTES`, extracted with an allowlist and path
       checks, and checked for integrity, foreign keys, a newer schema, and
-      missing asset directories. Scheduling stays outside Atlas.
+      missing asset directories. Scheduling stays outside Atlas. Bundles may
+      be shallow: the snapshot and originals only, with renditions regenerated
+      after restore.
 
 ### The example app
 
