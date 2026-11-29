@@ -98,8 +98,8 @@ jobs:
         working-directory: clients/js
         run: |
           npm run typecheck
-          git diff --exit-code -- src/*.d.ts
-          test -z "$(git status --porcelain -- src/*.d.ts)"
+          git diff --exit-code -- 'src/*.d.ts'
+          test -z "$(git status --porcelain -- 'src/*.d.ts')"
 
       - name: Check JSR package exports
         working-directory: clients/js
