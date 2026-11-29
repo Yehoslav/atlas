@@ -1,12 +1,29 @@
 # @atlas-media/client
 
 The official, zero-runtime-dependency JavaScript client for the Atlas HTTP API.
-It is an ESM package with JSDoc-typed JavaScript source: JavaScript projects do
-not need TypeScript, and TypeScript projects receive generated declarations.
+It is published on JSR as
+[`@atlas-media/client`](https://jsr.io/@atlas-media/client). It is an ESM package
+with JSDoc-typed JavaScript source: JavaScript projects do not need TypeScript,
+and TypeScript projects receive generated declarations.
+
+## Install
+
+Deno:
 
 ```sh
-npm install @atlas-media/client
+deno add jsr:@atlas-media/client
 ```
+
+Node.js:
+
+```sh
+npx jsr add @atlas-media/client
+```
+
+Both commands make the bare `@atlas-media/client` and
+`@atlas-media/client/media` specifiers available. Without adding it to a
+project, import directly from `jsr:@atlas-media/client@0.1` and
+`jsr:@atlas-media/client@0.1/media`.
 
 ## Authenticated API client
 
@@ -132,8 +149,9 @@ An added Atlas route does not by itself require a client release.
 
 The package supports Node.js 22 or newer and JSR-compatible runtimes, including
 Deno. It has no runtime dependencies. Type declarations are generated from the
-JSDoc source, included in the npm tarball and published to JSR with their
-JavaScript entrypoints.
+JSDoc source and published to JSR with the JavaScript entrypoints. npm registry
+publication is not yet available; Node.js projects can use JSR's npm
+compatibility through `npx jsr add`.
 
 The files under `clients/js/` are MIT licensed. The rest of Atlas remains
 GPL-3.0-only.

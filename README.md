@@ -102,7 +102,8 @@ Everything else lives in `docs/`, for a reader who goes looking for it:
 - **[Configuration](docs/configuration.md)** — every setting, its default, and
   the precedence between the TOML file, `.env` and the environment.
 
-The official zero-runtime-dependency JavaScript HTTP client is in
+The official zero-runtime-dependency JavaScript HTTP client is published on JSR
+as [`@atlas-media/client`](https://jsr.io/@atlas-media/client) and lives in
 [`clients/js/`](clients/js/). It wraps the API for trusted Node.js processes and
 provides browser-safe media URL helpers as a separate entrypoint. The client
 package is MIT licensed; the Atlas service remains GPL-3.0-only.
