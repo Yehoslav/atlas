@@ -51,6 +51,33 @@ try {
     await readFile(path.join(packageRoot, "package.json"), "utf8"),
   );
   assert.equal(packageJson.license, "MIT");
+  const jsrJson = JSON.parse(
+    await readFile(path.join(packageRoot, "jsr.json"), "utf8"),
+  );
+  const packageLock = JSON.parse(
+    await readFile(path.join(packageRoot, "package-lock.json"), "utf8"),
+  );
+  assert.equal(jsrJson.name, packageJson.name, "package names must match");
+  assert.equal(
+    jsrJson.version,
+    packageJson.version,
+    "package versions must match",
+  );
+  assert.equal(
+    packageLock.packages[""].version,
+    packageJson.version,
+    "package-lock version must match",
+  );
+  assert.deepEqual(
+    jsrJson.exports,
+    {
+      ".": packageJson.exports["."].import,
+      "./media": packageJson.exports["./media"].import,
+    },
+    "JSR and npm entrypoints must match",
+  );
+  assert.equal(packageJson.exports["."].types, "./src/index.d.ts");
+  assert.equal(packageJson.exports["./media"].types, "./src/media.d.ts");
 
   const consumer = path.join(scratch, "consumer");
   await mkdir(consumer, { recursive: true });
