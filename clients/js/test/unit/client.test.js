@@ -196,6 +196,55 @@ test("transport errors are not retried and abort cancellation is preserved", asy
   await assert.rejects(cancelled.summary(), (error) => error === aborted);
 });
 
+test("client media helpers use the configured, default or relative media base", () => {
+  const defaults = new AtlasClient({
+    baseUrl: "https://atlas.example/atlas",
+    token: "secret",
+  });
+  assert.equal(
+    defaults.originalUrl("asset-id"),
+    "https://atlas.example/atlas/media/asset-id/original",
+  );
+  assert.equal(
+    defaults.mediaUrl({
+      id: "asset-id",
+      width: 640,
+      generation: 2,
+      format: "webp",
+    }),
+    "https://atlas.example/atlas/media/asset-id/w640?g=2&format=webp",
+  );
+  assert.equal(
+    defaults.buildSrcset([
+      {
+        max_width: 640,
+        width: 500,
+        height: 300,
+        url: "/media/asset-id/w640?g=2",
+        bytes: { webp: 100 },
+      },
+    ]),
+    "https://atlas.example/atlas/media/asset-id/w640?g=2 500w",
+  );
+
+  const relative = new AtlasClient({
+    baseUrl: "https://atlas.example/atlas",
+    mediaBaseUrl: "",
+    token: "secret",
+  });
+  assert.equal(relative.originalUrl("asset-id"), "/media/asset-id/original");
+
+  const cdn = new AtlasClient({
+    baseUrl: "https://atlas.example",
+    mediaBaseUrl: "https://cdn.example/",
+    token: "secret",
+  });
+  assert.equal(
+    cdn.originalUrl("asset-id"),
+    "https://cdn.example/media/asset-id/original",
+  );
+});
+
 test("low-level requests reject paths that could escape the configured origin", async () => {
   assert.equal(
     buildApiUrl("https://atlas.example/root", "/api/v1/summary").href,

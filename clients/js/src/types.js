@@ -224,7 +224,8 @@
  * @typedef {Object} AtlasClientOptions
  * @property {string | URL} baseUrl
  * @property {string | (() => string | Promise<string>)} [token]
- * @property {string | URL} [mediaBaseUrl]
+ * @property {string | URL} [mediaBaseUrl] Omit for the API base (including any
+ * path prefix); use an empty string for root-relative media URLs.
  * @property {typeof fetch} [fetch]
  * @property {number} [api]
  * @property {string} [minAtlasVersion]

@@ -185,6 +185,29 @@ export class AtlasClient {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").TrashResponse>;
     /**
+     * Public original URL for one asset, using this client's media base.
+     * @param {string} id
+     * @returns {string}
+     */
+    originalUrl(id: string): string;
+    /**
+     * Public rendition URL for one asset, using this client's media base.
+     * @param {{id: string, width: number, generation?: number, format?: import("./types.d.ts").RenditionFormat}} options
+     * @returns {string}
+     */
+    mediaUrl(options: {
+        id: string;
+        width: number;
+        generation?: number;
+        format?: import("./types.d.ts").RenditionFormat;
+    }): string;
+    /**
+     * Build a srcset from Atlas entries, using this client's media base.
+     * @param {import("./types.d.ts").SrcsetEntry[]} entries
+     * @returns {string}
+     */
+    buildSrcset(entries: import("./types.d.ts").SrcsetEntry[]): string;
+    /**
      * Low-level escape hatch. The request path must remain relative to this
      * Atlas base URL; authenticated requests receive the configured bearer token.
      * @param {string} path

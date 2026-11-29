@@ -1,6 +1,11 @@
 import { assertCompatible as checkCompatibility } from "./compatibility.js";
 import { AtlasError } from "./errors.js";
 import { readJson, sendRequest } from "./http.js";
+import {
+  buildSrcset as buildMediaSrcset,
+  mediaUrl as buildMediaUrl,
+  originalUrl as buildMediaOriginalUrl,
+} from "./media.js";
 
 const COLLECTIONS = Object.freeze({ image: "images", document: "documents" });
 
@@ -41,7 +46,11 @@ export class AtlasClient {
     base.search = "";
     base.hash = "";
     this.baseUrl = base;
-    this.mediaBaseUrl = options.mediaBaseUrl ?? base.origin;
+    // Omit this option to use the API base, including any path prefix. An
+    // explicit empty string deliberately means root-relative /media URLs.
+    const defaultMediaBase =
+      `${base.origin}${base.pathname.replace(/\/+$/, "")}`;
+    this.mediaBaseUrl = options.mediaBaseUrl ?? defaultMediaBase;
     this.token = options.token;
     this.fetch = options.fetch ?? globalThis.fetch;
     if (typeof this.fetch !== "function") {
@@ -366,6 +375,33 @@ export class AtlasClient {
     return /** @type {Promise<import("./types.js").TrashResponse>} */ (
       this.#getJson(`/api/v1/trash${suffix}`, signal)
     );
+  }
+
+  /**
+   * Public original URL for one asset, using this client's media base.
+   * @param {string} id
+   * @returns {string}
+   */
+  originalUrl(id) {
+    return buildMediaOriginalUrl({ id, mediaBaseUrl: this.mediaBaseUrl });
+  }
+
+  /**
+   * Public rendition URL for one asset, using this client's media base.
+   * @param {{id: string, width: number, generation?: number, format?: import("./types.js").RenditionFormat}} options
+   * @returns {string}
+   */
+  mediaUrl(options) {
+    return buildMediaUrl({ ...options, mediaBaseUrl: this.mediaBaseUrl });
+  }
+
+  /**
+   * Build a srcset from Atlas entries, using this client's media base.
+   * @param {import("./types.js").SrcsetEntry[]} entries
+   * @returns {string}
+   */
+  buildSrcset(entries) {
+    return buildMediaSrcset(entries, { mediaBaseUrl: this.mediaBaseUrl });
   }
 
   /**

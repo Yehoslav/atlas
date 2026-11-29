@@ -22,7 +22,7 @@ import {
 const atlas = new AtlasClient({
   baseUrl: process.env.ATLAS_API_URL ?? "http://127.0.0.1:3000",
   token: () => process.env.ATLAS_API_TOKEN,
-  mediaBaseUrl: process.env.ATLAS_MEDIA_URL ?? "",
+  mediaBaseUrl: process.env.ATLAS_MEDIA_URL,
 });
 
 const ready = await atlas.ready();
@@ -45,13 +45,16 @@ if (isUploadAccepted(result)) {
 }
 
 const { entries } = await atlas.srcset(asset.id);
+const srcset = atlas.buildSrcset(entries);
 ```
 
-`baseUrl` is the Atlas API root. `mediaBaseUrl` is the public base used by
-`/media/` URLs and defaults to the API origin. The `token` may be a string or a
-function returning a string or promise; it is resolved for each authenticated
-request. `ready()` does not require a token and returns the `/readyz` body for
-both `200` and `503`; it does not throw merely because Atlas is not ready.
+`baseUrl` is the Atlas API root. `mediaBaseUrl` is the public base used by the
+client's media URL helpers. Omit it to use the API base, including any path
+prefix. Pass `""` for root-relative `/media/...` URLs, or another origin/prefix
+when media is served separately. The `token` may be a string or a function
+returning a string or promise; it is resolved for each authenticated request.
+`ready()` does not require a token and returns the `/readyz` body for both `200`
+and `503`; it does not throw merely because Atlas is not ready.
 
 Every request accepts an `AbortSignal` through its options, for example
 `atlas.list("image", { limit: 20, signal })`. Requests are not retried
@@ -98,7 +101,9 @@ const srcset = buildSrcset(entries, { mediaBaseUrl: "https://media.example" });
 ```
 
 `buildSrcset()` describes each entry with `width`, the actual output width
-Atlas produced, rather than `max_width`, the requested profile.
+Atlas produced, rather than `max_width`, the requested profile. The authenticated
+client also exposes `originalUrl()`, `mediaUrl()`, and `buildSrcset()` bound to
+its `mediaBaseUrl`.
 
 ## Compatibility and versioning
 

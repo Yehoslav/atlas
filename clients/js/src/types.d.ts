@@ -246,6 +246,10 @@ export type RequestOptions = {
 export type AtlasClientOptions = {
     baseUrl: string | URL;
     token?: string | (() => string | Promise<string>) | undefined;
+    /**
+     * Omit for the API base (including any
+     * path prefix); use an empty string for root-relative media URLs.
+     */
     mediaBaseUrl?: string | URL | undefined;
     fetch?: typeof fetch | undefined;
     api?: number | undefined;
