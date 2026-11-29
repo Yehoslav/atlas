@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::SeekFrom,
     path::PathBuf,
-    sync::LazyLock,
+    sync::{LazyLock, atomic::Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -997,7 +997,7 @@ fn schedule_purge(state: &AppState) {
     });
 }
 
-async fn stream_upload(
+pub(crate) async fn stream_upload(
     body: Body,
     path: &std::path::Path,
     limit: u64,
@@ -1090,6 +1090,10 @@ pub(super) async fn delete_asset(
 /// same order of operations, not just the same outcome.
 async fn delete_inner(state: &AppState, id: &AssetId) -> Result<(), ApiError> {
     let _asset_guard = state.lock_asset_conversion(id).await;
+    // A backup holds this write side while it copies. Keeping the move out of
+    // that window is what makes the snapshot's live/trashed state match the
+    // directory side of the bundle.
+    let _lifecycle = state.lifecycle_lock.read().await;
     let asset = load_asset(state, id, None).await?;
     if asset.asset.state() != AssetState::Active {
         return Ok(());
@@ -1143,6 +1147,7 @@ pub(super) async fn restore_asset(
 /// recovery resolves back into the trash.
 async fn restore_inner(state: &AppState, id: &AssetId) -> Result<(), ApiError> {
     let _asset_guard = state.lock_asset_conversion(id).await;
+    let _lifecycle = state.lifecycle_lock.read().await;
     let asset = load_asset(state, id, None).await?;
     match asset.asset.state() {
         AssetState::Active => return Ok(()),
@@ -3262,7 +3267,32 @@ async fn start_re_render_job(
 /// A store failure mid-job fails the job with the reason recorded; failed
 /// jobs are terminal and the caller starts a new one, which is cheap for
 /// exactly the same reason.
+fn restore_replaced(state: &AppState, epoch: u64) -> bool {
+    state.restore_epoch.load(Ordering::Acquire) != epoch
+}
+
+/// One item after its conversion and job-row update have finished.
+enum JobItemDone {
+    Cancelled,
+    Recorded {
+        id: AssetId,
+        outcome: ReRenderJobOutcome,
+        generation: Option<u32>,
+        code: Option<&'static str>,
+        message: Option<String>,
+    },
+    RecordFailed {
+        position: i64,
+        id: AssetId,
+        error: String,
+    },
+}
+
 async fn run_re_render_job(state: AppState, job_id: String) {
+    // A restore replaces the row set this job was selected from. Work that
+    // started before that must stop rather than write old job ids into the
+    // restored database.
+    let epoch = state.restore_epoch.load(Ordering::Acquire);
     let now = match crate::unix_now() {
         Ok(now) => now,
         Err(error) => {
@@ -3270,7 +3300,14 @@ async fn run_re_render_job(state: AppState, job_id: String) {
             return;
         }
     };
-    match state.store.mark_re_render_job_running(&job_id, now).await {
+    let claim_gate = state.restore_gate.read().await;
+    if restore_replaced(&state, epoch) {
+        tracing::info!(job = %job_id, "dropping a re-render job replaced by a restore");
+        return;
+    }
+    let claimed = state.store.mark_re_render_job_running(&job_id, now).await;
+    drop(claim_gate);
+    match claimed {
         // Already terminal (finished, or pruned): never run it twice.
         Ok(0) => {
             tracing::debug!(job = %job_id, "re-render job is not runnable; not starting it");
@@ -3283,7 +3320,17 @@ async fn run_re_render_job(state: AppState, job_id: String) {
         }
     }
 
-    let items = match state.store.re_render_job(&job_id).await {
+    if restore_replaced(&state, epoch) {
+        tracing::info!(job = %job_id, "dropping a re-render job replaced by a restore");
+        return;
+    }
+    let items_gate = state.restore_gate.read().await;
+    if restore_replaced(&state, epoch) {
+        return;
+    }
+    let items = state.store.re_render_job(&job_id).await;
+    drop(items_gate);
+    let items = match items {
         Ok(Some((_, items))) => items,
         Ok(None) => {
             tracing::warn!(job = %job_id, "re-render job disappeared before it ran");
@@ -3294,6 +3341,7 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                 &state,
                 &job_id,
                 &format!("could not read job items: {error}"),
+                epoch,
             )
             .await;
             return;
@@ -3329,6 +3377,7 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                 &state,
                 &job_id,
                 &format!("job items are unreadable: {error}"),
+                epoch,
             )
             .await;
             return;
@@ -3340,71 +3389,121 @@ async fn run_re_render_job(state: AppState, job_id: String) {
     let mut stream = futures_util::stream::iter(pending)
         .map(|(position, id, expect_generation)| {
             let state = state.clone();
+            let job_id = job_id.clone();
             async move {
+                // Hold the gate across the conversion and its job-row update.
+                // Acquiring a second read in the loop below would deadlock
+                // with other unpolled item futures while a fair writer waits.
+                let _gate = state.restore_gate.read().await;
+                if restore_replaced(&state, epoch) {
+                    return JobItemDone::Cancelled;
+                }
                 let outcome = re_encode_conditionally(&state, &id, expect_generation).await;
-                (position, id, outcome)
+                if restore_replaced(&state, epoch) {
+                    return JobItemDone::Cancelled;
+                }
+                let (outcome, generation, code, message) = match outcome {
+                    Ok(ReEncodeOutcome::ReEncoded(response)) => (
+                        ReRenderJobOutcome::ReEncoded,
+                        Some(response.generation),
+                        None,
+                        None,
+                    ),
+                    Ok(ReEncodeOutcome::Skipped(generation)) => {
+                        (ReRenderJobOutcome::Skipped, Some(generation), None, None)
+                    }
+                    Err(error) => (
+                        ReRenderJobOutcome::Failed,
+                        None,
+                        Some(error.code()),
+                        Some(error.detail().to_owned()),
+                    ),
+                };
+                let now = match crate::unix_now() {
+                    Ok(now) => now,
+                    Err(error) => {
+                        return JobItemDone::RecordFailed {
+                            position,
+                            id,
+                            error: format!("cannot timestamp an item outcome: {error}"),
+                        };
+                    }
+                };
+                if let Err(error) = state
+                    .store
+                    .update_re_render_job_item(
+                        &job_id,
+                        position,
+                        now,
+                        outcome,
+                        generation,
+                        code,
+                        message.as_deref(),
+                    )
+                    .await
+                {
+                    return JobItemDone::RecordFailed {
+                        position,
+                        id,
+                        error: format!("could not record an item outcome: {error}"),
+                    };
+                }
+                JobItemDone::Recorded {
+                    id,
+                    outcome,
+                    generation,
+                    code,
+                    message,
+                }
             }
         })
         .buffer_unordered(concurrency);
 
-    while let Some((position, id, outcome)) = stream.next().await {
-        let (outcome, generation, code, message) = match outcome {
-            Ok(ReEncodeOutcome::ReEncoded(response)) => {
-                tracing::info!(job = %job_id, asset = %id, generation = response.generation, "job item re-encoded");
-                (
-                    ReRenderJobOutcome::ReEncoded,
-                    Some(response.generation),
-                    None,
-                    None,
-                )
-            }
-            Ok(ReEncodeOutcome::Skipped(generation)) => {
-                tracing::info!(job = %job_id, asset = %id, generation, "job item skipped");
-                (ReRenderJobOutcome::Skipped, Some(generation), None, None)
-            }
-            Err(error) => {
-                tracing::error!(job = %job_id, asset = %id, code = error.code(), error = error.detail(), "job item failed");
-                (
-                    ReRenderJobOutcome::Failed,
-                    None,
-                    Some(error.code()),
-                    Some(error.detail().to_owned()),
-                )
-            }
-        };
-        let now = match crate::unix_now() {
-            Ok(now) => now,
-            Err(error) => {
-                fail_re_render_job(
-                    &state,
-                    &job_id,
-                    &format!("cannot timestamp an item outcome: {error}"),
-                )
-                .await;
+    let mut job_error = None;
+    while let Some(done) = stream.next().await {
+        if restore_replaced(&state, epoch) {
+            tracing::info!(job = %job_id, "stopping a re-render job replaced by a restore");
+            return;
+        }
+        match done {
+            JobItemDone::Cancelled => {
+                tracing::info!(job = %job_id, "stopping a re-render job replaced by a restore");
                 return;
             }
-        };
-        if let Err(error) = state
-            .store
-            .update_re_render_job_item(
-                &job_id,
+            JobItemDone::RecordFailed {
                 position,
-                now,
+                id,
+                error,
+            } => {
+                tracing::error!(job = %job_id, item = position, asset = %id, error = %error, "job item could not be recorded");
+                if job_error.is_none() {
+                    job_error = Some(error);
+                }
+            }
+            JobItemDone::Recorded {
+                id,
                 outcome,
                 generation,
                 code,
-                message.as_deref(),
-            )
-            .await
-        {
-            fail_re_render_job(
-                &state,
-                &job_id,
-                &format!("could not record an item outcome: {error}"),
-            )
-            .await;
-            return;
+                message,
+            } => match outcome {
+                ReRenderJobOutcome::ReEncoded => {
+                    tracing::info!(job = %job_id, asset = %id, generation = ?generation, "job item re-encoded");
+                }
+                ReRenderJobOutcome::Skipped => {
+                    tracing::info!(job = %job_id, asset = %id, generation = ?generation, "job item skipped");
+                }
+                ReRenderJobOutcome::Failed => {
+                    tracing::error!(job = %job_id, asset = %id, code = ?code, error = ?message, "job item failed");
+                }
+                ReRenderJobOutcome::Pending => {}
+            },
         }
+    }
+
+    if let Some(message) = job_error {
+        fail_re_render_job(&state, &job_id, &message, epoch).await;
+        return;
     }
 
     let now = match crate::unix_now() {
@@ -3414,11 +3513,16 @@ async fn run_re_render_job(state: AppState, job_id: String) {
             return;
         }
     };
-    if let Err(error) = state
+    let finish_gate = state.restore_gate.read().await;
+    if restore_replaced(&state, epoch) {
+        return;
+    }
+    let finished = state
         .store
         .finish_re_render_job(&job_id, now, ReRenderJobState::Completed, None)
-        .await
-    {
+        .await;
+    drop(finish_gate);
+    if let Err(error) = finished {
         tracing::error!(job = %job_id, %error, "could not finish the re-render job");
         return;
     }
@@ -3428,7 +3532,11 @@ async fn run_re_render_job(state: AppState, job_id: String) {
 /// Record a job-level failure. Best effort by design: if even this cannot be
 /// written, the job simply stays `running`, and a restart re-claims it — the
 /// failure is loud in the log either way.
-async fn fail_re_render_job(state: &AppState, job_id: &str, message: &str) {
+async fn fail_re_render_job(state: &AppState, job_id: &str, message: &str, epoch: u64) {
+    let _gate = state.restore_gate.read().await;
+    if restore_replaced(state, epoch) {
+        return;
+    }
     tracing::error!(job = %job_id, error = %message, "re-render job failed");
     let now = match crate::unix_now() {
         Ok(now) => now,
@@ -3946,6 +4054,43 @@ async fn prune_old_upload_jobs(state: &AppState, now: i64) {
 /// publish, called once from `AppState::new` before the service answers
 /// requests. Recovery has already emptied staging and removed unindexed
 /// asset directories, so each job starts over from its kept original.
+/// Mark upload jobs left `converting` by a restore as failed.
+///
+/// The bundle carries committed assets and their originals, not the transient
+/// `uploads/` originals of an intake that was still converting. Resuming such
+/// a job would look for a file that was never in the bundle, so the honest
+/// outcome is a failed job the operator can re-upload.
+pub(crate) async fn fail_restored_upload_jobs(state: &AppState) {
+    let now = match crate::unix_now() {
+        Ok(now) => now,
+        Err(error) => {
+            tracing::error!(%error, "cannot timestamp restored upload failures");
+            return;
+        }
+    };
+    match state.store.converting_upload_jobs().await {
+        Ok(jobs) => {
+            for job in jobs {
+                if let Err(error) = state
+                    .store
+                    .fail_upload_job(
+                        &job.id,
+                        now,
+                        "restore_dropped_upload",
+                        "The restore bundle does not include the original for an in-flight upload; upload the file again.",
+                    )
+                    .await
+                {
+                    tracing::error!(job = %job.id, %error, "could not fail a restored async upload");
+                } else {
+                    tracing::warn!(job = %job.id, "marked a restored async upload failed");
+                }
+            }
+        }
+        Err(error) => tracing::error!(%error, "could not list restored async uploads"),
+    }
+}
+
 pub(crate) async fn resume_upload_jobs(state: AppState) {
     if let Ok(now) = crate::unix_now() {
         prune_old_upload_jobs(&state, now).await;
@@ -4444,7 +4589,7 @@ fn serve_placeholder(request_headers: &HeaderMap) -> Response {
         .expect("static placeholder response is well formed")
 }
 
-fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+pub(crate) fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     let Some(value) = headers.get(AUTHORIZATION) else {
         return Err(ApiError::unauthorized());
     };
@@ -4649,7 +4794,7 @@ fn parse_range(value: &str, size: u64) -> Result<Option<ByteRange>, ()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn serve_file(
+pub(crate) async fn serve_file(
     request_headers: &HeaderMap,
     path: &std::path::Path,
     expected_size: u64,
@@ -4902,6 +5047,7 @@ mod tests {
             max_image_bytes: 1024 * 1024,
             max_document_bytes: 1024,
             max_consumer_data_bytes: 1024,
+            backup_upload_max_bytes: 16 * 1024 * 1024,
             min_free_bytes: 0,
             max_image_pixels: 40_000_000,
             max_image_dimension: 12_000,
@@ -7564,6 +7710,11 @@ mod tests {
         let mut expected = vec![
             "/api/v1/assets/by-hash",
             "/api/v1/assets/state",
+            "/api/v1/backups",
+            "/api/v1/backups/restore",
+            "/api/v1/backups/restore/{upload_id}/apply",
+            "/api/v1/backups/{id}",
+            "/api/v1/backups/{id}/archive",
             "/api/v1/documents",
             "/api/v1/formats",
             "/api/v1/images",
