@@ -1,0 +1,258 @@
+export type * from "./types.d.ts";
+
+/**
+ * Tell whether an async upload returned an accepted job handle rather than an
+ * immediately available asset (for example, because Atlas deduplicated it).
+ * @param {import("./types.d.ts").Asset | import("./types.d.ts").UploadAccepted} value
+ * @returns {value is import("./types.d.ts").UploadAccepted}
+ */
+export function isUploadAccepted(value: import("./types.d.ts").Asset | import("./types.d.ts").UploadAccepted): value is import("./types.d.ts").UploadAccepted;
+/**
+ * Authenticated client for one Atlas instance.
+ *
+ * Do not create this client in browser code: its bearer token belongs only in a
+ * trusted server process or CLI. Use the standalone `./media` entrypoint in
+ * browser code. Refusing an ordinary browser window is a guardrail, not a
+ * security boundary.
+ */
+export class AtlasClient {
+    /**
+     * @param {import("./types.d.ts").AtlasClientOptions} options
+     */
+    constructor(options: import("./types.d.ts").AtlasClientOptions);
+    baseUrl: URL;
+    mediaBaseUrl: string | URL;
+    token: string | (() => string | Promise<string>) | undefined;
+    fetch: typeof fetch;
+    api: number | undefined;
+    minAtlasVersion: string | undefined;
+    /**
+     * Read `/readyz` without authentication. A 503 is a valid readiness answer.
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").ReadyResponse>}
+     */
+    ready({ signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").ReadyResponse>;
+    /**
+     * Check compatibility against this client's defaults or configured contract.
+     * @param {import("./types.d.ts").ReadyResponse} readyResponse
+     * @returns {true}
+     */
+    assertCompatible(readyResponse: import("./types.d.ts").ReadyResponse): true;
+    /** @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").SummaryResponse>} */
+    summary({ signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").SummaryResponse>;
+    /** @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").FormatsResponse>} */
+    formats({ signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").FormatsResponse>;
+    /**
+     * @param {import("./types.d.ts").AssetKind} kind
+     * @param {import("./types.d.ts").ListOptions & {signal?: AbortSignal}} [options]
+     */
+    list(kind: import("./types.d.ts").AssetKind, options?: import("./types.d.ts").ListOptions & {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").ListResponse>;
+    /**
+     * @param {import("./types.d.ts").AssetKind} kind
+     * @param {string} id
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").Asset>}
+     */
+    get(kind: import("./types.d.ts").AssetKind, id: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").Asset>;
+    /**
+     * Return null only when Atlas reports `asset_not_found`.
+     * @param {import("./types.d.ts").AssetKind} kind
+     * @param {string} id
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").Asset | null>}
+     */
+    find(kind: import("./types.d.ts").AssetKind, id: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").Asset | null>;
+    /**
+     * Upload the raw file body. Atlas validates content type and bytes.
+     * @param {import("./types.d.ts").AssetKind} kind
+     * @param {import("./types.d.ts").AtlasBody} body
+     * @param {{filename?: string, contentType?: string, signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").Asset>}
+     */
+    upload(kind: import("./types.d.ts").AssetKind, body: import("./types.d.ts").AtlasBody, options?: {
+        filename?: string;
+        contentType?: string;
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").Asset>;
+    /**
+     * Upload an image with detached conversion. A deduplicated response may be
+     * an asset immediately; otherwise the caller receives a job handle.
+     * @param {"image"} kind
+     * @param {import("./types.d.ts").AtlasBody} body
+     * @param {{filename?: string, contentType?: string, signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").Asset | import("./types.d.ts").UploadAccepted>}
+     */
+    uploadAsync(kind: "image", body: import("./types.d.ts").AtlasBody, options?: {
+        filename?: string;
+        contentType?: string;
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").Asset | import("./types.d.ts").UploadAccepted>;
+    /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").UploadJob>} */
+    uploadJob(jobId: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").UploadJob>;
+    /** @param {string} id @param {{widths?: number[], signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").Srcset>} */
+    srcset(id: string, { widths, signal }?: {
+        widths?: number[];
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").Srcset>;
+    /**
+     * Add missing profiles, or re-encode into a new generation.
+     * @param {string} id
+     * @param {{reEncode?: boolean, signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").RenditionRefresh>}
+     */
+    renditions(id: string, { reEncode, signal }?: {
+        reEncode?: boolean;
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").RenditionRefresh>;
+    /**
+     * Re-render a page or explicit selection synchronously.
+     * @param {import("./types.d.ts").ReRenderOptions & {signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").ReRenderResult>}
+     */
+    reRender(options?: import("./types.d.ts").ReRenderOptions & {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").ReRenderResult>;
+    /**
+     * Start a detached re-render job.
+     * @param {import("./types.d.ts").ReRenderOptions & {signal?: AbortSignal}} [options]
+     * @returns {Promise<{job_id: string}>}
+     */
+    reRenderAsync(options?: import("./types.d.ts").ReRenderOptions & {
+        signal?: AbortSignal;
+    }): Promise<{
+        job_id: string;
+    }>;
+    /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").ReRenderJob>} */
+    reRenderJob(jobId: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").ReRenderJob>;
+    /** @param {string[]} ids @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").StateResponse>} */
+    states(ids: string[], { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").StateResponse>;
+    /** @param {string[]} hashes @param {{kind?: import("./types.d.ts").AssetKind, signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").ByHashResponse>} */
+    byHash(hashes: string[], { kind, signal }?: {
+        kind?: import("./types.d.ts").AssetKind;
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").ByHashResponse>;
+    /**
+     * @param {import("./types.d.ts").AssetKind} kind
+     * @param {import("./types.d.ts").BulkAction} action
+     * @param {string[]} ids
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").ActionsResponse>}
+     */
+    actions(kind: import("./types.d.ts").AssetKind, action: import("./types.d.ts").BulkAction, ids: string[], { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").ActionsResponse>;
+    /** @param {import("./types.d.ts").AssetKind} kind @param {string} id @param {{signal?: AbortSignal}} [options] */
+    delete(kind: import("./types.d.ts").AssetKind, id: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<void>;
+    /** @param {import("./types.d.ts").AssetKind} kind @param {string} id @param {{signal?: AbortSignal}} [options] */
+    restore(kind: import("./types.d.ts").AssetKind, id: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<void>;
+    /** @param {import("./types.d.ts").AssetKind} kind @param {string} id @param {boolean} pinned @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").Asset>} */
+    pin(kind: import("./types.d.ts").AssetKind, id: string, pinned: boolean, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").Asset>;
+    /** @param {import("./types.d.ts").AssetKind} kind @param {string} id @param {string | null} filename @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").Asset>} */
+    rename(kind: import("./types.d.ts").AssetKind, id: string, filename: string | null, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").Asset>;
+    /** @param {import("./types.d.ts").AssetKind} kind @param {string} id @param {string | null} data @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").Asset>} */
+    setData(kind: import("./types.d.ts").AssetKind, id: string, data: string | null, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").Asset>;
+    /** @param {{limit?: number, offset?: number, signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").TrashResponse>} */
+    trash({ limit, offset, signal }?: {
+        limit?: number;
+        offset?: number;
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").TrashResponse>;
+    /**
+     * Public original URL for one asset, using this client's media base.
+     * @param {string} id
+     * @returns {string}
+     */
+    originalUrl(id: string): string;
+    /**
+     * Public rendition URL for one asset, using this client's media base.
+     * @param {{id: string, width: number, generation?: number, format?: import("./types.d.ts").RenditionFormat}} options
+     * @returns {string}
+     */
+    mediaUrl(options: {
+        id: string;
+        width: number;
+        generation?: number;
+        format?: import("./types.d.ts").RenditionFormat;
+    }): string;
+    /**
+     * Build a srcset from Atlas entries, using this client's media base.
+     * @param {import("./types.d.ts").SrcsetEntry[]} entries
+     * @returns {string}
+     */
+    buildSrcset(entries: import("./types.d.ts").SrcsetEntry[]): string;
+    /**
+     * Low-level escape hatch. The request path must remain relative to this
+     * Atlas base URL; authenticated requests receive the configured bearer token.
+     * @param {string} path
+     * @param {import("./types.d.ts").RequestOptions} [options]
+     * @returns {Promise<Response>}
+     */
+    request(path: string, options?: import("./types.d.ts").RequestOptions): Promise<Response>;
+    #private;
+}
+
+export class AtlasError extends Error {
+    /**
+     * @param {string} message
+     * @param {{status: number | null, code: import("./types.d.ts").AtlasErrorCode, body?: unknown, method?: string, url?: string, cause?: unknown}} details
+     */
+    constructor(message: string, details: {
+        status: number | null;
+        code: import("./types.d.ts").AtlasErrorCode;
+        body?: unknown;
+        method?: string;
+        url?: string;
+        cause?: unknown;
+    });
+    status: number | null;
+    code: import("./types.d.ts").AtlasErrorCode;
+    body: unknown;
+    method: string | undefined;
+    url: string | undefined;
+}
+
+/**
+ * Check the API marker and minimum server version reported by `/readyz`.
+ * Readiness itself is intentionally left to the caller.
+ *
+ * @param {{api?: number, version?: string}} ready
+ * @param {{api?: number, minAtlasVersion?: string}} [options]
+ * @returns {true}
+ */
+export function assertCompatible(ready: {
+    api?: number;
+    version?: string;
+}, { api, minAtlasVersion }?: {
+    api?: number;
+    minAtlasVersion?: string;
+}): true;
+export const ATLAS_API: 1;
+export const MIN_ATLAS_VERSION: "0.1.0-alpha.4";

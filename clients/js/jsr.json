@@ -1,0 +1,16 @@
+{
+  "name": "@atlas-media/client",
+  "version": "0.1.0",
+  "exports": {
+    ".": "./src/index.js",
+    "./media": "./src/media.js"
+  },
+  "publish": {
+    "include": [
+      "src/",
+      "README.md",
+      "LICENSE",
+      "jsr.json"
+    ]
+  }
+}

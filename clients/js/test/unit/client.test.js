@@ -1,0 +1,385 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  ATLAS_API,
+  AtlasClient,
+  AtlasError,
+  MIN_ATLAS_VERSION,
+  assertCompatible,
+  isUploadAccepted,
+} from "../../src/index.js";
+import { buildApiUrl } from "../../src/http.js";
+import { isBrowserMainThread } from "../../src/runtime.js";
+
+const asset = {
+  id: "abc123",
+  kind: "image",
+  state: "active",
+  created_at: 1,
+  deleted_at: null,
+  purged_at: null,
+  pinned: false,
+  generation: 1,
+  original: {
+    url: "/media/abc123/original",
+    filename: null,
+    content_type: "image/jpeg",
+    bytes: 1,
+    sha256: "a".repeat(64),
+    width: 1,
+    height: 1,
+  },
+  renditions: [],
+};
+
+/**
+ * @param {(url: URL, init: RequestInit) => Response | Promise<Response>} handler
+ */
+function client(handler) {
+  return new AtlasClient({
+    baseUrl: "http://atlas.test",
+    token: "secret",
+    fetch: /** @type {typeof fetch} */ (
+      (input, init) =>
+        Promise.resolve(
+          handler(new URL(input.toString()), init ?? {}),
+        )
+    ),
+  });
+}
+
+test("ready is unauthenticated and returns a 503 compatibility body", async () => {
+  /** @type {Headers | undefined} */
+  let requestHeaders;
+  const atlas = client((_url, init) => {
+    requestHeaders = new Headers(init.headers);
+    return new Response(
+      JSON.stringify({
+        ok: false,
+        version: MIN_ATLAS_VERSION,
+        api: ATLAS_API,
+        reason: "metadata_database_unreachable",
+      }),
+      { status: 503, headers: { "Content-Type": "application/json" } },
+    );
+  });
+  const result = await atlas.ready();
+  assert.equal(result.ok, false);
+  assert.ok(requestHeaders);
+  assert.equal(requestHeaders.get("authorization"), null);
+});
+
+test("list maps camelCase filter options to Atlas query names", async () => {
+  /** @type {URL | undefined} */
+  let requested;
+  const atlas = client((url) => {
+    requested = url;
+    return Response.json({ assets: [], total: 0, limit: 50, offset: 0 });
+  });
+  await atlas.list("image", {
+    createdAfter: 12,
+    widthMin: 320,
+    mime: "image/jpeg",
+    q: "family photo",
+  });
+  assert.ok(requested);
+  assert.equal(requested.pathname, "/api/v1/images");
+  assert.equal(requested.searchParams.get("created_after"), "12");
+  assert.equal(requested.searchParams.get("width_min"), "320");
+  assert.equal(requested.searchParams.get("mime"), "image/jpeg");
+  assert.equal(requested.searchParams.get("q"), "family photo");
+});
+
+test("find returns null only for Atlas asset_not_found", async () => {
+  const missing = client(() =>
+    Response.json(
+      { error: { code: "asset_not_found", message: "No such asset." } },
+      { status: 404 },
+    ),
+  );
+  assert.equal(await missing.find("image", "missing-id"), null);
+
+  const other404 = client(() =>
+    Response.json(
+      { error: { code: "job_not_found", message: "No such job." } },
+      { status: 404 },
+    ),
+  );
+  await assert.rejects(other404.find("image", "missing-id"), (error) => {
+    assert.ok(error instanceof AtlasError);
+    assert.equal(error.code, "job_not_found");
+    return true;
+  });
+});
+
+test("uploads raw bytes with encoded filename and reports async accepted response", async () => {
+  /** @type {{url: URL, init: RequestInit, headers: Headers} | undefined} */
+  let request;
+  const atlas = client((url, init) => {
+    request = { url, init, headers: new Headers(init.headers) };
+    return Response.json({ id: "asset-id", job_id: "job-id" }, { status: 202 });
+  });
+  const result = await atlas.uploadAsync(
+    "image",
+    new Blob(["raw-data"], { type: "image/jpeg" }),
+    { filename: "100% photo ü.jpg" },
+  );
+  assert.ok(isUploadAccepted(result));
+  assert.equal(result.job_id, "job-id");
+  assert.ok(request);
+  assert.equal(request.url.pathname, "/api/v1/images");
+  assert.equal(request.url.searchParams.get("async"), "true");
+  assert.equal(request.headers.get("content-type"), "image/jpeg");
+  assert.equal(
+    request.headers.get("x-original-filename"),
+    "100%25%20photo%20%C3%BC.jpg",
+  );
+  assert.equal(request.headers.get("authorization"), "Bearer secret");
+});
+
+test("camelCase re-render options map to the wire contract", async () => {
+  let body;
+  const atlas = client((_url, init) => {
+    body = JSON.parse(String(init.body));
+    return Response.json({ job_id: "job-id" }, { status: 202 });
+  });
+  await atlas.reRenderAsync({
+    ids: [{ id: "asset-id", expectGeneration: 3 }],
+    after: "cursor",
+  });
+  assert.deepEqual(body, {
+    ids: [{ id: "asset-id", expect_generation: 3 }],
+    after: "cursor",
+    async: true,
+  });
+});
+
+test("Atlas errors preserve structured code, status and response body", async () => {
+  const atlas = client(() =>
+    Response.json(
+      { error: { code: "invalid_mime", message: "Unsupported filter." } },
+      { status: 400 },
+    ),
+  );
+  await assert.rejects(atlas.summary(), (error) => {
+    assert.ok(error instanceof AtlasError);
+    assert.equal(error.status, 400);
+    assert.equal(error.code, "invalid_mime");
+    assert.equal(error.message, "Unsupported filter.");
+    assert.deepEqual(error.body, {
+      error: { code: "invalid_mime", message: "Unsupported filter." },
+    });
+    return true;
+  });
+});
+
+test("transport errors are not retried and abort cancellation is preserved", async () => {
+  let requests = 0;
+  const cause = new TypeError("socket closed");
+  const atlas = client(() => {
+    requests += 1;
+    throw cause;
+  });
+  await assert.rejects(atlas.summary(), (error) => {
+    assert.ok(error instanceof AtlasError);
+    assert.equal(error.code, "network_error");
+    assert.equal(error.status, null);
+    assert.equal(error.cause, cause);
+    return true;
+  });
+  assert.equal(requests, 1);
+
+  const aborted = new DOMException("cancelled", "AbortError");
+  const cancelled = client(() => {
+    throw aborted;
+  });
+  await assert.rejects(cancelled.summary(), (error) => error === aborted);
+});
+
+test("custom abort reasons are preserved instead of becoming network errors", async () => {
+  const reason = new Error("stop");
+  const controller = new AbortController();
+  controller.abort(reason);
+  const atlas = client(() => Promise.reject(controller.signal.reason));
+  await assert.rejects(
+    atlas.summary({ signal: controller.signal }),
+    (error) => error === reason,
+  );
+
+  const textController = new AbortController();
+  textController.abort("stop");
+  const textAtlas = client(() => Promise.reject(textController.signal.reason));
+  await assert.rejects(
+    textAtlas.summary({ signal: textController.signal }),
+    (error) => error === "stop",
+  );
+});
+
+test("ready turns a non-JSON 503 into an AtlasError", async () => {
+  const atlas = client(
+    () =>
+      new Response("<html>upstream is restarting</html>", {
+        status: 503,
+        headers: { "Content-Type": "text/html" },
+      }),
+  );
+  await assert.rejects(atlas.ready(), (error) => {
+    assert.ok(error instanceof AtlasError);
+    assert.equal(error.status, 503);
+    assert.equal(error.code, "invalid_response");
+    assert.match(String(error.body), /upstream is restarting/);
+    return true;
+  });
+});
+
+test("browser guard detects pages but not workers or server runtimes", () => {
+  assert.equal(isBrowserMainThread({ window: {}, document: {} }), true);
+  assert.equal(isBrowserMainThread({ window: {} }), false);
+
+  class WorkerGlobalScope {}
+  const worker = Object.create(WorkerGlobalScope.prototype);
+  worker.WorkerGlobalScope = WorkerGlobalScope;
+  worker.self = worker;
+  assert.equal(isBrowserMainThread(worker), false);
+  assert.equal(
+    isBrowserMainThread({
+      self: {},
+      navigator: { userAgent: "Deno/2.9.7" },
+      WorkerGlobalScope,
+    }),
+    false,
+  );
+  assert.equal(
+    isBrowserMainThread({ navigator: { userAgent: "Node.js/22" } }),
+    false,
+  );
+});
+
+test("AtlasClient refuses a browser main thread", () => {
+  const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const documentDescriptor = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "document",
+  );
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {},
+  });
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: {},
+  });
+  try {
+    assert.throws(
+      () =>
+        new AtlasClient({
+          baseUrl: "http://127.0.0.1:3000",
+          token: "secret",
+        }),
+      /server-only/,
+    );
+  } finally {
+    if (windowDescriptor) {
+      Object.defineProperty(globalThis, "window", windowDescriptor);
+    } else {
+      Reflect.deleteProperty(globalThis, "window");
+    }
+    if (documentDescriptor) {
+      Object.defineProperty(globalThis, "document", documentDescriptor);
+    } else {
+      Reflect.deleteProperty(globalThis, "document");
+    }
+  }
+});
+
+test("requests refuse redirects instead of relying on fetch defaults", async () => {
+  /** @type {RequestRedirect | undefined} */
+  let redirect;
+  const atlas = client((_url, init) => {
+    redirect = init.redirect;
+    return Response.json({ assets: [], total: 0, limit: 50, offset: 0 });
+  });
+  await atlas.list("image");
+  assert.equal(redirect, "error");
+});
+
+test("client media helpers use the configured, default or relative media base", () => {
+  const defaults = new AtlasClient({
+    baseUrl: "https://atlas.example/atlas",
+    token: "secret",
+  });
+  assert.equal(
+    defaults.originalUrl("asset-id"),
+    "https://atlas.example/atlas/media/asset-id/original",
+  );
+  assert.equal(
+    defaults.mediaUrl({
+      id: "asset-id",
+      width: 640,
+      generation: 2,
+      format: "webp",
+    }),
+    "https://atlas.example/atlas/media/asset-id/w640?g=2&format=webp",
+  );
+  assert.equal(
+    defaults.buildSrcset([
+      {
+        max_width: 640,
+        width: 500,
+        height: 300,
+        url: "/media/asset-id/w640?g=2",
+        bytes: { webp: 100 },
+      },
+    ]),
+    "https://atlas.example/atlas/media/asset-id/w640?g=2 500w",
+  );
+
+  const relative = new AtlasClient({
+    baseUrl: "https://atlas.example/atlas",
+    mediaBaseUrl: "",
+    token: "secret",
+  });
+  assert.equal(relative.originalUrl("asset-id"), "/media/asset-id/original");
+
+  const cdn = new AtlasClient({
+    baseUrl: "https://atlas.example",
+    mediaBaseUrl: "https://cdn.example/",
+    token: "secret",
+  });
+  assert.equal(
+    cdn.originalUrl("asset-id"),
+    "https://cdn.example/media/asset-id/original",
+  );
+});
+
+test("low-level requests reject paths that could escape the configured origin", async () => {
+  assert.equal(
+    buildApiUrl("https://atlas.example/root", "/api/v1/summary").href,
+    "https://atlas.example/root/api/v1/summary",
+  );
+  assert.throws(
+    () => buildApiUrl("https://atlas.example", "//evil.example/api"),
+    /absolute API paths/,
+  );
+  assert.throws(
+    () => buildApiUrl("https://atlas.example", "/../other"),
+    /absolute API paths/,
+  );
+});
+
+test("assertCompatible accepts alpha.4 and later compatible releases", () => {
+  assert.equal(assertCompatible({ api: 1, version: "0.1.0-alpha.4" }), true);
+  assert.equal(
+    assertCompatible({ api: 1, version: "0.1.0-alpha.10" }),
+    true,
+  );
+  assert.throws(
+    () => assertCompatible({ api: 2, version: "0.1.0-alpha.4" }),
+    /expected api 1/,
+  );
+  assert.throws(
+    () => assertCompatible({ api: 1, version: "0.1.0-alpha.3" }),
+    /older than the minimum/,
+  );
+});

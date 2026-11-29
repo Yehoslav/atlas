@@ -102,6 +102,11 @@ Everything else lives in `docs/`, for a reader who goes looking for it:
 - **[Configuration](docs/configuration.md)** — every setting, its default, and
   the precedence between the TOML file, `.env` and the environment.
 
+The official zero-runtime-dependency JavaScript HTTP client is in
+[`clients/js/`](clients/js/). It wraps the API for trusted Node.js processes and
+provides browser-safe media URL helpers as a separate entrypoint. The client
+package is MIT licensed; the Atlas service remains GPL-3.0-only.
+
 Two example consumers sit in `examples/`, deliberately written as ordinary API
 clients rather than as part of the Atlas crate:
 
@@ -126,6 +131,8 @@ parsing human output. Backup bundles are written and read with the pure-Rust
 `arc-swap`; neither adds a runtime process or a native library. The OpenAPI
 document is generated with `utoipa` and `utoipa-axum`, both pure Rust and
 compile-time only: they add no runtime process and no native library.
+The JavaScript client is developed and tested with Node.js and Deno from the
+pinned Nix development shell; neither is part of the service runtime.
 
 ## Status
 
@@ -137,6 +144,9 @@ forward, additively, but the routes and the responses are not frozen.
 
 Atlas is licensed under the GNU General Public License, version 3. See
 [`LICENSE`](LICENSE).
+
+The separate package in `clients/js/` is MIT licensed; its license is included
+in that package.
 
 The example consumers are part of this repository and carry the same licence.
 The vendored front-end assets keep their own: HTMX is Zero-Clause BSD and the

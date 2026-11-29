@@ -1,0 +1,139 @@
+# @atlas-media/client
+
+The official, zero-runtime-dependency JavaScript client for the Atlas HTTP API.
+It is an ESM package with JSDoc-typed JavaScript source: JavaScript projects do
+not need TypeScript, and TypeScript projects receive generated declarations.
+
+```sh
+npm install @atlas-media/client
+```
+
+## Authenticated API client
+
+Use `AtlasClient` only in a trusted Node.js process or CLI. The permanent Atlas
+bearer token must never be included in browser code. The client refuses an
+ordinary browser window as a guardrail, but environment detection is not a
+security boundary: workers and custom runtimes may not be detected, so the
+token must remain server-side.
+
+```js
+import {
+  AtlasClient,
+  isUploadAccepted,
+} from "@atlas-media/client";
+
+const atlas = new AtlasClient({
+  baseUrl: process.env.ATLAS_API_URL ?? "http://127.0.0.1:3000",
+  token: () => process.env.ATLAS_API_TOKEN,
+  mediaBaseUrl: process.env.ATLAS_MEDIA_URL,
+});
+
+const ready = await atlas.ready();
+atlas.assertCompatible(ready);
+
+const result = await atlas.uploadAsync("image", file, {
+  filename: file.name,
+  contentType: file.type,
+});
+let asset;
+if (isUploadAccepted(result)) {
+  const job = await atlas.uploadJob(result.job_id);
+  if (job.state !== "ready" || !job.asset) {
+    throw new Error(`Image upload ${job.state}`);
+  }
+  asset = job.asset;
+} else {
+  // An existing asset may have been returned immediately.
+  asset = result;
+}
+
+const { entries } = await atlas.srcset(asset.id);
+const srcset = atlas.buildSrcset(entries);
+```
+
+`baseUrl` is the Atlas API root. `mediaBaseUrl` is the public base used by the
+client's media URL helpers. Omit it to use the API base, including any path
+prefix. Pass `""` for root-relative `/media/...` URLs, or another origin/prefix
+when media is served separately. The `token` may be a string or a function
+returning a string or promise; it is resolved for each authenticated request.
+`ready()` does not require a token and returns the `/readyz` body for both `200`
+and `503`; it does not throw merely because Atlas is not ready.
+
+Every request accepts an `AbortSignal` through its options, for example
+`atlas.list("image", { limit: 20, signal })`. Requests are not retried
+automatically, and redirects are not followed; configure the final API and media
+base URLs. Aborting rejects with the signal's reason unchanged, and a non-JSON
+response becomes an `AtlasError` with `code: "invalid_response"`. `AtlasError`
+exposes `status`, `code`, `message`, `body`, `method`, `url`, and (for transport
+errors) `cause`. `find(kind, id)` returns `null` only for `asset_not_found`;
+other errors are preserved.
+`AtlasErrorCode` includes known server and transport codes while remaining
+open to codes added by a compatible Atlas release.
+
+`upload()` uploads a raw body to the chosen collection. The content type is
+required unless the body is a `Blob` with a type. A filename is sent as
+`X-Original-Filename`, percent-encoded so non-ASCII and literal percent signs
+survive HTTP header handling. `uploadAsync()` uses the same raw upload endpoint
+with `?async=true`; it can return an asset immediately or an `UploadAccepted`
+job handle. `reRender()` and `reRenderAsync()` are separate methods for the
+synchronous page and detached-job forms.
+
+The wrappers cover the current API contract. `request(path, options)` is
+available for an endpoint not wrapped yet; its path must be relative to this
+Atlas base URL, and authenticated requests use the configured token.
+
+## Browser-safe media helpers
+
+The `./media` entrypoint has no dependency on the authenticated client and is
+safe to use in browser code:
+
+```js
+import {
+  buildSrcset,
+  mediaUrl,
+  originalUrl,
+} from "@atlas-media/client/media";
+
+const src = mediaUrl({
+  id: "asset-id",
+  width: 640,
+  generation: 3,
+  format: "webp",
+  mediaBaseUrl: "https://media.example",
+});
+
+const original = originalUrl({ id: "asset-id" });
+const srcset = buildSrcset(entries, { mediaBaseUrl: "https://media.example" });
+```
+
+`buildSrcset()` describes each entry with `width`, the actual output width
+Atlas produced, rather than `max_width`, the requested profile. The authenticated
+client also exposes `originalUrl()`, `mediaUrl()`, and `buildSrcset()` bound to
+its `mediaBaseUrl`.
+
+## Compatibility and versioning
+
+| Client | Atlas `api` | Minimum Atlas |
+| --- | ---: | --- |
+| `0.1.x` | `1` | `0.1.0-alpha.4` |
+
+The client exports `ATLAS_API`, `MIN_ATLAS_VERSION`, and `assertCompatible()`.
+The compatibility check reads the `api` marker and minimum server version from
+`/readyz`; readiness itself remains the caller's decision. Client versioning is
+independent of the Atlas crate:
+
+- Patch: implementation or bug fix.
+- Minor: additive client methods or wrapped routes.
+- Major: breaking client API changes or a new Atlas API compatibility marker.
+
+An added Atlas route does not by itself require a client release.
+
+## Package targets and license
+
+The package supports Node.js 22 or newer and JSR-compatible runtimes, including
+Deno. It has no runtime dependencies. Type declarations are generated from the
+JSDoc source, included in the npm tarball and published to JSR with their
+JavaScript entrypoints.
+
+The files under `clients/js/` are MIT licensed. The rest of Atlas remains
+GPL-3.0-only.

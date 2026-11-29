@@ -6,6 +6,12 @@
 # `/target/` above is anchored to the root.
 /examples/*/target/
 
+# The JavaScript API client has its own locked development dependencies.
+/clients/js/node_modules/
+/clients/js/coverage/
+/clients/js/*.tgz
+/clients/js/types/
+
 # Jujutsu keeps its own metadata here. It ignores itself already, but a
 # git-only reader deserves the rule too.
 /.jj/

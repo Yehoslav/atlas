@@ -1,0 +1,504 @@
+import { assertCompatible as checkCompatibility } from "./compatibility.js";
+import { AtlasError } from "./errors.js";
+import { readJson, sendRequest } from "./http.js";
+import {
+  buildSrcset as buildMediaSrcset,
+  mediaUrl as buildMediaUrl,
+  originalUrl as buildMediaOriginalUrl,
+} from "./media.js";
+import { isBrowserMainThread } from "./runtime.js";
+
+const COLLECTIONS = Object.freeze({ image: "images", document: "documents" });
+
+/**
+ * Tell whether an async upload returned an accepted job handle rather than an
+ * immediately available asset (for example, because Atlas deduplicated it).
+ * @param {import("./types.js").Asset | import("./types.js").UploadAccepted} value
+ * @returns {value is import("./types.js").UploadAccepted}
+ */
+export function isUploadAccepted(value) {
+  return typeof value === "object" && value !== null && "job_id" in value;
+}
+
+/**
+ * Authenticated client for one Atlas instance.
+ *
+ * Do not create this client in browser code: its bearer token belongs only in a
+ * trusted server process or CLI. Use the standalone `./media` entrypoint in
+ * browser code. Refusing an ordinary browser window is a guardrail, not a
+ * security boundary.
+ */
+export class AtlasClient {
+  /**
+   * @param {import("./types.js").AtlasClientOptions} options
+   */
+  constructor(options) {
+    if (isBrowserMainThread()) {
+      throw new Error(
+        "AtlasClient is server-only; use @atlas-media/client/media in browser code.",
+      );
+    }
+    const base = new URL(options.baseUrl);
+    if (!["http:", "https:"].includes(base.protocol)) {
+      throw new TypeError("Atlas baseUrl must use HTTP or HTTPS.");
+    }
+    base.search = "";
+    base.hash = "";
+    this.baseUrl = base;
+    // Omit this option to use the API base, including any path prefix. An
+    // explicit empty string deliberately means root-relative /media URLs.
+    const defaultMediaBase =
+      `${base.origin}${base.pathname.replace(/\/+$/, "")}`;
+    this.mediaBaseUrl = options.mediaBaseUrl ?? defaultMediaBase;
+    this.token = options.token;
+    this.fetch = options.fetch ?? globalThis.fetch;
+    if (typeof this.fetch !== "function") {
+      throw new TypeError("A Fetch API implementation is required.");
+    }
+    this.api = options.api;
+    this.minAtlasVersion = options.minAtlasVersion;
+  }
+
+  /**
+   * Read `/readyz` without authentication. A 503 is a valid readiness answer.
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").ReadyResponse>}
+   */
+  async ready({ signal } = {}) {
+    const response = await this.#send("/readyz", {
+      authenticated: false,
+      allowStatuses: [503],
+      signal,
+    });
+    return readJson(response);
+  }
+
+  /**
+   * Check compatibility against this client's defaults or configured contract.
+   * @param {import("./types.js").ReadyResponse} readyResponse
+   * @returns {true}
+   */
+  assertCompatible(readyResponse) {
+    return checkCompatibility(readyResponse, {
+      ...(this.api === undefined ? {} : { api: this.api }),
+      ...(this.minAtlasVersion === undefined
+        ? {}
+        : { minAtlasVersion: this.minAtlasVersion }),
+    });
+  }
+
+  /** @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").SummaryResponse>} */
+  async summary({ signal } = {}) {
+    return /** @type {Promise<import("./types.js").SummaryResponse>} */ (
+      this.#getJson("/api/v1/summary", signal)
+    );
+  }
+
+  /** @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").FormatsResponse>} */
+  async formats({ signal } = {}) {
+    return /** @type {Promise<import("./types.js").FormatsResponse>} */ (
+      this.#getJson("/api/v1/formats", signal)
+    );
+  }
+
+  /**
+   * @param {import("./types.js").AssetKind} kind
+   * @param {import("./types.js").ListOptions & {signal?: AbortSignal}} [options]
+   */
+  async list(kind, options = {}) {
+    const query = new URLSearchParams();
+    const names = {
+      state: "state",
+      q: "q",
+      mime: "mime",
+      createdAfter: "created_after",
+      createdBefore: "created_before",
+      bytesMin: "bytes_min",
+      bytesMax: "bytes_max",
+      widthMin: "width_min",
+      heightMin: "height_min",
+      sort: "sort",
+      order: "order",
+      limit: "limit",
+      offset: "offset",
+    };
+    for (const [key, wireName] of Object.entries(names)) {
+      const value = /** @type {Record<string, unknown>} */ (options)[key];
+      if (value !== undefined) query.set(wireName, String(value));
+    }
+    const suffix = query.size ? `?${query}` : "";
+    return /** @type {Promise<import("./types.js").ListResponse>} */ (this.#getJson(
+      `/api/v1/${collectionFor(kind)}${suffix}`,
+      options.signal,
+    ));
+  }
+
+  /**
+   * @param {import("./types.js").AssetKind} kind
+   * @param {string} id
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").Asset>}
+   */
+  async get(kind, id, { signal } = {}) {
+    return this.#getJson(`${assetPath(kind, id)}`, signal);
+  }
+
+  /**
+   * Return null only when Atlas reports `asset_not_found`.
+   * @param {import("./types.js").AssetKind} kind
+   * @param {string} id
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").Asset | null>}
+   */
+  async find(kind, id, { signal } = {}) {
+    try {
+      return await this.get(kind, id, { signal });
+    } catch (error) {
+      if (error instanceof AtlasError && error.code === "asset_not_found") {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Upload the raw file body. Atlas validates content type and bytes.
+   * @param {import("./types.js").AssetKind} kind
+   * @param {import("./types.js").AtlasBody} body
+   * @param {{filename?: string, contentType?: string, signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").Asset>}
+   */
+  async upload(kind, body, options = {}) {
+    return /** @type {Promise<import("./types.js").Asset>} */ (
+      this.#upload(kind, body, false, options)
+    );
+  }
+
+  /**
+   * Upload an image with detached conversion. A deduplicated response may be
+   * an asset immediately; otherwise the caller receives a job handle.
+   * @param {"image"} kind
+   * @param {import("./types.js").AtlasBody} body
+   * @param {{filename?: string, contentType?: string, signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").Asset | import("./types.js").UploadAccepted>}
+   */
+  async uploadAsync(kind, body, options = {}) {
+    return this.#upload(kind, body, true, options);
+  }
+
+  /**
+   * @param {import("./types.js").AssetKind} kind
+   * @param {import("./types.js").AtlasBody} body
+   * @param {boolean} asynchronous
+   * @param {{filename?: string, contentType?: string, signal?: AbortSignal}} options
+   * @returns {Promise<import("./types.js").Asset | import("./types.js").UploadAccepted>}
+   */
+  async #upload(kind, body, asynchronous, options) {
+    const collection = collectionFor(kind);
+    const contentType =
+      options.contentType ||
+      (typeof Blob !== "undefined" && body instanceof Blob ? body.type : "");
+    if (!contentType) {
+      throw new TypeError("Set contentType when the upload body has no Blob type.");
+    }
+    const headers = new Headers({ "Content-Type": contentType });
+    if (options.filename) {
+      headers.set("X-Original-Filename", encodeFilename(options.filename));
+    }
+    const query = asynchronous ? "?async=true" : "";
+    const response = await this.#send(`/api/v1/${collection}${query}`, {
+      method: "POST",
+      headers,
+      body,
+      signal: options.signal,
+    });
+    return readJson(response);
+  }
+
+  /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").UploadJob>} */
+  async uploadJob(jobId, { signal } = {}) {
+    return this.#getJson(`/api/v1/uploads/${encodePathPart(jobId)}`, signal);
+  }
+
+  /** @param {string} id @param {{widths?: number[], signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").Srcset>} */
+  async srcset(id, { widths, signal } = {}) {
+    const query = widths ? `?widths=${encodeURIComponent(widths.join(","))}` : "";
+    return this.#getJson(
+      `/api/v1/images/${encodePathPart(id)}/srcset${query}`,
+      signal,
+    );
+  }
+
+  /**
+   * Add missing profiles, or re-encode into a new generation.
+   * @param {string} id
+   * @param {{reEncode?: boolean, signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").RenditionRefresh>}
+   */
+  async renditions(id, { reEncode = false, signal } = {}) {
+    const response = await this.#send(
+      `/api/v1/images/${encodePathPart(id)}/renditions`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(reEncode ? { re_encode: true } : {}),
+        signal,
+      },
+    );
+    return readJson(response);
+  }
+
+  /**
+   * Re-render a page or explicit selection synchronously.
+   * @param {import("./types.js").ReRenderOptions & {signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").ReRenderResult>}
+   */
+  async reRender(options = {}) {
+    return /** @type {Promise<import("./types.js").ReRenderResult>} */ (
+      this.#reRenderRequest(options, false)
+    );
+  }
+
+  /**
+   * Start a detached re-render job.
+   * @param {import("./types.js").ReRenderOptions & {signal?: AbortSignal}} [options]
+   * @returns {Promise<{job_id: string}>}
+   */
+  async reRenderAsync(options = {}) {
+    return /** @type {Promise<{job_id: string}>} */ (
+      this.#reRenderRequest(options, true)
+    );
+  }
+
+  /**
+   * @param {import("./types.js").ReRenderOptions & {signal?: AbortSignal}} options
+   * @param {boolean} asynchronous
+   * @returns {Promise<import("./types.js").ReRenderResult | {job_id: string}>}
+   */
+  async #reRenderRequest(options, asynchronous) {
+    /** @type {Record<string, unknown>} */
+    const body = {};
+    if (options.ids !== undefined) {
+      body.ids = options.ids.map((item) => ({
+        id: item.id,
+        ...(item.expectGeneration === undefined
+          ? {}
+          : { expect_generation: item.expectGeneration }),
+      }));
+    }
+    if (options.limit !== undefined) body.limit = options.limit;
+    if (options.after !== undefined) body.after = options.after;
+    if (asynchronous) body.async = true;
+    const response = await this.#send("/api/v1/images/re-render", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: options.signal,
+    });
+    return readJson(response);
+  }
+
+  /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").ReRenderJob>} */
+  async reRenderJob(jobId, { signal } = {}) {
+    return this.#getJson(
+      `/api/v1/images/re-render/${encodePathPart(jobId)}`,
+      signal,
+    );
+  }
+
+  /** @param {string[]} ids @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").StateResponse>} */
+  async states(ids, { signal } = {}) {
+    return /** @type {Promise<import("./types.js").StateResponse>} */ (
+      this.#postJson("/api/v1/assets/state", { ids }, signal)
+    );
+  }
+
+  /** @param {string[]} hashes @param {{kind?: import("./types.js").AssetKind, signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").ByHashResponse>} */
+  async byHash(hashes, { kind, signal } = {}) {
+    return /** @type {Promise<import("./types.js").ByHashResponse>} */ (this.#postJson(
+      "/api/v1/assets/by-hash",
+      { hashes, ...(kind === undefined ? {} : { kind }) },
+      signal,
+    ));
+  }
+
+  /**
+   * @param {import("./types.js").AssetKind} kind
+   * @param {import("./types.js").BulkAction} action
+   * @param {string[]} ids
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").ActionsResponse>}
+   */
+  async actions(kind, action, ids, { signal } = {}) {
+    return /** @type {Promise<import("./types.js").ActionsResponse>} */ (this.#postJson(
+      `/api/v1/${collectionFor(kind)}/actions`,
+      { action, ids },
+      signal,
+    ));
+  }
+
+  /** @param {import("./types.js").AssetKind} kind @param {string} id @param {{signal?: AbortSignal}} [options] */
+  async delete(kind, id, { signal } = {}) {
+    await this.#send(assetPath(kind, id), { method: "DELETE", signal });
+  }
+
+  /** @param {import("./types.js").AssetKind} kind @param {string} id @param {{signal?: AbortSignal}} [options] */
+  async restore(kind, id, { signal } = {}) {
+    await this.#send(`${assetPath(kind, id)}/restore`, {
+      method: "POST",
+      signal,
+    });
+  }
+
+  /** @param {import("./types.js").AssetKind} kind @param {string} id @param {boolean} pinned @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").Asset>} */
+  async pin(kind, id, pinned, { signal } = {}) {
+    return this.#putJson(`${assetPath(kind, id)}/pin`, { pinned }, signal);
+  }
+
+  /** @param {import("./types.js").AssetKind} kind @param {string} id @param {string | null} filename @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").Asset>} */
+  async rename(kind, id, filename, { signal } = {}) {
+    return this.#putJson(`${assetPath(kind, id)}/filename`, { filename }, signal);
+  }
+
+  /** @param {import("./types.js").AssetKind} kind @param {string} id @param {string | null} data @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").Asset>} */
+  async setData(kind, id, data, { signal } = {}) {
+    return this.#putJson(`${assetPath(kind, id)}/data`, { data }, signal);
+  }
+
+  /** @param {{limit?: number, offset?: number, signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").TrashResponse>} */
+  async trash({ limit, offset, signal } = {}) {
+    const query = new URLSearchParams();
+    if (limit !== undefined) query.set("limit", String(limit));
+    if (offset !== undefined) query.set("offset", String(offset));
+    const suffix = query.size ? `?${query}` : "";
+    return /** @type {Promise<import("./types.js").TrashResponse>} */ (
+      this.#getJson(`/api/v1/trash${suffix}`, signal)
+    );
+  }
+
+  /**
+   * Public original URL for one asset, using this client's media base.
+   * @param {string} id
+   * @returns {string}
+   */
+  originalUrl(id) {
+    return buildMediaOriginalUrl({ id, mediaBaseUrl: this.mediaBaseUrl });
+  }
+
+  /**
+   * Public rendition URL for one asset, using this client's media base.
+   * @param {{id: string, width: number, generation?: number, format?: import("./types.js").RenditionFormat}} options
+   * @returns {string}
+   */
+  mediaUrl(options) {
+    return buildMediaUrl({ ...options, mediaBaseUrl: this.mediaBaseUrl });
+  }
+
+  /**
+   * Build a srcset from Atlas entries, using this client's media base.
+   * @param {import("./types.js").SrcsetEntry[]} entries
+   * @returns {string}
+   */
+  buildSrcset(entries) {
+    return buildMediaSrcset(entries, { mediaBaseUrl: this.mediaBaseUrl });
+  }
+
+  /**
+   * Low-level escape hatch. The request path must remain relative to this
+   * Atlas base URL; authenticated requests receive the configured bearer token.
+   * @param {string} path
+   * @param {import("./types.js").RequestOptions} [options]
+   * @returns {Promise<Response>}
+   */
+  request(path, options) {
+    return this.#send(path, options);
+  }
+
+  /**
+   * @param {string} path
+   * @param {import("./types.js").RequestOptions} [options]
+   */
+  #send(path, options) {
+    return sendRequest(this.baseUrl, this.token, this.fetch, path, options);
+  }
+
+  /** @param {string} path @param {AbortSignal | undefined} signal */
+  async #getJson(path, signal) {
+    return readJson(await this.#send(path, { signal }));
+  }
+
+  /** @param {string} path @param {unknown} value @param {AbortSignal | undefined} signal */
+  async #postJson(path, value, signal) {
+    return readJson(
+      await this.#send(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(value),
+        signal,
+      }),
+    );
+  }
+
+  /** @param {string} path @param {unknown} value @param {AbortSignal | undefined} signal */
+  async #putJson(path, value, signal) {
+    return readJson(
+      await this.#send(path, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(value),
+        signal,
+      }),
+    );
+  }
+}
+
+/**
+ * @param {import("./types.js").AssetKind} kind
+ */
+function collectionFor(kind) {
+  if (!(kind in COLLECTIONS)) {
+    throw new TypeError('kind must be "image" or "document".');
+  }
+  return COLLECTIONS[kind];
+}
+
+/**
+ * @param {import("./types.js").AssetKind} kind
+ * @param {string} id
+ */
+function assetPath(kind, id) {
+  return `/api/v1/${collectionFor(kind)}/${encodePathPart(id)}`;
+}
+
+/**
+ * @param {string} value
+ */
+function encodePathPart(value) {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new TypeError("Atlas path identifiers must be non-empty strings.");
+  }
+  return encodeURIComponent(value);
+}
+
+/**
+ * Percent-encode UTF-8 filename bytes for the upload metadata header. Keep the
+ * RFC 8187 attr-char set literal; encode %, whitespace, non-ASCII and controls.
+ * @param {string} filename
+ */
+function encodeFilename(filename) {
+  const bytes = new TextEncoder().encode(filename);
+  let encoded = "";
+  for (const byte of bytes) {
+    if (
+      (byte >= 0x41 && byte <= 0x5a) ||
+      (byte >= 0x61 && byte <= 0x7a) ||
+      (byte >= 0x30 && byte <= 0x39) ||
+      "!#$&+-.^_`|~".includes(String.fromCharCode(byte))
+    ) {
+      encoded += String.fromCharCode(byte);
+    } else {
+      encoded += `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+    }
+  }
+  return encoded;
+}

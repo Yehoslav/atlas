@@ -1,0 +1,39 @@
+{
+  "name": "@atlas-media/client",
+  "version": "0.1.0",
+  "description": "A zero-dependency JavaScript client for the Atlas media API",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "src/",
+    "README.md",
+    "LICENSE",
+    "jsr.json"
+  ],
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.js"
+    },
+    "./media": {
+      "types": "./src/media.d.ts",
+      "import": "./src/media.js"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --project tsconfig.json",
+    "pretypecheck": "npm run types",
+    "types": "tsc --project tsconfig.types.json && node scripts/copy-types.mjs",
+    "pretypes": "node scripts/clean-types.mjs",
+    "test": "node --test test/unit/*.test.js",
+    "test:contract": "node --test test/contract/*.test.js",
+    "verify:package": "node scripts/verify-package.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.1",
+    "typescript": "5.9.3"
+  }
+}
