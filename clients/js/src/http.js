@@ -1,0 +1,108 @@
+import { AtlasError, errorFromResponse, networkError } from "./errors.js";
+
+/**
+ * Run one HTTP request against the configured Atlas root.
+ *
+ * @param {string | URL} baseUrl
+ * @param {string | (() => string | Promise<string>) | undefined} tokenSource
+ * @param {typeof fetch} fetchImpl
+ * @param {string} path
+ * @param {import("./types.js").RequestOptions} [options]
+ * @returns {Promise<Response>}
+ */
+export async function sendRequest(
+  baseUrl,
+  tokenSource,
+  fetchImpl,
+  path,
+  options = {},
+) {
+  const {
+    method = "GET",
+    headers,
+    body,
+    signal,
+    authenticated = true,
+    allowStatuses = [],
+  } = options;
+  const url = buildApiUrl(baseUrl, path);
+  const requestHeaders = new Headers(headers);
+
+  if (authenticated) {
+    const token =
+      typeof tokenSource === "function" ? await tokenSource() : tokenSource;
+    if (typeof token !== "string" || token.length === 0) {
+      throw new AtlasError("An Atlas bearer token is required for this request.", {
+        status: null,
+        code: "missing_token",
+        method,
+        url: url.href,
+      });
+    }
+    requestHeaders.set("Authorization", `Bearer ${token}`);
+  }
+
+  /** @type {RequestInit & {duplex?: "half"}} */
+  const init = { method, headers: requestHeaders, signal };
+  if (body !== undefined) init.body = body;
+  if (isReadableBody(body)) init.duplex = "half";
+
+  let response;
+  try {
+    response = await fetchImpl(url, init);
+  } catch (cause) {
+    throw networkError(cause, method, url.href);
+  }
+  if (!response.ok && !allowStatuses.includes(response.status)) {
+    throw await errorFromResponse(response, method, url.href);
+  }
+  return response;
+}
+
+/**
+ * Construct an API URL and keep it on the configured origin. Routes must be
+ * relative to the Atlas base URL; absolute and protocol-relative URLs are
+ * rejected so credentials cannot be redirected to another host.
+ *
+ * @param {string | URL} baseUrl
+ * @param {string} path
+ */
+export function buildApiUrl(baseUrl, path) {
+  if (
+    typeof path !== "string" ||
+    !path.startsWith("/") ||
+    path.startsWith("//") ||
+    path.includes("\\") ||
+    /(^|\/)\.\.?($|\/)/.test(path)
+  ) {
+    throw new TypeError("Atlas request paths must be absolute API paths.");
+  }
+  const base = new URL(baseUrl);
+  const prefix = base.pathname.replace(/\/+$/, "");
+  const route = path.replace(/^\/+/, "");
+  const url = new URL(`${prefix}/${route}`, base.origin);
+  if (url.origin !== base.origin || !url.pathname.startsWith(`${prefix}/`)) {
+    throw new TypeError("Atlas request path escaped the configured base URL.");
+  }
+  return url;
+}
+
+/**
+ * @param {unknown} body
+ * @returns {body is ReadableStream}
+ */
+function isReadableBody(body) {
+  return (
+    typeof ReadableStream !== "undefined" &&
+    body instanceof ReadableStream
+  );
+}
+
+/**
+ * @template T
+ * @param {Response} response
+ * @returns {Promise<T>}
+ */
+export async function readJson(response) {
+  return /** @type {Promise<T>} */ (response.json());
+}

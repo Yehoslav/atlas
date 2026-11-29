@@ -56,6 +56,11 @@
               python3Packages.pytest
               python3Packages.ruff
               python3Packages.ty
+
+              # The JavaScript client is source-first ESM, and its Node/JSR
+              # checks run in the same pinned development shell as the service.
+              nodejs_22
+              deno
             ];
 
             # The pinned ImageMagick has to carry the codecs Atlas needs. A

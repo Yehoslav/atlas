@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const packageRoot = fileURLToPath(new URL("../", import.meta.url));
+
+/**
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{cwd?: string, encoding?: BufferEncoding}} [options]
+ */
+function run(command, args, options = {}) {
+  const result = spawnSync(command, args, {
+    cwd: options.cwd ?? packageRoot,
+    encoding: options.encoding ?? "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(
+      `${command} ${args.join(" ")} failed (${result.status}):\n${result.stdout}${result.stderr}`,
+    );
+  }
+  return result.stdout;
+}
+
+const scratch = await mkdtemp(path.join(os.tmpdir(), "atlas-client-package-"));
+try {
+  const packed = JSON.parse(
+    run("npm", ["pack", "--json", "--pack-destination", scratch]),
+  )[0];
+  assert.ok(packed, "npm pack must produce a tarball");
+  const archive = path.join(scratch, packed.filename);
+  const names = run("tar", ["-tzf", archive])
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+  assert.ok(names.includes("package/LICENSE"), "MIT license is in the tarball");
+  assert.ok(names.includes("package/src/index.js"));
+  assert.ok(names.includes("package/src/media.js"));
+  assert.ok(names.includes("package/src/index.d.ts"));
+  assert.ok(names.includes("package/src/media.d.ts"));
+  assert.ok(
+    names.every((name) => name.startsWith("package/")),
+    "the archive contains package-local files only",
+  );
+  const packageJson = JSON.parse(
+    await readFile(path.join(packageRoot, "package.json"), "utf8"),
+  );
+  assert.equal(packageJson.license, "MIT");
+
+  const consumer = path.join(scratch, "consumer");
+  await mkdir(consumer, { recursive: true });
+  run(
+    "npm",
+    [
+      "install",
+      "--ignore-scripts",
+      "--no-audit",
+      "--no-fund",
+      archive,
+    ],
+    { cwd: consumer },
+  );
+  await writeFile(
+    path.join(consumer, "consumer.js"),
+    `import { AtlasClient, ATLAS_API, MIN_ATLAS_VERSION } from "@atlas-media/client";
+import { mediaUrl, buildSrcset } from "@atlas-media/client/media";
+if (ATLAS_API !== 1 || MIN_ATLAS_VERSION !== "0.1.0-alpha.4") process.exit(1);
+if (typeof AtlasClient !== "function" || typeof buildSrcset !== "function") process.exit(1);
+if (mediaUrl({ id: "asset", width: 320 }) !== "/media/asset/w320") process.exit(1);
+`,
+  );
+  run(process.execPath, ["consumer.js"], { cwd: consumer });
+
+  await writeFile(
+    path.join(consumer, "consumer.ts"),
+    `import { AtlasClient, type Asset, type AtlasErrorCode, isUploadAccepted } from "@atlas-media/client";
+import { mediaUrl, type SrcsetEntry } from "@atlas-media/client/media";
+declare const asset: Asset;
+declare const entry: SrcsetEntry;
+const futureCode: AtlasErrorCode = "future_server_code";
+const atlas = new AtlasClient({ baseUrl: "http://127.0.0.1:3000", token: "secret" });
+void atlas.get("image", asset.id);
+void isUploadAccepted(asset);
+void futureCode;
+mediaUrl({ id: asset.id, width: entry.width, format: "webp" });
+`,
+  );
+  run(
+    "tsc",
+    [
+      "--noEmit",
+      "--strict",
+      "--target",
+      "ES2022",
+      "--module",
+      "NodeNext",
+      "--moduleResolution",
+      "NodeNext",
+      "consumer.ts",
+    ],
+    { cwd: consumer },
+  );
+
+  await writeFile(
+    path.join(consumer, "consumer-deno.ts"),
+      `import { AtlasClient, ATLAS_API } from "./node_modules/@atlas-media/client/src/index.js";
+import { mediaUrl } from "./node_modules/@atlas-media/client/src/media.js";
+const client = new AtlasClient({ baseUrl: "http://127.0.0.1:3000" });
+void client.ready();
+void ATLAS_API;
+mediaUrl({ id: "asset", width: 320 });
+`,
+  );
+  run(
+    "deno",
+    ["check", "--node-modules-dir=auto", "consumer-deno.ts"],
+    { cwd: consumer },
+  );
+  console.log(
+    `Verified ${packed.filename}: Node import, TypeScript declarations, Deno types and MIT package contents.`,
+  );
+} finally {
+  await rm(scratch, { recursive: true, force: true });
+}

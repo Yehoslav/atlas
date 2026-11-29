@@ -6,6 +6,7 @@ data/
 .github/
 .jj/
 examples/
+clients/
 scripts/__pycache__/
 *.py[cod]
 .env

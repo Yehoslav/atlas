@@ -46,6 +46,8 @@ You need:
 | A C compiler | any current | `cc`, `gcc` or `clang`. SQLite is compiled from source by `sqlx`, so no system SQLite is needed |
 | ImageMagick | 7 | The `magick` command. Must read *and* write JPEG, PNG, WebP, AVIF, JPEG XL and HEIC — Atlas checks at startup and refuses to start without them. `magick -list format` shows what is there. It must also be built with LCMS, which `magick -list configure` names on its `DELEGATES` line |
 | Python | 3.11 or newer | For the smoke script and the examples. The Family Album itself works on 3.9 |
+| Node.js | 22 or newer | For the ESM client package, unit/contract tests and packed-consumer checks |
+| Deno | 2.9 or newer | For checking the published JavaScript entrypoints and declarations |
 
 The ImageMagick requirement is the one that surprises people: a default
 install on some systems lacks JPEG XL or HEIC, and Atlas will not start. If
@@ -109,6 +111,16 @@ ruff check .
 ruff format --check .
 ty check
 cd ../..
+
+# The JavaScript client
+cd clients/js
+npm ci
+npm run typecheck
+npm test
+npm run test:contract
+npm run verify:package
+deno publish --dry-run --allow-dirty
+cd ../..
 ```
 
 And the end-to-end check, which starts the real binary and drives the real
@@ -131,6 +143,11 @@ that `--port`, `--bin` and `--data` can override. It exits non-zero on the
 first failed expectation, and needs `requests` for the album's client check.
 It reports a check it could not run as *skipped* rather than as a pass, so
 read the summary line rather than the exit code alone.
+
+`clients/js/test/contract/atlas.test.js` also starts the built service in an
+isolated data directory and exercises the JavaScript package over HTTP. To
+point it at an already-running test instance, set `ATLAS_CLIENT_URL` and
+`ATLAS_CLIENT_TOKEN`; do not use production data for contract tests.
 
 `cargo test` runs the real ImageMagick: one test converts
 `tests/fixtures/reference.jpg` and measures how far each rendition is from
@@ -156,6 +173,10 @@ where the ImageMagick is the one the floors were measured against.
   captions, alt text, tags, post relationships — belongs to the consumer. A
   change that moves meaning into Atlas is a change to the product, not an
   implementation detail, and it needs to be argued in `PLAN.md` first.
+- **Keep the client boundary and license.** `clients/js/` is an HTTP client,
+  not an in-process service library, and its files are MIT licensed. New
+  client-package contributions stay within that directory and its MIT
+  licensing; service and other repository contributions remain GPL-3.0-only.
 - **Additive migrations only.** See [`migrations/README.md`](migrations/README.md)
   for what SQLite can and cannot do, and for the two ways a table rebuild can
   destroy your data without saying so.

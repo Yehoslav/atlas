@@ -225,3 +225,23 @@ Worth keeping because each shipped green and each was found by hand:
   a draft badge for a case it could never receive.
 - **Check the sibling queries.** The folder count in the sidebar kept counting
   soft-deleted photos, one clause below the query that had just been changed.
+
+## JavaScript API client
+
+- [x] **Publishable ESM package.** Add `clients/js/` with zero runtime
+      dependencies, JavaScript/JSDoc source, generated declarations, npm and JSR
+      entrypoints, and a standalone browser-safe media helper entrypoint.
+- [x] **Wrap the API contract.** Cover `/readyz` compatibility, asset reads and
+      writes, sync/async uploads, re-render jobs, lifecycle, bulk state/hash
+      lookups, and media URLs. Preserve structured errors, signals and the
+      low-level request escape hatch; do not add implicit retries or env reads.
+- [x] **Verify against the actual service.** Typecheck source and tests, test
+      helpers without a server, run a contract suite against an isolated Atlas
+      process, check route coverage against served OpenAPI, and verify the
+      packed package in Node, TypeScript and Deno.
+- [x] **Keep packaging and licenses separate.** The package is MIT licensed;
+      Atlas remains GPL-3.0-only. Node.js and Deno are development-only and
+      excluded from the service image and runtime.
+- [ ] **Automate publication.** Add package release and server-image
+      compatibility workflows once npm/JSR publication and credentials are
+      configured.

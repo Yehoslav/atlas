@@ -72,6 +72,42 @@ jobs:
           ruff format --check .
           ty check
 
+  javascript-client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v31
+
+      - name: Build Atlas for the contract suite
+        run: cargo build
+
+      - name: Install client development tools
+        working-directory: clients/js
+        run: npm ci
+
+      - name: Typecheck and verify generated declarations
+        working-directory: clients/js
+        run: |
+          npm run typecheck
+          git diff --exit-code -- src/*.d.ts
+          test -z "$(git status --porcelain -- src/*.d.ts)"
+
+      - name: Check JSR package exports
+        working-directory: clients/js
+        run: deno publish --dry-run
+
+      - name: Client unit tests
+        working-directory: clients/js
+        run: npm test
+
+      - name: Real-server API contract tests
+        working-directory: clients/js
+        run: npm run test:contract
+
+      - name: Packed Node, TypeScript and Deno consumers
+        working-directory: clients/js
+        run: npm run verify:package
+
   smoke:
     runs-on: ubuntu-latest
     steps:

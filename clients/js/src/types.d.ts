@@ -1,0 +1,253 @@
+export type AssetKind = "image" | "document";
+export type AssetStateName = "active" | "deleted" | "purged" | "missing";
+export type RenditionFormat = "jxl" | "avif" | "webp" | "jpeg" | "png";
+export type BulkAction = "pin" | "unpin" | "delete" | "restore";
+export type AssetErrorCode = "asset_changed" | "asset_not_found" | "asset_purged" | "asset_retired" | "data_too_large" | "duplicate_id" | "empty_upload" | "insufficient_storage";
+export type JobErrorCode = "async_not_supported" | "backup_in_progress" | "backup_not_found" | "backup_schema_too_new" | "conflicting_re_render_modes" | "job_not_found" | "limit_in_async_mode" | "restore_busy" | "restore_in_progress" | "restore_not_found";
+export type InvalidRequestErrorCode = "internal_error" | "invalid_asset_id" | "invalid_asset_ids" | "invalid_backup" | "invalid_content_length" | "invalid_cursor" | "invalid_filename" | "invalid_format" | "invalid_generation" | "invalid_kind" | "invalid_media" | "invalid_mime" | "invalid_order" | "invalid_query" | "invalid_request_body" | "invalid_sha256" | "invalid_sort" | "invalid_state" | "invalid_widths";
+export type MediaApiErrorCode = "multi_frame_unsupported" | "not_acceptable" | "processor_unavailable" | "rendition_format_not_found" | "rendition_not_found" | "generation_not_found" | "too_many_hashes" | "too_many_ids" | "unauthorized" | "unknown_action" | "unknown_asset";
+export type TransportErrorCode = "upload_queue_full" | "upload_too_large" | "unsupported_media_type" | "network_error" | "missing_token";
+export type KnownAtlasErrorCode = AssetErrorCode | JobErrorCode | InvalidRequestErrorCode | MediaApiErrorCode | TransportErrorCode;
+export type AtlasErrorCode = KnownAtlasErrorCode | (string & {});
+export type ErrorDetail = {
+    code: AtlasErrorCode;
+    message: string;
+};
+export type ErrorEnvelope = {
+    error: ErrorDetail;
+};
+export type ReadyResponse = {
+    ok: boolean;
+    version: string;
+    api: number;
+    rendition_widths?: number[] | undefined;
+    formats?: string[] | undefined;
+    writable?: boolean | undefined;
+    free_bytes?: number | undefined;
+    reason?: string | undefined;
+};
+export type Original = {
+    url: string;
+    filename?: string | null | undefined;
+    content_type: string;
+    bytes: number;
+    sha256: string;
+    width: number | null;
+    height: number | null;
+};
+export type Rendition = {
+    max_width: number;
+    width: number;
+    height: number;
+    url: string;
+    formats: RenditionFormat[];
+    bytes?: Partial<Record<RenditionFormat, number>> | undefined;
+};
+export type Asset = {
+    id: string;
+    deduplicated?: boolean | undefined;
+    data?: string | undefined;
+    created_at: number;
+    kind: AssetKind;
+    state: Exclude<AssetStateName, "missing">;
+    deleted_at: number | null;
+    purged_at: number | null;
+    pinned: boolean;
+    generation: number;
+    original: Original;
+    renditions: Rendition[];
+};
+export type UploadAccepted = {
+    id: string;
+    job_id: string;
+};
+export type FormatsResponse = {
+    images: AcceptedFormats;
+    documents: AcceptedFormats;
+};
+export type AcceptedFormats = {
+    formats: string[];
+    media_types: string[];
+    groups: string[];
+    generates_renditions: boolean;
+};
+export type SummaryCollection = {
+    count: number;
+    bytes: number;
+};
+export type SummaryResponse = {
+    images: SummaryCollection;
+    documents: SummaryCollection;
+    total: SummaryCollection;
+    rendition_widths: number[];
+    data_dir_free_bytes: number | null;
+    data_dir_total_bytes: number | null;
+    min_free_bytes: number;
+    upload_jobs: {
+        converting: number;
+        stale: number;
+        stale_after_secs: number;
+    };
+};
+export type AssetState = {
+    id: string;
+    state: AssetStateName;
+    pinned: boolean;
+    kind?: AssetKind | null | undefined;
+};
+export type StateResponse = {
+    assets: AssetState[];
+};
+export type HashMatch = {
+    id: string;
+    kind: AssetKind;
+    state: Exclude<AssetStateName, "missing">;
+};
+export type HashEntry = {
+    sha256: string;
+    matches: HashMatch[];
+    error?: ErrorDetail | undefined;
+};
+export type ByHashResponse = {
+    hashes: HashEntry[];
+};
+export type ActionResult = {
+    id: string;
+    status: "deleted" | "restored" | "pinned" | "unpinned" | "error";
+    error: string | null;
+};
+export type ActionsResponse = {
+    results: ActionResult[];
+};
+export type ListResponse = {
+    assets: Asset[];
+    total: number;
+    limit: number;
+    offset: number;
+};
+export type TrashEntry = {
+    id: string;
+    kind: AssetKind;
+    state: Exclude<AssetStateName, "missing">;
+    created_at: number;
+    deleted_at: number | null;
+    purged_at: number | null;
+    pinned: boolean;
+    bytes: number;
+    content_type: string;
+    width: number | null;
+    height: number | null;
+};
+export type TrashResponse = {
+    assets: TrashEntry[];
+    total: number;
+    limit: number;
+    offset: number;
+};
+export type UploadJob = {
+    job_id: string;
+    id: string;
+    state: "converting" | "ready" | "failed";
+    created_at: number;
+    updated_at: number;
+    error: ErrorDetail | null;
+    asset: Asset | null;
+};
+export type SrcsetEntry = {
+    max_width: number;
+    width: number;
+    height: number;
+    url: string;
+    bytes: Partial<Record<RenditionFormat, number>>;
+};
+export type Srcset = {
+    src: string;
+    srcset?: string | null | undefined;
+    entries: SrcsetEntry[];
+    generation: number;
+};
+export type RenditionRefresh = {
+    id: string;
+    generation: number;
+    widths: number[];
+    added: number[];
+    renditions: Rendition[];
+    srcset: Srcset;
+};
+export type ReRenderItem = {
+    id: string;
+    expectGeneration?: number | undefined;
+};
+export type ReRenderOptions = {
+    ids?: ReRenderItem[] | undefined;
+    limit?: number | undefined;
+    after?: string | undefined;
+};
+export type ReRenderResult = {
+    count: number;
+    re_encoded: {
+        id: string;
+        generation: number;
+    }[];
+    skipped: {
+        id: string;
+        generation: number;
+    }[];
+    failures: {
+        id: string;
+        error: ErrorDetail;
+    }[];
+    next: string | null;
+    remaining: number;
+};
+export type ReRenderJob = {
+    job_id: string;
+    state: "queued" | "running" | "completed" | "failed";
+    created_at: number;
+    updated_at: number;
+    error: string | null;
+    progress: {
+        total: number;
+        processed: number;
+        re_encoded: number;
+        skipped: number;
+        failed: number;
+    };
+    results: {
+        id: string;
+        outcome: "pending" | "re_encoded" | "skipped" | "failed";
+        generation?: number;
+        error?: ErrorDetail;
+    }[];
+};
+export type ListOptions = {
+    state?: string | undefined;
+    q?: string | undefined;
+    mime?: string | undefined;
+    createdAfter?: number | undefined;
+    createdBefore?: number | undefined;
+    bytesMin?: number | undefined;
+    bytesMax?: number | undefined;
+    widthMin?: number | undefined;
+    heightMin?: number | undefined;
+    sort?: "created_at" | "bytes" | "width" | "filename" | undefined;
+    order?: "asc" | "desc" | undefined;
+    limit?: number | undefined;
+    offset?: number | undefined;
+};
+export type RequestOptions = {
+    method?: string | undefined;
+    headers?: HeadersInit | undefined;
+    body?: BodyInit | null | undefined;
+    signal?: AbortSignal | undefined;
+    authenticated?: boolean | undefined;
+    allowStatuses?: number[] | undefined;
+};
+export type AtlasClientOptions = {
+    baseUrl: string | URL;
+    token?: string | (() => string | Promise<string>) | undefined;
+    mediaBaseUrl?: string | URL | undefined;
+    fetch?: typeof fetch | undefined;
+    api?: number | undefined;
+    minAtlasVersion?: string | undefined;
+};

@@ -429,8 +429,29 @@ to an embedded placeholder with `Cache-Control: public, max-age=60` rather than
 `404`; an unknown ID stays `404`. The placeholder is deliberately not immutable,
 because a restore can bring the asset back.
 
-This prototype does not yet provide search, an OpenAPI document, multipart
-uploads, or arbitrary URL transformations.
+Atlas does not provide multipart uploads or arbitrary URL transformations.
+
+## JavaScript API client
+
+The official client lives in `clients/js/` and crosses the same HTTP boundary
+as every consumer; it is not a Rust/service library and adds no server routes.
+It is a zero-runtime-dependency ESM package with JavaScript/JSDoc source, a
+server-only authenticated API entrypoint, and a separate browser-safe media
+URL/`srcset` entrypoint. TypeScript declarations are generated from JSDoc and
+published alongside the source for npm and JSR.
+
+The client targets `api: 1` and Atlas `0.1.0-alpha.4` or newer within that API
+marker. It exposes the existing route contract, preserves the API error
+envelope, supports caller-supplied abort signals, and performs no implicit
+retries, env loading, token persistence or caching. The client has independent
+SemVer and is MIT licensed; service files retain the repository's GPL-3.0-only
+license. Client contract tests use the built service and its served OpenAPI
+document to catch drift.
+
+Node.js 22 and Deno are development tools in the pinned Nix shell only. The
+service image and runtime do not include JavaScript tooling. Client release and
+server-image release automation are deferred until package publication is
+configured.
 
 ## Upload validation and processing limits
 

@@ -9,6 +9,10 @@ are not frozen. `GET /readyz` publishes the `api` number that marks a
 breaking change, so a deploy gate can see one coming. For what Atlas is and
 how to run it, see the [`README`](../README.md).
 
+The official JavaScript client is documented in
+[`clients/js/README.md`](../clients/js/README.md). It wraps this HTTP contract
+without adding routes or changing the server's compatibility marker.
+
 ## Implemented prototype API
 
 Every route below that reads, changes, or renders an asset is *typed*: the

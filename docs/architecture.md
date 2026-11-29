@@ -42,6 +42,7 @@ design record — the decisions and the reasoning behind them — is
 | `migrations/` | Additive SQL migrations, applied at startup. `migrations/README.md` explains the SQLite constraints that shape them. |
 | `examples/family-album/` | A Flask consumer with its own database: the integration contract from the site side. |
 | `examples/cms-admin/` | A Rust consumer with no database at all: the same API seen from an operator's side. |
+| `clients/js/` | The official JavaScript HTTP client; a separate MIT-licensed ESM package with no runtime dependencies. |
 | `scripts/smoke.py` | End-to-end checks against the real binary and the real examples. |
 | `assets/` | The placeholder served for retired assets, and the sRGB profile every rendition is converted to. |
 | `tests/fixtures/` | A Display P3 profile, for the test that renditions convert colours rather than relabel them, and the reference photograph the fidelity test measures against. |
