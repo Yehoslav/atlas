@@ -529,11 +529,15 @@ def check_api(checks: Checks) -> None:
     checks.ok(
         "  images get renditions", formats["images"]["generates_renditions"], True
     )
-    checks.ok("  documents take every format", len(formats["documents"]["formats"]), 9)
+    checks.ok("  documents take every format", len(formats["documents"]["formats"]), 11)
     checks.ok(
         "  documents take every spelling",
         len(formats["documents"]["media_types"]),
-        10,
+        12,
+    )
+    checks.true(
+        "  documents include the two video containers",
+        {"video/mp4", "video/webm"}.issubset(formats["documents"]["formats"]),
     )
     checks.ok(
         "  documents get none", formats["documents"]["generates_renditions"], False

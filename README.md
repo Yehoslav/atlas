@@ -49,7 +49,7 @@ useless separately.
 | No content search; no meaningful tags | Atlas knows the bytes, not what they mean. Captions, alt text and post relationships belong to the consumer. |
 | No nested folders | A media service with a folder tree becomes a document management system. Flat opaque labels stop every project rebuilding label CRUD; the consumer keeps the hierarchy. |
 | Deletion is a lifecycle, not an erasure | A published page must not break because someone deleted a file. Bytes move to a trash directory, are purged after a retention window, and a tombstone remains. |
-| No video, no document rendering, no OCR | Different products. |
+| No video transcoding, no document rendering, no OCR | Different products. Video files can be stored untouched in `documents` and served inline with ranges; nothing decodes or re-encodes them. |
 | No object storage, no multi-tenancy, no distributed job queues | One site, one host, occasional administrator uploads. Re-render jobs run in-process with their state in SQLite; a multi-instance scheduler would be a different design. |
 | No animations | The rendition model is one frame per width, so animated WebP, APNG, animated AVIF and HEIC sequences are refused with `422 multi_frame_unsupported` rather than silently flattened to their first frame, and GIF stays outside the format list for the same reason. Already-stored originals keep their bytes and their URLs. |
 

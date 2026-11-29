@@ -19,9 +19,9 @@ they exist precisely to span collections.
 
 An asset's **kind** is what it is used for — `images` get renditions,
 `documents` do not — while its **format** is its media type: a JPEG, a PNG, a
-PDF. The two are independent. `POST /api/v1/documents` accepts any allowlisted
-format, images included, so a diagram or a scan can be stored whole and served
-as an attachment instead of being re-encoded into a picture.
+PDF, an MP4. The two are independent. `POST /api/v1/documents` accepts any
+allowlisted format, images and video included, so a diagram, a scan or a clip
+can be stored whole and served untouched instead of being re-encoded.
 
 - `GET /healthz` — local process health. Answers `{"status":"ok"}` and touches
   nothing, so Compose can restart on it without a locked database becoming a
@@ -58,8 +58,15 @@ as an attachment instead of being re-encoded into a picture.
   before this rule fails re-encode with the same code rather than quietly
   regenerating flattened renditions.
 - `POST /api/v1/documents` — the same upload for `documents`. `Content-Type` may
-  be any allowlisted format, images included. The file is stored and served
-  untouched, with no renditions.
+  be any allowlisted format, images and video included. The file is stored and
+  served untouched, with no renditions. `video/mp4` and `video/webm` are
+  checked by container signature only — an `ftyp` video brand for MP4, the EBML
+  magic and a `webm` `DocType` for WebM — so a renamed container is refused and
+  no decoder, duration check or transcoding is involved. MP4 must carry an ISO
+  video brand (`isom`, `mp42`, `avc1`, …) and never the still-image `avif`,
+  `avis` or `heic` brands; Matroska is refused because its `DocType` is not
+  `webm`. Video is served inline with byte ranges, because `<video>` seeking
+  needs them.
 - `GET /api/v1/{kind}` — authenticated listing of that collection, paged with
   `limit` (default 50, max 200) and `offset`, and returning `total`. Also
   accepts `state=active|deleted|purged|all` (default `active`), a `q` substring
@@ -73,11 +80,11 @@ as an attachment instead of being re-encoded into a picture.
   uses them.
 
   `mime` takes an exact media type (`image/png`) or a whole group
-  (`image/*`), and answers the question a collection cannot: `documents` holds
-  PDFs, Word files and pictures stored whole, and `?mime=image/*` is what finds
-  the last of those. A value Atlas does not accept, and a value this collection
-  could never hold, are both `400 invalid_mime`; `GET /api/v1/formats` says
-  which types are on offer.
+  (`image/*`, `video/*`), and answers the question a collection cannot:
+  `documents` holds PDFs, Word files, pictures and video stored whole, and
+  `?mime=video/*` is what finds the clips. A value Atlas does not accept, and a
+  value this collection could never hold, are both `400 invalid_mime`; `GET
+  /api/v1/formats` says which types are on offer.
 - `GET /api/v1/{kind}/{id}` — authenticated metadata lookup, including the
   asset's `kind`, `state` (`active`, `deleted`, or `purged`), `pinned` flag,
   and the rendition `generation` its URLs name.
@@ -211,6 +218,13 @@ as an attachment instead of being re-encoded into a picture.
   and the response carries no `Vary: Accept`, because the URL already says
   which representation it is. An unknown format name is a `400
   invalid_format`; a format the asset does not have at that width is a `404`.
+
+  Public file responses support `ETag`, conditional requests, and a single
+  byte range. A request naming multiple ranges is ignored as a whole and gets
+  the full `200` response; Atlas does not emit `multipart/byteranges`.
+  `If-Range` is accepted only when it names the strong `ETag`; Atlas sends no
+  `Last-Modified`, so a date validator is treated as a mismatch and the full
+  representation is returned.
 - `GET /api/v1/images/{id}/srcset` — authenticated ready-made `srcset` for one
   image, one candidate per distinct actual output width. Each URL is a profile
   path and each descriptor is the width that was really produced, so a photo
@@ -499,9 +513,10 @@ curl -X POST \
 ```
 
 That same diagram to `/api/v1/documents` instead is stored exactly as uploaded,
-generates no renditions, and is served as an attachment. Both are legitimate;
-choose the collection by whether the picture needs to be *displayed* or
-*preserved*.
+generates no renditions, and is served as an attachment. A video belongs there
+too: `video/mp4` and `video/webm` are preserved untouched and served inline
+with ranges. Both are legitimate; choose the collection by whether the picture
+needs to be *displayed* or *preserved*.
 
 `201` means a new asset was created. `200` means an asset with the same bytes
 already existed in that collection and this is that asset — identical content is

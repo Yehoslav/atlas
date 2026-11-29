@@ -350,6 +350,7 @@ mod tests {
             id_length: 18,
             max_image_bytes: 1024 * 1024,
             max_document_bytes: 1024,
+            max_video_bytes: 8 * 1024 * 1024,
             max_consumer_data_bytes: 1024,
             backup_upload_max_bytes: 16 * 1024 * 1024,
             min_free_bytes: 0,

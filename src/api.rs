@@ -556,7 +556,7 @@ pub(super) async fn upload_image(
 #[utoipa::path(
     post,
     path = "/api/v1/documents",
-    request_body(content(("application/*")), description = "The file bytes."),
+    request_body(content(("application/*"), ("image/*"), ("video/*")), description = "The file bytes."),
     responses((status = 201, description = "Created.", body = AssetResponse),
         (status = 200, description = "The bytes are already live here; deduplicated.", body = AssetResponse),
         (status = 400, description = "Invalid request.", body = ErrorResponse),
@@ -635,12 +635,9 @@ async fn upload_into(state: AppState, kind: Kind, request: Request) -> Result<Re
         })?;
     // The byte limit follows the format, not the collection: an image stored as
     // a document is never decoded, but keeping one rule is simpler to reason
-    // about than a limit that depends on the route.
-    let limit = if source_format.is_image() {
-        state.config.max_image_bytes
-    } else {
-        state.config.max_document_bytes
-    };
+    // about than a limit that depends on the route. Video gets its own cap
+    // because an untouched clip is legitimately far larger than a document.
+    let limit = upload_limit(state, source_format);
 
     if let Some(encoding) = headers.get("content-encoding") {
         let identity = encoding
@@ -731,6 +728,17 @@ async fn upload_into(state: AppState, kind: Kind, request: Request) -> Result<Re
 /// bytes can arrive between the check and the write, so a full disk still
 /// produces a clean `ENOSPC` error; the floor just makes that rare. Zero
 /// disables the check.
+/// The streaming limit for one format, from the instance's configuration.
+fn upload_limit(state: &AppState, format: SourceFormat) -> u64 {
+    if format.is_image() {
+        state.config.max_image_bytes
+    } else if format.is_video() {
+        state.config.max_video_bytes
+    } else {
+        state.config.max_document_bytes
+    }
+}
+
 fn ensure_free_space(state: &AppState) -> Result<(), ApiError> {
     if state.config.min_free_bytes == 0 {
         return Ok(());
@@ -781,11 +789,7 @@ async fn create_asset(
         asynchronous,
     } = intake;
     let upload_path = staging_dir.join("upload.part");
-    let limit = if source_format.is_image() {
-        state.config.max_image_bytes
-    } else {
-        state.config.max_document_bytes
-    };
+    let limit = upload_limit(state, source_format);
     let (bytes, prefix) = stream_upload(body, &upload_path, limit).await?;
     if !validate_signature(source_format, &prefix) {
         return Err(ApiError::unsupported(
@@ -797,13 +801,17 @@ async fn create_asset(
     // them: the scan reads frame counts out of the container, so a
     // thousand-frame animation is told no without spending any of the
     // conversion budget. ImageMagick's per-frame report answers the same
-    // question again inside `inspect`.
-    let stored = fs::read(&upload_path).await.map_err(ApiError::internal)?;
-    if let Some(evidence) = detect_multiframe(source_format, &stored) {
-        return Err(ApiError::multi_frame(format!(
-            "The file is multi-frame: {evidence}. Atlas refuses multi-frame input \
-             instead of flattening it to the first frame; upload a single-frame image."
-        )));
+    // question again inside `inspect`. Only image formats are scanned: a
+    // large video must never be read into memory for a check that cannot
+    // apply to it.
+    if source_format.is_image() {
+        let stored = fs::read(&upload_path).await.map_err(ApiError::internal)?;
+        if let Some(evidence) = detect_multiframe(source_format, &stored) {
+            return Err(ApiError::multi_frame(format!(
+                "The file is multi-frame: {evidence}. Atlas refuses multi-frame input \
+                 instead of flattening it to the first frame; upload a single-frame image."
+            )));
+        }
     }
 
     let original_path = staging_dir.join(format!("original.{}", source_format.extension()));
@@ -4545,7 +4553,9 @@ fn is_settled(profile: u32, served_width: u32, exact: bool, source_width: Option
 /// form means "show me this".
 fn disposition_for(source_format: SourceFormat, kind: Kind) -> &'static str {
     match (kind, source_format) {
-        (_, SourceFormat::Pdf) => "inline",
+        // Browsers play video and display PDFs in place; the documents
+        // collection's other formats are downloads.
+        (_, SourceFormat::Pdf | SourceFormat::Mp4 | SourceFormat::Webm) => "inline",
         (Kind::Document, _) => "attachment",
         (Kind::Image, _) => "inline",
     }
@@ -4759,6 +4769,9 @@ fn parse_range(value: &str, size: u64) -> Result<Option<ByteRange>, ()> {
     let Some(value) = value.strip_prefix("bytes=") else {
         return Ok(None);
     };
+    // A comma means a multi-range request. Atlas supports a single range only;
+    // it ignores the whole header and returns the full representation rather
+    // than a multipart/byteranges body.
     if value.contains(',') {
         return Ok(None);
     }
@@ -4823,10 +4836,12 @@ pub(crate) async fn serve_file(
     let range_header = request_headers
         .get(RANGE)
         .and_then(|value| value.to_str().ok());
-    let range_is_valid = request_headers
-        .get(IF_RANGE)
-        .and_then(|value| value.to_str().ok())
-        .is_none_or(|value| value == etag);
+    let range_is_valid = if_range_matches(
+        request_headers
+            .get(IF_RANGE)
+            .and_then(|value| value.to_str().ok()),
+        etag,
+    );
     let range = if range_is_valid {
         match range_header {
             Some(value) => match parse_range(value, expected_size) {
@@ -4917,6 +4932,16 @@ fn range_not_satisfiable(
     builder.body(Body::empty()).map_err(ApiError::internal)
 }
 
+/// Whether an `If-Range` value still names the selected representation.
+///
+/// Atlas emits no `Last-Modified`, so only the strong `ETag` is a usable
+/// validator. A date value therefore never matches, and the request correctly
+/// falls back to the full representation rather than serving a range from
+/// bytes the client may not be expecting.
+fn if_range_matches(value: Option<&str>, etag: &str) -> bool {
+    value.is_none_or(|value| value == etag)
+}
+
 fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
     headers
         .get(IF_NONE_MATCH)
@@ -4939,6 +4964,8 @@ fn extension_for_mime(mime_type: &str) -> &'static str {
         "application/pdf" => "pdf",
         "application/msword" => "doc",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
         _ => "bin",
     }
 }
@@ -4964,8 +4991,8 @@ mod tests {
 
     use super::{
         ByteRange, CancellationToken, HashEntryResponse, ORIGINAL_FILENAME_HEADER, PLACEHOLDER_PNG,
-        StoreError, UploadJobState, WriteFailure, echoed, parse_range, ready_disk, rename_rejected,
-        retry_transient, select_format, summary_disk_fields,
+        StoreError, UploadJobState, WriteFailure, echoed, if_range_matches, parse_range,
+        ready_disk, rename_rejected, retry_transient, select_format, summary_disk_fields,
     };
 
     fn rendition(format: RenditionFormat) -> RenditionRecord {
@@ -5022,6 +5049,19 @@ mod tests {
     }
 
     #[test]
+    fn if_range_accepts_only_the_strong_etag() {
+        let etag = "\"abc123\"";
+        assert!(if_range_matches(None, etag));
+        assert!(if_range_matches(Some(etag), etag));
+        assert!(!if_range_matches(Some("\"other\""), etag));
+        assert!(!if_range_matches(Some("W/\"abc123\""), etag));
+        assert!(!if_range_matches(
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+            etag
+        ));
+    }
+
+    #[test]
     fn byte_ranges_support_open_and_suffix_ranges() {
         assert_eq!(
             parse_range("bytes=10-19", 100).unwrap(),
@@ -5036,6 +5076,9 @@ mod tests {
             Some(ByteRange { start: 90, end: 99 })
         );
         assert!(parse_range("bytes=100-", 100).is_err());
+        // Multiple ranges are valid HTTP, but Atlas serves one range at a
+        // time. The whole header is ignored and the caller gets the full file.
+        assert_eq!(parse_range("bytes=0-1,4-5", 100).unwrap(), None);
     }
 
     fn test_config(data_dir: PathBuf) -> Config {
@@ -5046,6 +5089,7 @@ mod tests {
             id_length: 18,
             max_image_bytes: 1024 * 1024,
             max_document_bytes: 1024,
+            max_video_bytes: 8 * 1024 * 1024,
             max_consumer_data_bytes: 1024,
             backup_upload_max_bytes: 16 * 1024 * 1024,
             min_free_bytes: 0,
@@ -5223,6 +5267,28 @@ mod tests {
 
     /// Bytes in the format they claim to be: Atlas checks the signature
     /// against the content type, so a test cannot hand it a PNG and say JPEG.
+    /// A minimal MP4 container plus filler, enough for signature and range
+    /// tests without a decoder or a real codec.
+    fn test_mp4(len: usize) -> Vec<u8> {
+        let mut bytes = b"\0\0\0\x18ftypisom\0\0\0\0isommp42".to_vec();
+        let payload = len.saturating_sub(bytes.len() + 8);
+        bytes.extend_from_slice(&((payload + 8) as u32).to_be_bytes());
+        bytes.extend_from_slice(b"mdat");
+        bytes.extend(std::iter::repeat_n(0x5a, payload));
+        bytes
+    }
+
+    /// A minimal WebM EBML header with a `webm` DocType plus filler.
+    fn test_webm(len: usize) -> Vec<u8> {
+        let doctype = b"webm";
+        let mut header = vec![0x42, 0x82, 0x80 | doctype.len() as u8];
+        header.extend_from_slice(doctype);
+        let mut bytes = vec![0x1a, 0x45, 0xdf, 0xa3, 0x80 | header.len() as u8];
+        bytes.extend(header);
+        bytes.resize(len.max(bytes.len()), 0x5a);
+        bytes
+    }
+
     fn write_test_image_as(path: &std::path::Path, size: &str, format: &str) -> Vec<u8> {
         let generated = Command::new("magick")
             .args(["-size", size, "xc:red"])
@@ -6902,7 +6968,7 @@ mod tests {
         );
         assert_eq!(
             body["documents"]["groups"],
-            json!(["application/*", "image/*"])
+            json!(["application/*", "image/*", "video/*"])
         );
         assert_eq!(body["documents"]["generates_renditions"], json!(false));
 
@@ -10382,6 +10448,142 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[tokio::test]
+    async fn videos_are_stored_inline_seekable_and_deduplicated() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        let router = app(state);
+        let size: u64 = 64 * 1024;
+        let video = test_mp4(size as usize);
+
+        let (status, value) = send(&router, upload_request("video/mp4", video.clone())).await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let id = value["id"].as_str().unwrap().to_owned();
+        assert_eq!(value["kind"], "document");
+        assert_eq!(value["original"]["content_type"], "video/mp4");
+        assert_eq!(value["renditions"].as_array().unwrap().len(), 0);
+
+        let (status, repeated) = send(&router, upload_request("video/mp4", video.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{repeated}");
+        assert_eq!(repeated["id"], id);
+        assert_eq!(repeated["deduplicated"], true);
+
+        let full = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/media/{id}/original"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.headers()["content-type"], "video/mp4");
+        assert_eq!(full.headers()["content-length"], size.to_string());
+        assert_eq!(full.headers()["accept-ranges"], "bytes");
+        assert!(
+            full.headers()["content-disposition"]
+                .to_str()
+                .unwrap()
+                .starts_with("inline;")
+        );
+
+        for (range, expected_start, expected_end) in [
+            ("bytes=0-9".to_owned(), 0_u64, 9_u64),
+            ("bytes=32768-32777".to_owned(), 32768, 32777),
+            (format!("bytes={}-", size - 10), size - 10, size - 1),
+            ("bytes=-10".to_owned(), size - 10, size - 1),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/media/{id}/original"))
+                        .header("range", &range)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{range}");
+            assert_eq!(
+                response.headers()["content-range"],
+                format!("bytes {expected_start}-{expected_end}/{size}")
+            );
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(body.len() as u64, expected_end - expected_start + 1);
+        }
+
+        let (status, listing) = send(
+            &router,
+            authorized("GET", "/api/v1/documents?mime=video%2F%2A&limit=10"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        assert_eq!(listing["total"], 1, "{listing}");
+        assert_eq!(listing["assets"][0]["id"], id);
+
+        place_in_trash(&router, "documents", &id).await;
+        let (status, _, body) = fetch(&router, &format!("/media/{id}/original")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, PLACEHOLDER_PNG);
+
+        // The other container is stored the same way, and the two signatures
+        // cannot stand in for one another.
+        let (status, error) = send(&router, upload_request("video/webm", video)).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{error}");
+        let (status, error) = send(&router, upload_request("video/mp4", test_webm(64))).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{error}");
+
+        let (status, webm) = send(&router, upload_request("video/webm", test_webm(4096))).await;
+        assert_eq!(status, StatusCode::CREATED, "{webm}");
+        let webm_id = webm["id"].as_str().unwrap();
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/media/{webm_id}/original"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "video/webm");
+        assert!(
+            response.headers()["content-disposition"]
+                .to_str()
+                .unwrap()
+                .starts_with("inline;")
+        );
+    }
+
+    #[tokio::test]
+    async fn video_byte_limit_is_separate_and_enforced_with_or_without_content_length() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = test_config(directory.path().join("atlas"));
+        config.max_video_bytes = 1024;
+        let router = app(AppState::new(config).await.unwrap());
+        let video = test_mp4(2048);
+
+        let (status, error) = send(&router, upload_request("video/mp4", video.clone())).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{error}");
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/documents")
+            .header("authorization", "Bearer prototype-test-token")
+            .header("content-type", "video/mp4")
+            .header("content-length", video.len().to_string())
+            .body(Body::from(video))
+            .unwrap();
+        let (status, error) = send(&router, request).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{error}");
     }
 
     #[tokio::test]
