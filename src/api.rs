@@ -4769,6 +4769,9 @@ fn parse_range(value: &str, size: u64) -> Result<Option<ByteRange>, ()> {
     let Some(value) = value.strip_prefix("bytes=") else {
         return Ok(None);
     };
+    // A comma means a multi-range request. Atlas supports a single range only;
+    // it ignores the whole header and returns the full representation rather
+    // than a multipart/byteranges body.
     if value.contains(',') {
         return Ok(None);
     }
@@ -5073,6 +5076,9 @@ mod tests {
             Some(ByteRange { start: 90, end: 99 })
         );
         assert!(parse_range("bytes=100-", 100).is_err());
+        // Multiple ranges are valid HTTP, but Atlas serves one range at a
+        // time. The whole header is ignored and the caller gets the full file.
+        assert_eq!(parse_range("bytes=0-1,4-5", 100).unwrap(), None);
     }
 
     fn test_config(data_dir: PathBuf) -> Config {
