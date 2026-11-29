@@ -12,7 +12,8 @@ permissions:
 defaults:
   run:
     # Every step runs inside the flake's dev shell, so CI gets the same pinned
-    # Rust, ImageMagick and Python that `nix develop` gives a contributor.
+    # Rust, ImageMagick, Python, Node.js and Deno that `nix develop` gives a
+    # contributor.
     shell: nix develop --command bash -eo pipefail {0}
 
 jobs:
@@ -84,6 +85,14 @@ jobs:
       - name: Install client development tools
         working-directory: clients/js
         run: npm ci
+
+      - name: Toolchain
+        working-directory: clients/js
+        run: |
+          node --version
+          npm --version
+          deno --version
+          ./node_modules/.bin/tsc --version
 
       - name: Typecheck and verify generated declarations
         working-directory: clients/js
