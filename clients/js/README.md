@@ -11,7 +11,10 @@ npm install @atlas-media/client
 ## Authenticated API client
 
 Use `AtlasClient` only in a trusted Node.js process or CLI. The permanent Atlas
-bearer token must never be included in browser code.
+bearer token must never be included in browser code. The client refuses an
+ordinary browser window as a guardrail, but environment detection is not a
+security boundary: workers and custom runtimes may not be detected, so the
+token must remain server-side.
 
 ```js
 import {
@@ -58,7 +61,8 @@ and `503`; it does not throw merely because Atlas is not ready.
 
 Every request accepts an `AbortSignal` through its options, for example
 `atlas.list("image", { limit: 20, signal })`. Requests are not retried
-automatically. `AtlasError` exposes `status`, `code`, `message`, `body`,
+automatically, and redirects are not followed; configure the final API and media
+base URLs. `AtlasError` exposes `status`, `code`, `message`, `body`,
 `method`, `url`, and (for transport errors) `cause`. `find(kind, id)` returns
 `null` only for `asset_not_found`; other errors are preserved.
 `AtlasErrorCode` includes known server and transport codes while remaining

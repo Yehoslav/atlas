@@ -43,7 +43,15 @@ export async function sendRequest(
   }
 
   /** @type {RequestInit & {duplex?: "half"}} */
-  const init = { method, headers: requestHeaders, signal };
+  const init = {
+    method,
+    headers: requestHeaders,
+    signal,
+    // A redirect could move an authenticated request to a host the caller did
+    // not configure. Atlas API routes do not redirect, and the caller must set
+    // the final base URL when a proxy would otherwise redirect.
+    redirect: "error",
+  };
   if (body !== undefined) init.body = body;
   if (isReadableBody(body)) init.duplex = "half";
 

@@ -10,6 +10,7 @@ import {
   isUploadAccepted,
 } from "../../src/index.js";
 import { buildApiUrl } from "../../src/http.js";
+import { isBrowserMainThread } from "../../src/runtime.js";
 
 const asset = {
   id: "abc123",
@@ -194,6 +195,77 @@ test("transport errors are not retried and abort cancellation is preserved", asy
     throw aborted;
   });
   await assert.rejects(cancelled.summary(), (error) => error === aborted);
+});
+
+test("browser guard detects pages but not workers or server runtimes", () => {
+  assert.equal(isBrowserMainThread({ window: {}, document: {} }), true);
+  assert.equal(isBrowserMainThread({ window: {} }), false);
+
+  class WorkerGlobalScope {}
+  const worker = Object.create(WorkerGlobalScope.prototype);
+  worker.WorkerGlobalScope = WorkerGlobalScope;
+  worker.self = worker;
+  assert.equal(isBrowserMainThread(worker), false);
+  assert.equal(
+    isBrowserMainThread({
+      self: {},
+      navigator: { userAgent: "Deno/2.9.7" },
+      WorkerGlobalScope,
+    }),
+    false,
+  );
+  assert.equal(
+    isBrowserMainThread({ navigator: { userAgent: "Node.js/22" } }),
+    false,
+  );
+});
+
+test("AtlasClient refuses a browser main thread", () => {
+  const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const documentDescriptor = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "document",
+  );
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {},
+  });
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: {},
+  });
+  try {
+    assert.throws(
+      () =>
+        new AtlasClient({
+          baseUrl: "http://127.0.0.1:3000",
+          token: "secret",
+        }),
+      /server-only/,
+    );
+  } finally {
+    if (windowDescriptor) {
+      Object.defineProperty(globalThis, "window", windowDescriptor);
+    } else {
+      Reflect.deleteProperty(globalThis, "window");
+    }
+    if (documentDescriptor) {
+      Object.defineProperty(globalThis, "document", documentDescriptor);
+    } else {
+      Reflect.deleteProperty(globalThis, "document");
+    }
+  }
+});
+
+test("requests refuse redirects instead of relying on fetch defaults", async () => {
+  /** @type {RequestRedirect | undefined} */
+  let redirect;
+  const atlas = client((_url, init) => {
+    redirect = init.redirect;
+    return Response.json({ assets: [], total: 0, limit: 50, offset: 0 });
+  });
+  await atlas.list("image");
+  assert.equal(redirect, "error");
 });
 
 test("client media helpers use the configured, default or relative media base", () => {

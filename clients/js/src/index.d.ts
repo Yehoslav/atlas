@@ -12,7 +12,8 @@ export function isUploadAccepted(value: import("./types.d.ts").Asset | import(".
  *
  * Do not create this client in browser code: its bearer token belongs only in a
  * trusted server process or CLI. Use the standalone `./media` entrypoint in
- * browser code.
+ * browser code. Refusing an ordinary browser window is a guardrail, not a
+ * security boundary.
  */
 export class AtlasClient {
     /**

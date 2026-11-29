@@ -6,6 +6,7 @@ import {
   mediaUrl as buildMediaUrl,
   originalUrl as buildMediaOriginalUrl,
 } from "./media.js";
+import { isBrowserMainThread } from "./runtime.js";
 
 const COLLECTIONS = Object.freeze({ image: "images", document: "documents" });
 
@@ -24,17 +25,15 @@ export function isUploadAccepted(value) {
  *
  * Do not create this client in browser code: its bearer token belongs only in a
  * trusted server process or CLI. Use the standalone `./media` entrypoint in
- * browser code.
+ * browser code. Refusing an ordinary browser window is a guardrail, not a
+ * security boundary.
  */
 export class AtlasClient {
   /**
    * @param {import("./types.js").AtlasClientOptions} options
    */
   constructor(options) {
-    if (
-      typeof globalThis.window !== "undefined" &&
-      typeof globalThis.document !== "undefined"
-    ) {
+    if (isBrowserMainThread()) {
       throw new Error(
         "AtlasClient is server-only; use @atlas-media/client/media in browser code.",
       );
