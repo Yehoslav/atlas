@@ -197,6 +197,42 @@ test("transport errors are not retried and abort cancellation is preserved", asy
   await assert.rejects(cancelled.summary(), (error) => error === aborted);
 });
 
+test("custom abort reasons are preserved instead of becoming network errors", async () => {
+  const reason = new Error("stop");
+  const controller = new AbortController();
+  controller.abort(reason);
+  const atlas = client(() => Promise.reject(controller.signal.reason));
+  await assert.rejects(
+    atlas.summary({ signal: controller.signal }),
+    (error) => error === reason,
+  );
+
+  const textController = new AbortController();
+  textController.abort("stop");
+  const textAtlas = client(() => Promise.reject(textController.signal.reason));
+  await assert.rejects(
+    textAtlas.summary({ signal: textController.signal }),
+    (error) => error === "stop",
+  );
+});
+
+test("ready turns a non-JSON 503 into an AtlasError", async () => {
+  const atlas = client(
+    () =>
+      new Response("<html>upstream is restarting</html>", {
+        status: 503,
+        headers: { "Content-Type": "text/html" },
+      }),
+  );
+  await assert.rejects(atlas.ready(), (error) => {
+    assert.ok(error instanceof AtlasError);
+    assert.equal(error.status, 503);
+    assert.equal(error.code, "invalid_response");
+    assert.match(String(error.body), /upstream is restarting/);
+    return true;
+  });
+});
+
 test("browser guard detects pages but not workers or server runtimes", () => {
   assert.equal(isBrowserMainThread({ window: {}, document: {} }), true);
   assert.equal(isBrowserMainThread({ window: {} }), false);

@@ -7,7 +7,7 @@
  * @typedef {"async_not_supported" | "backup_in_progress" | "backup_not_found" | "backup_schema_too_new" | "conflicting_re_render_modes" | "job_not_found" | "limit_in_async_mode" | "restore_busy" | "restore_in_progress" | "restore_not_found"} JobErrorCode
  * @typedef {"internal_error" | "invalid_asset_id" | "invalid_asset_ids" | "invalid_backup" | "invalid_content_length" | "invalid_cursor" | "invalid_filename" | "invalid_format" | "invalid_generation" | "invalid_kind" | "invalid_media" | "invalid_mime" | "invalid_order" | "invalid_query" | "invalid_request_body" | "invalid_sha256" | "invalid_sort" | "invalid_state" | "invalid_widths"} InvalidRequestErrorCode
  * @typedef {"multi_frame_unsupported" | "not_acceptable" | "processor_unavailable" | "rendition_format_not_found" | "rendition_not_found" | "generation_not_found" | "too_many_hashes" | "too_many_ids" | "unauthorized" | "unknown_action" | "unknown_asset"} MediaApiErrorCode
- * @typedef {"upload_queue_full" | "upload_too_large" | "unsupported_media_type" | "network_error" | "missing_token"} TransportErrorCode
+ * @typedef {"upload_queue_full" | "upload_too_large" | "unsupported_media_type" | "network_error" | "invalid_response" | "missing_token"} TransportErrorCode
  * @typedef {AssetErrorCode | JobErrorCode | InvalidRequestErrorCode | MediaApiErrorCode | TransportErrorCode} KnownAtlasErrorCode
  * @typedef {KnownAtlasErrorCode | (string & {})} AtlasErrorCode
  *
@@ -213,10 +213,13 @@
  * @property {number} [limit]
  * @property {number} [offset]
  *
+ * @typedef {Exclude<RequestInit["body"], null | undefined>} AtlasBody
+ * @typedef {Headers | Record<string, string> | [string, string][]} AtlasHeaders
+ *
  * @typedef {Object} RequestOptions
  * @property {string} [method]
- * @property {HeadersInit} [headers]
- * @property {BodyInit | null} [body]
+ * @property {AtlasHeaders} [headers]
+ * @property {AtlasBody} [body]
  * @property {AbortSignal} [signal]
  * @property {boolean} [authenticated]
  * @property {number[]} [allowStatuses]

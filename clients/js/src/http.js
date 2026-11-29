@@ -59,7 +59,7 @@ export async function sendRequest(
   try {
     response = await fetchImpl(url, init);
   } catch (cause) {
-    throw networkError(cause, method, url.href);
+    throw networkError(cause, method, url.href, signal);
   }
   if (!response.ok && !allowStatuses.includes(response.status)) {
     throw await errorFromResponse(response, method, url.href);
@@ -97,12 +97,13 @@ export function buildApiUrl(baseUrl, path) {
 
 /**
  * @param {unknown} body
- * @returns {body is ReadableStream}
+ * @returns {boolean}
  */
 function isReadableBody(body) {
+  const ReadableStreamCtor = /** @type {any} */ (globalThis).ReadableStream;
   return (
-    typeof ReadableStream !== "undefined" &&
-    body instanceof ReadableStream
+    typeof ReadableStreamCtor === "function" &&
+    body instanceof ReadableStreamCtor
   );
 }
 
@@ -112,5 +113,17 @@ function isReadableBody(body) {
  * @returns {Promise<T>}
  */
 export async function readJson(response) {
-  return /** @type {Promise<T>} */ (response.json());
+  const text = await response.text();
+  if (text.length === 0) return /** @type {T} */ (null);
+  try {
+    return /** @type {T} */ (JSON.parse(text));
+  } catch (cause) {
+    throw new AtlasError("Atlas returned a non-JSON response.", {
+      status: response.status,
+      code: "invalid_response",
+      body: text,
+      url: response.url,
+      cause,
+    });
+  }
 }

@@ -164,7 +164,7 @@ export class AtlasClient {
   /**
    * Upload the raw file body. Atlas validates content type and bytes.
    * @param {import("./types.js").AssetKind} kind
-   * @param {BodyInit} body
+   * @param {import("./types.js").AtlasBody} body
    * @param {{filename?: string, contentType?: string, signal?: AbortSignal}} [options]
    * @returns {Promise<import("./types.js").Asset>}
    */
@@ -178,7 +178,7 @@ export class AtlasClient {
    * Upload an image with detached conversion. A deduplicated response may be
    * an asset immediately; otherwise the caller receives a job handle.
    * @param {"image"} kind
-   * @param {BodyInit} body
+   * @param {import("./types.js").AtlasBody} body
    * @param {{filename?: string, contentType?: string, signal?: AbortSignal}} [options]
    * @returns {Promise<import("./types.js").Asset | import("./types.js").UploadAccepted>}
    */
@@ -188,7 +188,7 @@ export class AtlasClient {
 
   /**
    * @param {import("./types.js").AssetKind} kind
-   * @param {BodyInit} body
+   * @param {import("./types.js").AtlasBody} body
    * @param {boolean} asynchronous
    * @param {{filename?: string, contentType?: string, signal?: AbortSignal}} options
    * @returns {Promise<import("./types.js").Asset | import("./types.js").UploadAccepted>}

@@ -61,9 +61,13 @@ export async function errorFromResponse(response, method, url) {
  * @param {unknown} cause
  * @param {string} method
  * @param {string} url
+ * @param {AbortSignal | undefined} signal
  * @returns {AtlasError}
  */
-export function networkError(cause, method, url) {
+export function networkError(cause, method, url, signal) {
+  if (signal?.aborted) {
+    throw signal.reason ?? cause;
+  }
   if (
     cause instanceof Error &&
     (cause.name === "AbortError" || cause.name === "TimeoutError")

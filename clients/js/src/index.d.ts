@@ -77,11 +77,11 @@ export class AtlasClient {
     /**
      * Upload the raw file body. Atlas validates content type and bytes.
      * @param {import("./types.d.ts").AssetKind} kind
-     * @param {BodyInit} body
+     * @param {import("./types.d.ts").AtlasBody} body
      * @param {{filename?: string, contentType?: string, signal?: AbortSignal}} [options]
      * @returns {Promise<import("./types.d.ts").Asset>}
      */
-    upload(kind: import("./types.d.ts").AssetKind, body: BodyInit, options?: {
+    upload(kind: import("./types.d.ts").AssetKind, body: import("./types.d.ts").AtlasBody, options?: {
         filename?: string;
         contentType?: string;
         signal?: AbortSignal;
@@ -90,11 +90,11 @@ export class AtlasClient {
      * Upload an image with detached conversion. A deduplicated response may be
      * an asset immediately; otherwise the caller receives a job handle.
      * @param {"image"} kind
-     * @param {BodyInit} body
+     * @param {import("./types.d.ts").AtlasBody} body
      * @param {{filename?: string, contentType?: string, signal?: AbortSignal}} [options]
      * @returns {Promise<import("./types.d.ts").Asset | import("./types.d.ts").UploadAccepted>}
      */
-    uploadAsync(kind: "image", body: BodyInit, options?: {
+    uploadAsync(kind: "image", body: import("./types.d.ts").AtlasBody, options?: {
         filename?: string;
         contentType?: string;
         signal?: AbortSignal;

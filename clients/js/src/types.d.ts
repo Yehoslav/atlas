@@ -6,7 +6,7 @@ export type AssetErrorCode = "asset_changed" | "asset_not_found" | "asset_purged
 export type JobErrorCode = "async_not_supported" | "backup_in_progress" | "backup_not_found" | "backup_schema_too_new" | "conflicting_re_render_modes" | "job_not_found" | "limit_in_async_mode" | "restore_busy" | "restore_in_progress" | "restore_not_found";
 export type InvalidRequestErrorCode = "internal_error" | "invalid_asset_id" | "invalid_asset_ids" | "invalid_backup" | "invalid_content_length" | "invalid_cursor" | "invalid_filename" | "invalid_format" | "invalid_generation" | "invalid_kind" | "invalid_media" | "invalid_mime" | "invalid_order" | "invalid_query" | "invalid_request_body" | "invalid_sha256" | "invalid_sort" | "invalid_state" | "invalid_widths";
 export type MediaApiErrorCode = "multi_frame_unsupported" | "not_acceptable" | "processor_unavailable" | "rendition_format_not_found" | "rendition_not_found" | "generation_not_found" | "too_many_hashes" | "too_many_ids" | "unauthorized" | "unknown_action" | "unknown_asset";
-export type TransportErrorCode = "upload_queue_full" | "upload_too_large" | "unsupported_media_type" | "network_error" | "missing_token";
+export type TransportErrorCode = "upload_queue_full" | "upload_too_large" | "unsupported_media_type" | "network_error" | "invalid_response" | "missing_token";
 export type KnownAtlasErrorCode = AssetErrorCode | JobErrorCode | InvalidRequestErrorCode | MediaApiErrorCode | TransportErrorCode;
 export type AtlasErrorCode = KnownAtlasErrorCode | (string & {});
 export type ErrorDetail = {
@@ -235,10 +235,12 @@ export type ListOptions = {
     limit?: number | undefined;
     offset?: number | undefined;
 };
+export type AtlasBody = Exclude<RequestInit["body"], null | undefined>;
+export type AtlasHeaders = Headers | Record<string, string> | [string, string][];
 export type RequestOptions = {
     method?: string | undefined;
-    headers?: HeadersInit | undefined;
-    body?: BodyInit | null | undefined;
+    headers?: AtlasHeaders | undefined;
+    body?: AtlasBody | undefined;
     signal?: AbortSignal | undefined;
     authenticated?: boolean | undefined;
     allowStatuses?: number[] | undefined;

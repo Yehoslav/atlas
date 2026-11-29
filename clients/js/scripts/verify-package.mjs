@@ -117,21 +117,33 @@ void futureCode;
 mediaUrl({ id: asset.id, width: entry.width, format: "webp" });
 `,
   );
-  run(
-    "tsc",
-    [
-      "--noEmit",
-      "--strict",
-      "--target",
-      "ES2022",
-      "--module",
-      "NodeNext",
-      "--moduleResolution",
-      "NodeNext",
-      "consumer.ts",
-    ],
-    { cwd: consumer },
+  const tscArgs = [
+    "--noEmit",
+    "--strict",
+    "--target",
+    "ES2022",
+    "--module",
+    "NodeNext",
+    "--moduleResolution",
+    "NodeNext",
+    "--lib",
+    "ES2022",
+    "--types",
+    "node",
+    "--typeRoots",
+    path.join(packageRoot, "node_modules/@types"),
+  ];
+  run("tsc", [...tscArgs, "consumer.ts"], { cwd: consumer });
+
+  await writeFile(
+    path.join(consumer, "invalid-consumer.ts"),
+    `import { AtlasClient } from "@atlas-media/client";
+const atlas = new AtlasClient({ baseUrl: "http://127.0.0.1:3000" });
+// @ts-expect-error a number is not an upload body
+void atlas.upload("image", 12345);
+`,
   );
+  run("tsc", [...tscArgs, "invalid-consumer.ts"], { cwd: consumer });
 
   await writeFile(
     path.join(consumer, "consumer-deno.ts"),

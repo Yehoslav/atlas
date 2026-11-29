@@ -14,9 +14,10 @@ export function errorFromResponse(response: Response, method: string, url: strin
  * @param {unknown} cause
  * @param {string} method
  * @param {string} url
+ * @param {AbortSignal | undefined} signal
  * @returns {AtlasError}
  */
-export function networkError(cause: unknown, method: string, url: string): AtlasError;
+export function networkError(cause: unknown, method: string, url: string, signal: AbortSignal | undefined): AtlasError;
 /**
  * A transport or API error returned by Atlas.
  */

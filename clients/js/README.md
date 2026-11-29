@@ -62,9 +62,11 @@ and `503`; it does not throw merely because Atlas is not ready.
 Every request accepts an `AbortSignal` through its options, for example
 `atlas.list("image", { limit: 20, signal })`. Requests are not retried
 automatically, and redirects are not followed; configure the final API and media
-base URLs. `AtlasError` exposes `status`, `code`, `message`, `body`,
-`method`, `url`, and (for transport errors) `cause`. `find(kind, id)` returns
-`null` only for `asset_not_found`; other errors are preserved.
+base URLs. Aborting rejects with the signal's reason unchanged, and a non-JSON
+response becomes an `AtlasError` with `code: "invalid_response"`. `AtlasError`
+exposes `status`, `code`, `message`, `body`, `method`, `url`, and (for transport
+errors) `cause`. `find(kind, id)` returns `null` only for `asset_not_found`;
+other errors are preserved.
 `AtlasErrorCode` includes known server and transport codes while remaining
 open to codes added by a compatible Atlas release.
 
