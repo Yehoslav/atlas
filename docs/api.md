@@ -218,6 +218,11 @@ can be stored whole and served untouched instead of being re-encoded.
   and the response carries no `Vary: Accept`, because the URL already says
   which representation it is. An unknown format name is a `400
   invalid_format`; a format the asset does not have at that width is a `404`.
+
+  Public file responses support `ETag`, conditional requests, and a single
+  byte range. `If-Range` is accepted only when it names the strong `ETag`;
+  Atlas sends no `Last-Modified`, so a date validator is treated as a
+  mismatch and the full representation is returned.
 - `GET /api/v1/images/{id}/srcset` — authenticated ready-made `srcset` for one
   image, one candidate per distinct actual output width. Each URL is a profile
   path and each descriptor is the width that was really produced, so a photo

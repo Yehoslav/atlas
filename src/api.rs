@@ -4833,10 +4833,12 @@ pub(crate) async fn serve_file(
     let range_header = request_headers
         .get(RANGE)
         .and_then(|value| value.to_str().ok());
-    let range_is_valid = request_headers
-        .get(IF_RANGE)
-        .and_then(|value| value.to_str().ok())
-        .is_none_or(|value| value == etag);
+    let range_is_valid = if_range_matches(
+        request_headers
+            .get(IF_RANGE)
+            .and_then(|value| value.to_str().ok()),
+        etag,
+    );
     let range = if range_is_valid {
         match range_header {
             Some(value) => match parse_range(value, expected_size) {
@@ -4927,6 +4929,16 @@ fn range_not_satisfiable(
     builder.body(Body::empty()).map_err(ApiError::internal)
 }
 
+/// Whether an `If-Range` value still names the selected representation.
+///
+/// Atlas emits no `Last-Modified`, so only the strong `ETag` is a usable
+/// validator. A date value therefore never matches, and the request correctly
+/// falls back to the full representation rather than serving a range from
+/// bytes the client may not be expecting.
+fn if_range_matches(value: Option<&str>, etag: &str) -> bool {
+    value.is_none_or(|value| value == etag)
+}
+
 fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
     headers
         .get(IF_NONE_MATCH)
@@ -4976,8 +4988,8 @@ mod tests {
 
     use super::{
         ByteRange, CancellationToken, HashEntryResponse, ORIGINAL_FILENAME_HEADER, PLACEHOLDER_PNG,
-        StoreError, UploadJobState, WriteFailure, echoed, parse_range, ready_disk, rename_rejected,
-        retry_transient, select_format, summary_disk_fields,
+        StoreError, UploadJobState, WriteFailure, echoed, if_range_matches, parse_range,
+        ready_disk, rename_rejected, retry_transient, select_format, summary_disk_fields,
     };
 
     fn rendition(format: RenditionFormat) -> RenditionRecord {
@@ -5031,6 +5043,19 @@ mod tests {
             select_format(&headers, &choices).unwrap().format,
             RenditionFormat::Jpeg
         );
+    }
+
+    #[test]
+    fn if_range_accepts_only_the_strong_etag() {
+        let etag = "\"abc123\"";
+        assert!(if_range_matches(None, etag));
+        assert!(if_range_matches(Some(etag), etag));
+        assert!(!if_range_matches(Some("\"other\""), etag));
+        assert!(!if_range_matches(Some("W/\"abc123\""), etag));
+        assert!(!if_range_matches(
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+            etag
+        ));
     }
 
     #[test]
