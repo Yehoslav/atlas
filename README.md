@@ -37,8 +37,10 @@ stays on the server or in a CLI and never reaches browser code; the media URLs
 under `/media/` are public and served by a reverse proxy in front of both
 processes. Tokens are hashed in SQLite and managed through the API, so a fresh
 instance can start with no environment file and create its first token from a
-local request. A deployment whose API is reachable from another host must say
-so explicitly with `ATLAS_API_EXPOSED=true` and keep `ATLAS_API_TOKEN` in its
+local request. While no token exists, bootstrap is unauthenticated and the first
+caller wins, so the API must not be reachable from an untrusted network during
+that window. A deployment whose API is reachable from another host must say so
+explicitly with `ATLAS_API_EXPOSED=true` and keep `ATLAS_API_TOKEN` in its
 environment. Metadata lives in SQLite next to the files, because the two are
 useless separately.
 

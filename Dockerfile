@@ -14,11 +14,14 @@
 #         atlas
 #
 # The volume holds the database and the media files, and nothing else does.
-# No environment file is needed for a local deployment: create the first API
-# token with POST /api/v1/tokens/bootstrap. When a token is supplied, put it in
-# a private environment file rather than on the command line, where it would be
-# visible in `ps`. Set ATLAS_API_EXPOSED=true in that file only when another
-# host must reach the API.
+# No environment file is needed for a local deployment: the consumer container
+# can create the first API token over the private Docker network with
+# POST /api/v1/tokens/bootstrap. Bootstrap is unauthenticated until the first
+# token exists, so do not publish the API port or attach the network to an
+# untrusted host before that. When a token is supplied, put it in a private
+# environment file rather than on the command line, where it would be visible
+# in `ps`. Set ATLAS_API_EXPOSED=true in that file only when another host must
+# reach the API.
 
 # --- the service ------------------------------------------------------------
 

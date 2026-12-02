@@ -11760,6 +11760,21 @@ mod tests {
         let (status, error) = send(&router, remote).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
         assert_eq!(error["error"]["code"], "api_not_exposed");
+
+        let mut remote_bootstrap = Request::builder()
+            .method("POST")
+            .uri("/api/v1/tokens/bootstrap")
+            .body(Body::empty())
+            .unwrap();
+        remote_bootstrap
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [203, 0, 113, 7],
+                1234,
+            ))));
+        let (status, error) = send(&router, remote_bootstrap).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+        assert_eq!(error["error"]["code"], "api_not_exposed");
     }
 
     #[tokio::test]

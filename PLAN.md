@@ -384,7 +384,10 @@ collections.
   the file if that configuration is invalid.
 - `POST /api/v1/tokens/bootstrap` — the first token, unauthenticated only while
   none is active and never when the API is declared exposed. Returns the secret
-  once; a second call is `409 bootstrap_closed`.
+  once; a second call is `409 bootstrap_closed`. The first caller wins, and the
+  resulting token is operator-equivalent. The endpoint is intended for loopback
+  and a container's private network only; the service logs the token id and
+  source address on success.
 - `POST /api/v1/tokens` — authenticated creation of a replacement token with an
   optional name and lifetime, returning the secret once. The old token stays
   valid until revoked, which is what makes rotation an overlap rather than an
@@ -639,13 +642,15 @@ do with media, and only a consumer with its own content database can answer.
   never read from a file, and `ATLAS_API_EXPOSED=true` without a sufficiently
   long environment token refuses to start.
 - Tokens are stored only as hashes and shown once; bootstrap works only while
-  none is active and only from the local trust boundary; a revoked, expired or
-  replaced environment token cannot authenticate again; the last active token
-  cannot be revoked; token names are capped and control characters refused.
+  none is active and only from loopback or a container's private network; a
+  revoked, expired or replaced environment token cannot authenticate again; the
+  last active token cannot be revoked; token names are capped and control
+  characters refused.
 - A local-only instance refuses API requests from outside its trust boundary;
   a host install trusts loopback only and a container trusts its own private
-  subnet; an exposed instance disables bootstrap; a backup apply preserves the
-  running token rows instead of the snapshot's.
+  subnet; an exposed instance disables bootstrap; bootstrap logs its source
+  address; a backup apply preserves the running token rows instead of the
+  snapshot's.
 - Live settings updates validate and verify the image processor before any
   swap, persist atomically, refuse fields an environment variable overrides,
   preserve startup-only process shape, and leave the running configuration

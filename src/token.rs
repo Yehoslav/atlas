@@ -9,14 +9,14 @@
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    AppState, api,
+    AppState, RequestPeer, api,
     error::{ApiError, ErrorResponse},
     ident::IdentError,
     store::{ApiTokenRow, RevokeApiToken},
@@ -172,10 +172,15 @@ pub(crate) struct TokenListResponse {
 /// Create the first token when the instance has none.
 ///
 /// This is deliberately unauthenticated only while there is no active token,
-/// and only when the operator has not declared the API exposed. It is the
-/// local-first deployment path: a fresh container can be brought up with no
-/// environment file, and the consumer exchanges the returned secret for
-/// whatever it keeps in its own configuration.
+/// and only from loopback or the container network, and only when the operator
+/// has not declared the API exposed. It is the local-first deployment path: a
+/// fresh instance can be brought up with no environment file, and the consumer
+/// exchanges the returned secret for whatever it keeps in its own
+/// configuration.
+///
+/// The first caller wins. The API must not be reachable from an untrusted
+/// network while no token exists, or that caller can claim the instance and
+/// become its operator.
 #[utoipa::path(
     post,
     path = "/api/v1/tokens/bootstrap",
@@ -188,6 +193,7 @@ pub(crate) struct TokenListResponse {
 )]
 pub(crate) async fn bootstrap_token(
     State(state): State<AppState>,
+    Extension(peer): Extension<RequestPeer>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<CreatedTokenResponse>), ApiError> {
     if state.config().api_exposed {
@@ -218,7 +224,11 @@ pub(crate) async fn bootstrap_token(
         ));
     }
 
-    tracing::info!(token = %token.id, "created the bootstrap API token");
+    tracing::info!(
+        token = %token.id,
+        peer = ?peer.0,
+        "created the bootstrap API token"
+    );
     Ok((
         StatusCode::CREATED,
         Json(CreatedTokenResponse {

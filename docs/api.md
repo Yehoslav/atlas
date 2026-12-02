@@ -140,8 +140,11 @@ can be stored whole and served untouched instead of being re-encoded.
   file is restored and the request fails.
 - `POST /api/v1/tokens/bootstrap` — unauthenticated only while no token is
   active, and never when `ATLAS_API_EXPOSED=true`. Creates the first token and
-  returns its secret once. A local deployment with no environment file starts
-  here; a second call is `409 bootstrap_closed`.
+  returns its secret once. A deployment with no environment file starts here;
+  a second call is `409 bootstrap_closed`. The first caller wins, and the token
+  is operator-equivalent, so do not expose this route to an untrusted network
+  before a token exists. Expected sources are loopback and, inside a container,
+  the container's private network.
 - `POST /api/v1/tokens` — authenticated creation of a replacement token. Body
   `{"name": "consumer", "expires_in_days": 90}`; both fields are optional. The
   new token is active immediately, so a consumer can switch credentials before
@@ -549,10 +552,18 @@ curl -sS -X POST http://127.0.0.1:3000/api/v1/tokens/bootstrap
 ```
 
 The `token` is shown once; only its hash is stored. Bootstrap works only while
-no token is active and only from the local trust boundary. When
-`ATLAS_API_EXPOSED=true`, startup requires `ATLAS_API_TOKEN` and bootstrap is
-disabled, because a remotely reachable instance must not let a first caller
-claim it.
+no token is active and only from the local trust boundary: loopback, or the
+container's private network. When `ATLAS_API_EXPOSED=true`, startup requires
+`ATLAS_API_TOKEN` and bootstrap is disabled, because a remotely reachable
+instance must not let a first caller claim it.
+
+The bootstrap window is unauthenticated on purpose. The first caller becomes
+the operator: it can mint more tokens, upload and delete media, download
+backups and change settings. The intended consumer then fails, which is a
+useful alarm but not prevention. Set `ATLAS_API_TOKEN` before exposing the
+service, or let the consumer container bootstrap over the private Docker
+network first. Atlas logs the new token id and source address when bootstrap
+succeeds; treat an unexpected creation as a compromise.
 
 Rotate without downtime by creating the replacement first, updating the
 consumer, and then revoking the old id:

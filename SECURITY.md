@@ -76,6 +76,12 @@ upgrading is a matter of replacing a binary and letting the migrations run.
   bearer token: whoever holds it can upload, delete and change every asset.
   Rotate it through `/api/v1/tokens` by creating the replacement before
   revoking the old id, and store secrets in the consumer, not in Atlas.
+- Bootstrap is unauthenticated while no token is active, and the first caller
+  wins. Never publish the API port or attach Atlas to an untrusted network
+  before a token exists. Set `ATLAS_API_TOKEN` first, or let the intended
+  consumer bootstrap over the private container network. An unexpected
+  `POST /api/v1/tokens/bootstrap` is a compromise: the new token is
+  operator-equivalent, and Atlas logs its id and source address.
 - Back up the database and the media directory together, and drill the
   restore. The API's backup routes and the manual runbook in
   [`docs/deployment.md`](docs/deployment.md) have the details; a backup that

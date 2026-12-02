@@ -70,8 +70,9 @@ ATLAS_VARIANT_WIDTHS=320,640,960,1280
 `ATLAS_API_TOKEN` is a bootstrap credential. On first start it seeds a normal
 hashed token; the token then lives in SQLite and is managed at
 `/api/v1/tokens`. Changing the variable later does not add a permanent shadow
-credential while another token is active. To start with no token at all, omit
-the variable and create the first one from the host or container:
+credential while another token is active. To start with no token at all on a
+host install or a host-networked container, omit the variable and create the
+first one from loopback:
 
 ```sh
 curl -sS -X POST http://127.0.0.1:3000/api/v1/tokens/bootstrap
@@ -81,6 +82,17 @@ The secret in the response is shown once. Store it in the consumer's own
 environment, then rotate it through the API when needed. The token authorises
 every write and every metadata read, and it never reaches a browser: the
 consuming application keeps it on its own server.
+
+> **Bootstrap is an unauthenticated window.** While no token is active, the
+> first caller that reaches `/api/v1/tokens/bootstrap` receives an
+> operator-equivalent token: it can create more tokens, upload, delete, download
+> backups and change settings. The intended consumer then fails, which is a
+> useful alarm but not a prevention. Do not publish the API port or attach the
+> container to an untrusted network until a token exists. The intended consumer
+> container may bootstrap at `http://atlas:3000` on the private Docker network;
+> otherwise set `ATLAS_API_TOKEN` before exposing the service. Atlas logs the
+> new token id and source address when bootstrap succeeds, so an unexpected
+> creation is visible in the service log.
 
 `ATLAS_API_EXPOSED` defaults to `false`. In that mode a host install accepts API
 requests only from loopback, and a container also accepts its private container
@@ -169,10 +181,19 @@ sudo docker run --detach --name atlas \
     ghcr.io/yehoslav/atlas:0.1.0-alpha.4
 ```
 
-Then create the first token from the host:
+Create the first token from the consumer container over the private Docker
+network, using the service name:
 
 ```sh
-curl -sS -X POST http://127.0.0.1:3000/api/v1/tokens/bootstrap
+curl -sS -X POST http://atlas:3000/api/v1/tokens/bootstrap
+```
+
+If the bootstrap request must come from the host instead, run it inside the
+container, where the source is true loopback:
+
+```sh
+docker exec atlas wget -qO- --post-data='{}' \
+  http://127.0.0.1:3000/api/v1/tokens/bootstrap
 ```
 
 Keep the returned secret in the consumer. If you prefer to supply a bootstrap
@@ -180,8 +201,8 @@ token instead, copy `contrib/atlas.container.env.example` to
 `/etc/atlas/atlas.container.env`, set the token, make the file readable only by
 root, and add `--env-file /etc/atlas/atlas.container.env` to the run command.
 The same file is where `ATLAS_API_EXPOSED=true` belongs when another host must
-reach the API; the container's private network is otherwise treated as local
-so the published loopback port works.
+reach the API; the container's own private subnet is otherwise treated as local,
+which is how a sibling consumer container reaches Atlas.
 
 Two details worth knowing. A **named volume** inherits its ownership from the
 image, so the service account can write to it; a **bind mount** takes the host

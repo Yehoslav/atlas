@@ -188,7 +188,7 @@ impl AppState {
         state.seed_environment_token().await?;
         if state.store.active_token_count(unix_now()?).await? == 0 {
             tracing::warn!(
-                "no API token is active; a local client may create the first one with POST /api/v1/tokens/bootstrap"
+                "no API token is active; bootstrap is open to loopback and the container network until the first token is created. Set ATLAS_API_TOKEN before exposing the API."
             );
         }
 
@@ -637,6 +637,12 @@ pub fn app(state: AppState) -> Router {
         ))
 }
 
+/// The peer address observed by the access guard, carried to handlers that
+/// want it for a log line. The extension is always present after this layer,
+/// with `None` when the router is driven in process without connection info.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RequestPeer(pub(crate) Option<std::net::SocketAddr>);
+
 /// Keep a local-only instance from accepting API requests from another host.
 ///
 /// Atlas cannot see the host's port mapping or the reverse proxy's route
@@ -649,9 +655,21 @@ pub fn app(state: AppState) -> Router {
 ///
 /// Public media, `/healthz` and `/readyz` are not part of this guard. Every
 /// `/api/v1/` path, including the OpenAPI document and token bootstrap, is.
-async fn guard_api_access(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    let path = request.uri().path();
-    let guarded = path == "/api/v1" || path.starts_with("/api/v1/");
+async fn guard_api_access(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let guarded = {
+        let path = request.uri().path();
+        path == "/api/v1" || path.starts_with("/api/v1/")
+    };
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(address)| *address);
+    request.extensions_mut().insert(RequestPeer(peer));
+
     if !guarded || state.config().api_exposed {
         return next.run(request).await;
     }
@@ -659,12 +677,9 @@ async fn guard_api_access(State(state): State<AppState>, request: Request, next:
     // Tests and in-process consumers build the router without connection
     // information. Treat that as local; a real socket served by `main` always
     // carries it.
-    let local = request
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .is_none_or(|axum::extract::ConnectInfo(peer)| {
-            peer.ip().is_loopback() || (is_containerized() && container_peer_is_local(peer.ip()))
-        });
+    let local = peer.is_none_or(|peer| {
+        peer.ip().is_loopback() || (is_containerized() && container_peer_is_local(peer.ip()))
+    });
     if local {
         return next.run(request).await;
     }

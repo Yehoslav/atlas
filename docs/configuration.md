@@ -31,15 +31,22 @@ The API token is stored hashed in SQLite, not read from the environment on
 every request. `ATLAS_API_TOKEN` is a *bootstrap* credential: on startup it
 seeds a normal token row when no token is active, and a deployment can instead
 start with no token at all and create the first one with `POST
-/api/v1/tokens/bootstrap` from a local request. After that, rotate credentials
-through the token API; changing the environment variable has no effect while a
-stored token is active. This makes a bare container or a fresh data directory
-deployable without an environment file.
+/api/v1/tokens/bootstrap` from loopback or the container's private network.
+After that, rotate credentials through the token API; changing the environment
+variable has no effect while a stored token is active. This makes a bare
+container or a fresh data directory deployable without an environment file.
+
+While no token is active, bootstrap is unauthenticated from loopback and, in a
+container, from its private network. The first caller receives an
+operator-equivalent token. That is safe only while the API is not reachable
+from an untrusted network; set `ATLAS_API_TOKEN` before publishing the port, or
+let the intended consumer container bootstrap first. Atlas logs the token id
+and source address when bootstrap succeeds.
 
 The default posture is `ATLAS_API_EXPOSED=false`: API requests from a public
 peer are refused, and a host install accepts only loopback. A container also
-treats its private container network as local, because a published port on the
-same host arrives from the bridge rather than from loopback. Set
+treats its own private container subnet as local, because a sibling consumer
+container arrives from that network rather than from loopback. Set
 `ATLAS_API_EXPOSED=true` when another host must reach the API; startup then
 requires `ATLAS_API_TOKEN` of at least 32 characters and disables unauthenticated
 bootstrap. That flag is an explicit acknowledgement of the larger trust
