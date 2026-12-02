@@ -269,12 +269,20 @@ pub(crate) async fn create_token(
         return Err(ApiError::internal("token expiry overflowed"));
     }
 
-    let active = state
+    let token = TokenSecret::generate().map_err(ApiError::internal)?;
+    let inserted = state
         .store
-        .active_token_count(now)
+        .insert_api_token(
+            &token.id,
+            &token.hash,
+            name.as_deref(),
+            now,
+            expires_at,
+            MAX_ACTIVE_TOKENS,
+        )
         .await
         .map_err(ApiError::internal)?;
-    if active >= MAX_ACTIVE_TOKENS {
+    if !inserted {
         return Err(ApiError::conflict(
             "token_limit",
             format!(
@@ -282,13 +290,6 @@ pub(crate) async fn create_token(
             ),
         ));
     }
-
-    let token = TokenSecret::generate().map_err(ApiError::internal)?;
-    state
-        .store
-        .insert_api_token(&token.id, &token.hash, name.as_deref(), now, expires_at)
-        .await
-        .map_err(ApiError::internal)?;
 
     tracing::info!(token = %token.id, "created an API token");
     Ok((

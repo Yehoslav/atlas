@@ -33,8 +33,11 @@ seeds a normal token row when no token is active, and a deployment can instead
 start with no token at all and create the first one with `POST
 /api/v1/tokens/bootstrap` from loopback or the container's private network.
 After that, rotate credentials through the token API; changing the environment
-variable has no effect while a stored token is active. This makes a bare
-container or a fresh data directory deployable without an environment file.
+variable has no effect while a stored token is active. The same environment
+secret is stored only once: if it was later revoked or expired, restarting with
+that value does not reactivate it. Recovery is a new environment value, not a
+restart of the old one. This makes a bare container or a fresh data directory
+deployable without an environment file.
 
 While no token is active, bootstrap is unauthenticated from loopback and, in a
 container, from its private network. The first caller receives an

@@ -589,9 +589,11 @@ stored credential would reopen local bootstrap, which is a weaker mode. An
 optional `expires_in_days` is between 1 and 3650; expired tokens stop
 authenticating but remain listed for audit. `ATLAS_API_TOKEN` is a bootstrap
 credential, not a permanent shadow token: it seeds a row only when no token is
-active, so rotating it away through the API works. A backup restore preserves
-the running instance's token rows rather than the bundle's, so an old snapshot
-does not resurrect a revoked credential.
+active and that exact secret has never been stored, so rotating it away through
+the API works and a restart cannot revive a revoked or expired environment
+token. Recovery is a new environment value. A backup restore preserves the
+running instance's token rows rather than the bundle's, so an old snapshot does
+not resurrect a revoked credential.
 
 ## Uploading a file
 

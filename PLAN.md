@@ -311,8 +311,10 @@ variables override it for per-host differences. `ATLAS_API_TOKEN` is
 deliberately excluded from the file schema so a committed config can never
 carry a secret — unknown keys are rejected outright, which also surfaces typos.
 The token is a bootstrap credential: startup seeds it into the hashed token
-table only when no token is active, and from then on `/api/v1/tokens` is the
-credential lifecycle. `ATLAS_API_EXPOSED` is deployment shape but a startup
+table only when no token is active and that exact secret was never stored
+before, and from then on `/api/v1/tokens` is the credential lifecycle.
+Restarting cannot revive a revoked or expired environment token; recovery is a
+new environment value. `ATLAS_API_EXPOSED` is deployment shape but a startup
 security decision: it is accepted in the TOML file and overridden by the
 environment, and it requires a bootstrap token of at least 32 characters. The
 rendition widths and formats are deployment shape: a site that only serves
@@ -643,9 +645,10 @@ do with media, and only a consumer with its own content database can answer.
   long environment token refuses to start.
 - Tokens are stored only as hashes and shown once; bootstrap works only while
   none is active and only from loopback or a container's private network; a
-  revoked, expired or replaced environment token cannot authenticate again; the
-  last active token cannot be revoked; token names are capped and control
-  characters refused.
+  revoked, expired or replaced environment token cannot authenticate again and
+  a restart cannot revive it; the last active token cannot be revoked; token
+  names are capped and control characters refused. The active-token limit is
+  enforced in one immediate transaction.
 - A local-only instance refuses API requests from outside its trust boundary;
   a host install trusts loopback only and a container trusts its own private
   subnet; an exposed instance disables bootstrap; bootstrap logs its source

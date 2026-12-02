@@ -564,8 +564,11 @@ impl Store {
     ///
     /// `ATLAS_API_TOKEN` is a bootstrap credential, not a permanent shadow
     /// token: once a token is active, editing the environment variable has no
-    /// effect. If every stored token has expired or been revoked, the
-    /// environment value can bring a known recovery credential back.
+    /// effect. A value is inserted only if no token is active and that exact
+    /// secret has never been stored before. A revoked or expired environment
+    /// token therefore stays dead across restarts instead of having its
+    /// revocation or lifetime cleared. Recovery from a fully expired token set
+    /// is a new environment value, not a restart of the old one.
     pub async fn seed_environment_token(
         &self,
         id: &str,
@@ -585,37 +588,28 @@ impl Store {
             return Ok(false);
         }
 
-        // A token hash is unique. Reusing the row rather than inserting a
-        // second copy keeps the public id stable through a recovery.
+        // The unique hash remembers that this secret has already been used.
+        // Insert only a secret Atlas has never seen, so restart cannot undo a
+        // revocation or extend an expiry.
         let existing: Option<String> =
             sqlx::query_scalar("SELECT id FROM api_tokens WHERE token_hash = ?")
                 .bind(token_hash)
                 .fetch_optional(&mut *transaction)
                 .await?;
-        match existing {
-            Some(existing) => {
-                sqlx::query(
-                    "UPDATE api_tokens
-                     SET revoked_at = NULL, expires_at = NULL, last_used_at = NULL
-                     WHERE id = ?",
-                )
-                .bind(&existing)
-                .execute(&mut *transaction)
-                .await?;
-            }
-            None => {
-                sqlx::query(
-                    "INSERT INTO api_tokens (id, token_hash, name, created_at)
-                     VALUES (?, ?, ?, ?)",
-                )
-                .bind(id)
-                .bind(token_hash)
-                .bind(name)
-                .bind(now)
-                .execute(&mut *transaction)
-                .await?;
-            }
+        if existing.is_some() {
+            return Ok(false);
         }
+
+        sqlx::query(
+            "INSERT INTO api_tokens (id, token_hash, name, created_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(token_hash)
+        .bind(name)
+        .bind(now)
+        .execute(&mut *transaction)
+        .await?;
         transaction.commit().await?;
         Ok(true)
     }
@@ -657,6 +651,12 @@ impl Store {
         Ok(true)
     }
 
+    /// Insert a token only while fewer than `max_active` credentials are
+    /// active, in the same immediate transaction that reads the count.
+    ///
+    /// Returns `false` at the limit. The count and insert must not be separate
+    /// statements: concurrent authenticated requests could otherwise all read
+    /// the same count and overshoot the bound together.
     pub async fn insert_api_token(
         &self,
         id: &str,
@@ -664,7 +664,19 @@ impl Store {
         name: Option<&str>,
         created_at: i64,
         expires_at: Option<i64>,
-    ) -> Result<(), StoreError> {
+        max_active: i64,
+    ) -> Result<bool, StoreError> {
+        let mut transaction = self.pool.load().begin_with("BEGIN IMMEDIATE").await?;
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM api_tokens
+             WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .bind(created_at)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if active >= max_active {
+            return Ok(false);
+        }
         sqlx::query(
             "INSERT INTO api_tokens (id, token_hash, name, created_at, expires_at)
              VALUES (?, ?, ?, ?, ?)",
@@ -674,9 +686,10 @@ impl Store {
         .bind(name)
         .bind(created_at)
         .bind(expires_at)
-        .execute(&**self.pool.load())
+        .execute(&mut *transaction)
         .await?;
-        Ok(())
+        transaction.commit().await?;
+        Ok(true)
     }
 
     /// The active token matching a bearer secret's hash, if there is one.
@@ -2438,7 +2451,8 @@ mod tests {
     use sqlx::{Acquire, Row};
 
     use super::{
-        InsertOutcome, PublishAsset, ReRenderJobOutcome, ReRenderJobState, Store, StoreError,
+        InsertOutcome, PublishAsset, ReRenderJobOutcome, ReRenderJobState, RevokeApiToken, Store,
+        StoreError,
     };
     use crate::{
         MIGRATION_FILES,
@@ -2489,6 +2503,137 @@ mod tests {
             .unwrap();
         assert!(matches!(outcome, InsertOutcome::Created));
         (store, id)
+    }
+
+    fn token_id(value: u64) -> String {
+        format!("{value:032x}")
+    }
+
+    fn token_hash(value: u64) -> String {
+        format!("{value:064x}")
+    }
+
+    async fn token_store(directory: &std::path::Path) -> Store {
+        Store::connect(&directory.join("atlas.sqlite3"))
+            .await
+            .unwrap()
+    }
+
+    /// The environment secret is a one-time bootstrap credential, not a
+    /// recovery switch that a restart can use to bypass an expiry.
+    #[tokio::test]
+    async fn an_expired_environment_token_is_not_revived_on_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = token_store(directory.path()).await;
+        let now = 1_700_000_000;
+        let id = token_id(1);
+        let token_hash = token_hash(1);
+
+        assert!(
+            store
+                .seed_environment_token(&id, &token_hash, "environment", now)
+                .await
+                .unwrap()
+        );
+        sqlx::query("UPDATE api_tokens SET expires_at = ? WHERE id = ?")
+            .bind(now - 1)
+            .bind(&id)
+            .execute(&**store.pool.load())
+            .await
+            .unwrap();
+        assert_eq!(store.active_token_count(now).await.unwrap(), 0);
+
+        assert!(
+            !store
+                .seed_environment_token(&id, &token_hash, "environment", now)
+                .await
+                .unwrap(),
+            "a previously stored secret must stay expired"
+        );
+        let row = store
+            .list_api_tokens()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        assert_eq!(row.expires_at, Some(now - 1));
+    }
+
+    /// A revoked environment token is not resurrected when every other token
+    /// has also become inactive.
+    #[tokio::test]
+    async fn a_revoked_environment_token_is_not_revived_on_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = token_store(directory.path()).await;
+        let now = 1_700_000_000;
+        let environment_id = token_id(2);
+        let environment_hash = token_hash(2);
+        let other_id = token_id(3);
+        let other_hash = token_hash(3);
+
+        assert!(
+            store
+                .seed_environment_token(&environment_id, &environment_hash, "environment", now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .insert_api_token(&other_id, &other_hash, Some("runtime"), now, None, 10)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.revoke_api_token(&environment_id, now).await.unwrap(),
+            RevokeApiToken::Revoked
+        );
+        sqlx::query("UPDATE api_tokens SET expires_at = ? WHERE id = ?")
+            .bind(now - 1)
+            .bind(&other_id)
+            .execute(&**store.pool.load())
+            .await
+            .unwrap();
+        assert_eq!(store.active_token_count(now).await.unwrap(), 0);
+
+        assert!(
+            !store
+                .seed_environment_token(&environment_id, &environment_hash, "environment", now)
+                .await
+                .unwrap(),
+            "a revoked secret must not come back because the table is empty of active tokens"
+        );
+        let row = store
+            .list_api_tokens()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == environment_id)
+            .unwrap();
+        assert_eq!(row.revoked_at, Some(now));
+    }
+
+    /// The active-token bound is checked inside the same immediate transaction
+    /// as the insert, so two concurrent creates cannot both pass the check.
+    #[tokio::test]
+    async fn the_active_token_limit_is_atomic() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = token_store(directory.path()).await;
+        let now = 1_700_000_000;
+
+        let first_id = token_id(4);
+        let first_hash = token_hash(4);
+        let second_id = token_id(5);
+        let second_hash = token_hash(5);
+        let first = store.insert_api_token(&first_id, &first_hash, Some("first"), now, None, 1);
+        let second = store.insert_api_token(&second_id, &second_hash, Some("second"), now, None, 1);
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(
+            u8::from(first.unwrap()) + u8::from(second.unwrap()),
+            1,
+            "exactly one create may win under the limit"
+        );
+        assert_eq!(store.active_token_count(now).await.unwrap(), 1);
     }
 
     // The list is a constant, so Clippy can prove this assertion true for the

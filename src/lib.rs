@@ -237,8 +237,9 @@ impl AppState {
 
     /// Apply `ATLAS_API_TOKEN` as a bootstrap credential when no stored token
     /// is active. It becomes an ordinary hashed row, so it can be rotated away
-    /// through the API. The environment value is never a permanent shadow
-    /// credential while another token is active.
+    /// through the API. A secret that was already stored and then revoked or
+    /// expired is not revived by a restart; recovery needs a new environment
+    /// value.
     pub(crate) async fn seed_environment_token(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
         let config = self.config();
         let Some(token) = config.api_token.as_deref() else {
@@ -257,7 +258,9 @@ impl AppState {
                 "seeded the API token from ATLAS_API_TOKEN; it is now a normal stored token"
             ),
             Ok(false) => {
-                tracing::debug!("an API token is already active; ATLAS_API_TOKEN was not applied")
+                tracing::debug!(
+                    "ATLAS_API_TOKEN was not applied; a token is active or this secret was already stored and is now revoked or expired"
+                )
             }
             Err(error) => return Err(Box::new(error)),
         }

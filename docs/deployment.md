@@ -70,7 +70,9 @@ ATLAS_VARIANT_WIDTHS=320,640,960,1280
 `ATLAS_API_TOKEN` is a bootstrap credential. On first start it seeds a normal
 hashed token; the token then lives in SQLite and is managed at
 `/api/v1/tokens`. Changing the variable later does not add a permanent shadow
-credential while another token is active. To start with no token at all on a
+credential while another token is active. The same secret is only seeded once:
+if it was revoked or expired, restarting does not revive it; recover with a new
+environment value. To start with no token at all on a
 host install or a host-networked container, omit the variable and create the
 first one from loopback:
 
