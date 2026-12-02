@@ -127,6 +127,16 @@ can be stored whole and served untouched instead of being re-encoded.
   which is more than one for a format with alternative names. A consumer
   offering a filter should offer one option per format, from `formats`; a
   consumer validating a type somebody else declared should read `media_types`.
+- `GET /api/v1/settings` — authenticated live settings: the values currently
+  in force, the fields the API owns in the managed file, and the fields the
+  environment overrides.
+- `PATCH /api/v1/settings` — authenticated partial update of the mutable
+  deployment settings. Fields absent from the body are left alone, changes are
+  persisted to the private managed file and applied immediately, and a field
+  an environment variable overrides is refused rather than silently ignored.
+- `DELETE /api/v1/settings` — authenticated removal of the managed layer, so
+  the operator file and environment are authoritative again. The running
+  configuration is revalidated before the file is cleared.
 - `POST /api/v1/assets/state` — authenticated batch state lookup for ids the
   caller already has, across both collections. Not a listing.
 - `POST /api/v1/assets/by-hash` — authenticated batch lookup of up to 500
@@ -636,6 +646,34 @@ endpoint itself is the live answer, including the disk figures.
 The document is unauthenticated, like `/healthz` and `/readyz`; keep it on the
 loopback with them.
 
+## Live settings
+
+The operator's TOML file is not rewritten. `PATCH /api/v1/settings` updates a
+private `settings.toml` inside the data directory, atomically, and applies the
+result to the running process. Only fields present in the request change; the
+response lists the fields the API manages and any the environment overrides.
+
+```sh
+curl -X PATCH http://127.0.0.1:3000/api/v1/settings \
+  -H "Authorization: Bearer $ATLAS_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"rendition_formats":["webp"],"variant_widths":[320,640]}'
+```
+
+The managed file overrides `atlas.toml` but is still below the environment:
+`ATLAS_RENDITION_FORMATS` and the other variables win, and a PATCH naming a
+field the environment overrides is refused with `409 environment_override`
+instead of reporting a change that would not take effect. `DELETE
+/api/v1/settings` removes the managed layer after revalidating the operator
+configuration. Startup-only shape — `listen_addr`, `data_dir`, `id_length`,
+`magick_bin`, the API token, and the configuration paths — is not part of this
+API.
+
+A change to widths or formats does not rewrite existing assets. Use
+`POST /api/v1/images/{id}/renditions` for the formats or widths an asset is
+missing, or a re-render for a new generation. The managed file is instance
+configuration, not media: it is not included in backup bundles.
+
 ## Readiness and the compatibility marker
 
 `GET /readyz` is what a consumer's deploy gate should read. It is
@@ -810,6 +848,8 @@ backup bundle therefore pairs both halves in one `application/x-tar`:
 - `assets/…` and `trash/…` — copied after the snapshot at their on-disk
   layout. `staging/` and the generated sRGB profile are excluded. A shallow
   bundle includes only the `original.…` file in each asset directory.
+  The managed `settings.toml` is instance configuration, not media, and is not
+  included; a restored instance keeps its own live settings.
 
 Creation refuses when another backup is running or when the volume cannot hold
 a second copy. Purges, deletes and restores from the trash are held for the

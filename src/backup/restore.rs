@@ -62,7 +62,7 @@ pub(crate) async fn upload_restore(
         ));
     }
 
-    let limit = state.config.backup_upload_max_bytes;
+    let limit = state.config().backup_upload_max_bytes;
     if let Some(content_length) = request.headers().get(CONTENT_LENGTH) {
         let declared = content_length
             .to_str()
@@ -182,7 +182,7 @@ pub(crate) fn spawn_restore_cleanup(state: AppState) {
 
 /// Remove validated restores that were never applied.
 pub(super) async fn cleanup_expired_restores(state: &AppState) {
-    let root = state.config.data_dir.join("staging").join("restores");
+    let root = state.config().data_dir.join("staging").join("restores");
     let mut entries = match async_fs::read_dir(&root).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return,
@@ -332,16 +332,18 @@ async fn validate(
 
 fn configuration_differences(instance: &InstanceFacts, state: &AppState) -> Vec<String> {
     let mut differences = Vec::new();
-    if instance.id_length != state.config.id_length as u32 {
+    if instance.id_length != state.config().id_length as u32 {
         differences.push(format!(
             "id_length: bundle {}, this instance {}",
-            instance.id_length, state.config.id_length
+            instance.id_length,
+            state.config().id_length
         ));
     }
-    if instance.rendition_widths != state.config.variant_widths {
+    if instance.rendition_widths != state.config().variant_widths {
         differences.push(format!(
             "rendition_widths: bundle {:?}, this instance {:?}",
-            instance.rendition_widths, state.config.variant_widths
+            instance.rendition_widths,
+            state.config().variant_widths
         ));
     }
     let formats: Vec<String> = crate::model::SourceFormat::ALL
@@ -358,8 +360,8 @@ fn configuration_differences(instance: &InstanceFacts, state: &AppState) -> Vec<
 }
 
 fn ensure_restore_upload_space(state: &AppState, declared: u64) -> Result<(), ApiError> {
-    let floor = state.config.min_free_bytes;
-    let space = disk::space(&state.config.data_dir).map_err(ApiError::internal)?;
+    let floor = state.config().min_free_bytes;
+    let space = disk::space(&state.config().data_dir).map_err(ApiError::internal)?;
     // Before the upload starts, the peak is the archive plus its extracted
     // copy. A declared length is advisory; the streaming check guards the
     // case where it is missing or wrong.
@@ -371,8 +373,8 @@ fn ensure_restore_upload_space(state: &AppState, declared: u64) -> Result<(), Ap
 }
 
 fn ensure_restore_extract_space(state: &AppState, written: u64) -> Result<(), ApiError> {
-    let floor = state.config.min_free_bytes;
-    let space = disk::space(&state.config.data_dir).map_err(ApiError::internal)?;
+    let floor = state.config().min_free_bytes;
+    let space = disk::space(&state.config().data_dir).map_err(ApiError::internal)?;
     // The archive is already on disk, so only the extraction copy and the
     // floor remain to be reserved.
     let needed = written.saturating_add(floor);

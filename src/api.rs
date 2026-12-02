@@ -105,13 +105,13 @@ pub(crate) async fn health() -> Json<HealthResponse> {
 pub(super) async fn openapi(
     State(state): State<AppState>,
 ) -> Result<Json<utoipa::openapi::OpenApi>, ApiError> {
-    let document = state.openapi.get().ok_or_else(|| {
+    let document = state.openapi.load_full().ok_or_else(|| {
         // Only reachable when the route is mounted without `app()`, which is
         // the one place the document is built. Answering says so; a panic
         // would only say that something went wrong.
         ApiError::internal("the OpenAPI document is missing; build the router with app()")
     })?;
-    Ok(Json(document.clone()))
+    Ok(Json((*document).clone()))
 }
 
 /// The compatibility marker a consumer's deploy gate reads.
@@ -138,18 +138,18 @@ pub(crate) const API_COMPATIBILITY: u32 = 2;
 pub(super) async fn ready(State(state): State<AppState>) -> Response {
     let mut response = match state.store.ping().await {
         Ok(()) => {
-            let space = disk::space(&state.config.data_dir);
+            let space = disk::space(&state.config().data_dir);
             if let Err(error) = &space {
                 tracing::warn!(%error, "could not read free space for readiness");
             }
-            let (free_bytes, writable) = ready_disk(space, state.config.min_free_bytes);
+            let (free_bytes, writable) = ready_disk(space, state.config().min_free_bytes);
             Json(ReadyResponse {
                 ok: true,
                 version: env!("CARGO_PKG_VERSION"),
                 api: API_COMPATIBILITY,
-                rendition_widths: state.config.variant_widths.clone(),
+                rendition_widths: state.config().variant_widths.clone(),
                 formats: state
-                    .config
+                    .config()
                     .rendition_formats
                     .iter()
                     .map(|format| format.key())
@@ -699,7 +699,7 @@ async fn upload_into(state: AppState, kind: Kind, request: Request) -> Result<Re
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::unavailable("Atlas is currently at upload capacity."))?;
-    let id = AssetId::generate(state.config.id_length).map_err(ApiError::internal)?;
+    let id = AssetId::generate(state.config().id_length).map_err(ApiError::internal)?;
     let staging_dir = state.staging_dir(&id);
     fs::create_dir(&staging_dir)
         .await
@@ -734,27 +734,27 @@ async fn upload_into(state: AppState, kind: Kind, request: Request) -> Result<Re
 /// The streaming limit for one format, from the instance's configuration.
 fn upload_limit(state: &AppState, format: SourceFormat) -> u64 {
     if format.is_image() {
-        state.config.max_image_bytes
+        state.config().max_image_bytes
     } else if format.is_video() {
-        state.config.max_video_bytes
+        state.config().max_video_bytes
     } else {
-        state.config.max_document_bytes
+        state.config().max_document_bytes
     }
 }
 
 fn ensure_free_space(state: &AppState) -> Result<(), ApiError> {
-    if state.config.min_free_bytes == 0 {
+    if state.config().min_free_bytes == 0 {
         return Ok(());
     }
-    let space = disk::space(&state.config.data_dir).map_err(|error| {
+    let space = disk::space(&state.config().data_dir).map_err(|error| {
         ApiError::internal(format!(
             "cannot read free space for the data directory: {error}"
         ))
     })?;
-    if space.free_bytes < state.config.min_free_bytes {
+    if space.free_bytes < state.config().min_free_bytes {
         return Err(ApiError::insufficient_storage(
             space.free_bytes,
-            state.config.min_free_bytes,
+            state.config().min_free_bytes,
         ));
     }
     Ok(())
@@ -933,7 +933,8 @@ async fn create_asset(
             }
             Ok(PublishAsset::DuplicateId) if attempts < MAX_ID_ATTEMPTS => {
                 attempts += 1;
-                let next = AssetId::generate(state.config.id_length).map_err(ApiError::internal)?;
+                let next =
+                    AssetId::generate(state.config().id_length).map_err(ApiError::internal)?;
                 let next_dir = state.asset_dir(&next);
                 fs::rename(&final_dir, &next_dir)
                     .await
@@ -970,24 +971,24 @@ async fn convert_original(
     staging_dir: &std::path::Path,
 ) -> Result<(ImageDimensions, Vec<RenditionRecord>), ApiError> {
     let _permit = state
-        .conversion_slots
+        .conversion_slots()
         .clone()
         .acquire_owned()
         .await
         .map_err(ApiError::internal)?;
-    tokio::time::timeout(state.config.image_processing_timeout, async {
+    tokio::time::timeout(state.config().image_processing_timeout, async {
         let dimensions = state
-            .image_processor
+            .image_processor()
             .inspect(original_path, source_format, staging_dir)
             .await?;
         let renditions = state
-            .image_processor
+            .image_processor()
             .generate(
                 original_path,
                 source_format,
                 dimensions,
-                &state.config.variant_widths,
-                &state.config.rendition_formats,
+                &state.config().variant_widths,
+                &state.config().rendition_formats,
                 staging_dir,
             )
             .await?;
@@ -1237,14 +1238,14 @@ pub(super) async fn set_data(
     let kind = parse_kind(&kind)?;
     let id = parse_id(&id)?;
     if let Some(data) = body.data.as_deref()
-        && data.len() > state.config.max_consumer_data_bytes as usize
+        && data.len() > state.config().max_consumer_data_bytes as usize
     {
         return Err(ApiError::bad_request(
             "data_too_large",
             format!(
                 "data is {} bytes; the limit is {}.",
                 data.len(),
-                state.config.max_consumer_data_bytes
+                state.config().max_consumer_data_bytes
             ),
         ));
     }
@@ -1847,7 +1848,7 @@ pub(super) async fn summary(
     // Free space is advisory, so a filesystem Atlas cannot read must not turn
     // a counts endpoint into a 500: the disk fields go null and the counts
     // still answer. The floor is configuration and is always reported.
-    let space = disk::space(&state.config.data_dir);
+    let space = disk::space(&state.config().data_dir);
     if let Err(error) = &space {
         tracing::warn!(%error, "could not read free space for the summary");
     }
@@ -1871,10 +1872,10 @@ pub(super) async fn summary(
         images,
         documents,
         total,
-        rendition_widths: state.config.variant_widths.clone(),
+        rendition_widths: state.config().variant_widths.clone(),
         data_dir_free_bytes: free_bytes,
         data_dir_total_bytes: total_bytes,
-        min_free_bytes: state.config.min_free_bytes,
+        min_free_bytes: state.config().min_free_bytes,
         upload_jobs: UploadJobsSummary {
             converting,
             stale,
@@ -2190,7 +2191,7 @@ pub(super) async fn get_srcset(
     // default asked for renditions that do not exist, matched none of them,
     // and answered with no srcset at all.
     let use_configured_widths = params.widths.is_none();
-    let widths = params.widths(&state.config.variant_widths)?;
+    let widths = params.widths(&state.config().variant_widths)?;
     Ok(Json(srcset_for(&asset, widths, use_configured_widths)))
 }
 
@@ -2422,7 +2423,7 @@ pub(super) async fn refresh_renditions(
     // the same generation. The semaphore bounds work across different assets.
     let _asset_guard = state.lock_asset_conversion(&id).await;
     let _permit = state
-        .conversion_slots
+        .conversion_slots()
         .clone()
         .acquire_owned()
         .await
@@ -2451,7 +2452,7 @@ pub(super) async fn refresh_renditions(
     let staging = fresh_staging_dir(&state, &id).await?;
 
     let dimensions = match state
-        .image_processor
+        .image_processor()
         .inspect(&original, source_format, &staging)
         .await
     {
@@ -2467,9 +2468,9 @@ pub(super) async fn refresh_renditions(
     // rows for every configured profile and format. Existing actual
     // representations reuse their existing files; only a representation that
     // is genuinely absent goes through ImageMagick.
-    let wanted = implied_widths(&state.config.variant_widths, dimensions.width);
+    let wanted = implied_widths(&state.config().variant_widths, dimensions.width);
     let generation_formats =
-        RenditionFormat::generation_order(&state.config.rendition_formats, dimensions.opaque);
+        RenditionFormat::generation_order(&state.config().rendition_formats, dimensions.opaque);
     if generation_formats.is_empty() {
         let _ = fs::remove_dir_all(&staging).await;
         return Err(map_media_error(MediaError::Invalid(
@@ -2518,13 +2519,13 @@ pub(super) async fn refresh_renditions(
             Vec::new()
         } else {
             match tokio::time::timeout(
-                state.config.image_processing_timeout,
-                state.image_processor.generate(
+                state.config().image_processing_timeout,
+                state.image_processor().generate(
                     &original,
                     source_format,
                     dimensions,
                     &to_generate,
-                    &state.config.rendition_formats,
+                    &state.config().rendition_formats,
                     &staging,
                 ),
             )
@@ -2644,10 +2645,10 @@ fn refresh_response(
     RenditionRefreshResponse {
         id: asset.asset.id.to_string(),
         generation: asset.asset.generation,
-        widths: state.config.variant_widths.clone(),
+        widths: state.config().variant_widths.clone(),
         added,
         renditions: AssetResponse::from(asset).renditions,
-        srcset: srcset_for(asset, state.config.variant_widths.clone(), true),
+        srcset: srcset_for(asset, state.config().variant_widths.clone(), true),
     }
 }
 
@@ -2750,7 +2751,7 @@ async fn re_encode_conditionally(
     }
 
     let _permit = state
-        .conversion_slots
+        .conversion_slots()
         .clone()
         .acquire_owned()
         .await
@@ -2788,25 +2789,25 @@ async fn re_encode_staged(
         .renditions
         .iter()
         .map(|rendition| rendition.max_width)
-        .chain(state.config.variant_widths.iter().copied())
+        .chain(state.config().variant_widths.iter().copied())
         .collect();
     profiles.sort_unstable();
     profiles.dedup();
 
     let (dimensions, mut generated) =
-        tokio::time::timeout(state.config.image_processing_timeout, async {
+        tokio::time::timeout(state.config().image_processing_timeout, async {
             let dimensions = state
-                .image_processor
+                .image_processor()
                 .inspect(&original, source_format, staging)
                 .await?;
             let generated = state
-                .image_processor
+                .image_processor()
                 .generate(
                     &original,
                     source_format,
                     dimensions,
                     &profiles,
-                    &state.config.rendition_formats,
+                    &state.config().rendition_formats,
                     staging,
                 )
                 .await?;
@@ -2896,7 +2897,9 @@ pub(super) struct RenditionsRequest {
 ///
 /// Unknown fields are refused by the request types, so a misspelt option is
 /// a `400` rather than the other mode quietly running instead.
-fn optional_json<T: serde::de::DeserializeOwned + Default>(body: &[u8]) -> Result<T, ApiError> {
+pub(crate) fn optional_json<T: serde::de::DeserializeOwned + Default>(
+    body: &[u8],
+) -> Result<T, ApiError> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(T::default());
     }
@@ -3198,7 +3201,7 @@ async fn process_re_render_items(
     state: &AppState,
     items: Vec<(AssetId, Option<u32>)>,
 ) -> (Vec<ReEncodedImage>, Vec<SkippedImage>, Vec<ReRenderFailure>) {
-    let concurrency = state.config.conversion_concurrency;
+    let concurrency = state.config().conversion_concurrency;
     let mut outcomes = futures_util::stream::iter(items)
         .map(|(id, expect_generation)| async move {
             let result = re_encode_conditionally(state, &id, expect_generation).await;
@@ -3299,7 +3302,7 @@ async fn start_re_render_job(
         ids.into_iter().map(|id| (id, None)).collect::<Vec<_>>()
     };
 
-    let job_id = AssetId::generate(state.config.id_length)
+    let job_id = AssetId::generate(state.config().id_length)
         .map_err(ApiError::internal)?
         .to_string();
     let now = crate::unix_now().map_err(ApiError::internal)?;
@@ -3441,7 +3444,7 @@ async fn run_re_render_job(state: AppState, job_id: String) {
     };
 
     tracing::info!(job = %job_id, pending = pending.len(), "re-render job running");
-    let concurrency = state.config.conversion_concurrency;
+    let concurrency = state.config().conversion_concurrency;
     let mut stream = futures_util::stream::iter(pending)
         .map(|(position, id, expect_generation)| {
             let state = state.clone();
@@ -3613,7 +3616,7 @@ async fn fail_re_render_job(state: &AppState, job_id: &str, message: &str, epoch
 /// Bound how long finished jobs are kept: the trash-retention bargain again,
 /// metadata bounded by an existing window rather than growing forever.
 async fn prune_old_re_render_jobs(state: &AppState, now: i64) {
-    let retention = i64::from(state.config.trash_retention_days) * 86_400;
+    let retention = i64::from(state.config().trash_retention_days) * 86_400;
     match state.store.prune_re_render_jobs(now - retention).await {
         Ok(0) => {}
         Ok(pruned) => tracing::info!(pruned, "pruned old re-render jobs"),
@@ -3766,7 +3769,7 @@ async fn accept_upload_job(
     staging_dir: &std::path::Path,
     original_path: &std::path::Path,
 ) -> Result<Response, ApiError> {
-    let job_id = AssetId::generate(state.config.id_length)
+    let job_id = AssetId::generate(state.config().id_length)
         .map_err(ApiError::internal)?
         .to_string();
     let job_dir = state.upload_job_dir(&job_id);
@@ -3805,7 +3808,7 @@ async fn accept_upload_job(
                 CreateUploadJob::DuplicateId if attempts < MAX_ID_ATTEMPTS => {
                     attempts += 1;
                     asset_id =
-                        AssetId::generate(state.config.id_length).map_err(ApiError::internal)?;
+                        AssetId::generate(state.config().id_length).map_err(ApiError::internal)?;
                 }
                 CreateUploadJob::DuplicateId => {
                     return Err(ApiError::internal(
@@ -4008,7 +4011,7 @@ async fn convert_and_promote(
     // the conversion permits' queue, where it would sit ahead of every
     // synchronous upload and re-render that arrives after it.
     let _slot = state
-        .upload_job_slots
+        .upload_job_slots()
         .clone()
         .acquire_owned()
         .await
@@ -4098,7 +4101,7 @@ async fn convert_and_promote(
 /// Bound how long finished upload jobs are kept, on the trash retention
 /// window like re-render jobs.
 async fn prune_old_upload_jobs(state: &AppState, now: i64) {
-    let retention = i64::from(state.config.trash_retention_days) * 86_400;
+    let retention = i64::from(state.config().trash_retention_days) * 86_400;
     match state.store.prune_upload_jobs(now - retention).await {
         Ok(0) => {}
         Ok(pruned) => tracing::info!(pruned, "pruned old upload jobs"),
@@ -4576,7 +4579,7 @@ fn resolve_rendition<'a>(
             .copied()
             .find(|rendition| rendition.format == format)
             .ok_or_else(|| ApiError::format_not_found(format, &group))?,
-        None => select_format(headers, &group, &state.config.rendition_formats)
+        None => select_format(headers, &group, &state.config().rendition_formats)
             .ok_or_else(ApiError::not_acceptable)?,
     };
     let path = state.asset_dir(id).join(&selected.file_name);
@@ -4663,7 +4666,7 @@ pub(crate) fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Api
         return Err(ApiError::unauthorized());
     }
     if state
-        .config
+        .config()
         .api_token
         .as_bytes()
         .ct_eq(token.as_bytes())
@@ -5346,7 +5349,7 @@ mod tests {
         let mut config = test_config(directory.path().join("atlas"));
         config.conversion_concurrency = 3;
         let state = AppState::new(config).await.unwrap();
-        assert_eq!(state.conversion_slots.available_permits(), 3);
+        assert_eq!(state.conversion_slots().available_permits(), 3);
     }
 
     /// Which collection a content type belongs in. A client makes this choice;
@@ -6608,7 +6611,7 @@ mod tests {
         let mut config = test_config(directory.path().join("atlas"));
         config.variant_widths = vec![320];
         let state = AppState::new(config).await.unwrap();
-        let data_dir = state.config.data_dir.clone();
+        let data_dir = state.config().data_dir.clone();
         let router = app(state);
 
         let image = write_test_image(&directory.path().join("source.png"), "400x300");
@@ -8066,6 +8069,7 @@ mod tests {
             "/api/v1/images/{id}/renditions",
             "/api/v1/images/{id}/srcset",
             "/api/v1/openapi.json",
+            "/api/v1/settings",
             "/api/v1/summary",
             "/api/v1/trash",
             "/api/v1/uploads/{job_id}",
@@ -9134,7 +9138,7 @@ mod tests {
         let scratch = directory.path().join("scratch");
         std::fs::create_dir(&scratch).unwrap();
         assert_renditions_are_faithful(
-            &state.image_processor,
+            &state.image_processor(),
             std::path::Path::new(REFERENCE_IMAGE),
             &stored.renditions,
             &state.asset_dir(&id),
@@ -9698,9 +9702,9 @@ mod tests {
     /// Every conversion permit, held so accepted uploads stay `converting`
     /// for as long as a test needs to look at them.
     async fn hold_conversions(state: &AppState) -> tokio::sync::OwnedSemaphorePermit {
-        let permits = u32::try_from(state.config.conversion_concurrency).unwrap();
+        let permits = u32::try_from(state.config().conversion_concurrency).unwrap();
         state
-            .conversion_slots
+            .conversion_slots()
             .clone()
             .acquire_many_owned(permits)
             .await
@@ -9785,7 +9789,7 @@ mod tests {
         }
         // Let the first job reach the conversion permits' queue.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert_eq!(state.upload_job_slots.available_permits(), 0);
+        assert_eq!(state.upload_job_slots().available_permits(), 0);
 
         let sync = tokio::spawn({
             let router = router.clone();
@@ -10299,7 +10303,7 @@ mod tests {
         // The test now owns the instance's only conversion permit: every
         // real conversion is queued behind it for as long as it is held.
         let permit = state
-            .conversion_slots
+            .conversion_slots()
             .clone()
             .acquire_owned()
             .await

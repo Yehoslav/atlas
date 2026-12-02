@@ -115,7 +115,7 @@ async fn apply_inner(state: &AppState, upload_id: &str) -> Result<Json<AppliedRe
         &inspection.trashed_asset_ids,
     )?;
 
-    let data_dir = state.config.data_dir.clone();
+    let data_dir = state.config().data_dir.clone();
     let live_db = data_dir.join(DATABASE_MEMBER);
     let rollback = directory.join("rollback");
     async_fs::create_dir_all(&rollback)

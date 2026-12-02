@@ -4,10 +4,174 @@ use std::{
     time::Duration,
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     ident::{DEFAULT_LENGTH, MAX_LENGTH, MIN_LENGTH},
     model::RenditionFormat,
 };
+
+/// The private file the settings API writes inside the data directory.
+///
+/// It is deliberately separate from `atlas.toml`, which belongs to the
+/// operator: Atlas can replace this file atomically without destroying
+/// comments or fighting a read-only deployment config.
+pub(crate) const MANAGED_SETTINGS_FILE: &str = "settings.toml";
+
+/// Every setting the API may manage, paired with the environment variable that
+/// overrides it. Startup-only shape (`listen_addr`, `data_dir`, `id_length`,
+/// `magick_bin`) and secrets are deliberately absent.
+pub(crate) const SETTINGS_FIELDS: &[(&str, &str)] = &[
+    ("max_image_bytes", "ATLAS_MAX_IMAGE_BYTES"),
+    ("max_document_bytes", "ATLAS_MAX_DOCUMENT_BYTES"),
+    ("max_video_bytes", "ATLAS_MAX_VIDEO_BYTES"),
+    ("max_consumer_data_bytes", "ATLAS_MAX_CONSUMER_DATA_BYTES"),
+    ("backup_upload_max_bytes", "ATLAS_BACKUP_UPLOAD_MAX_BYTES"),
+    ("min_free_bytes", "ATLAS_MIN_FREE_BYTES"),
+    ("max_image_pixels", "ATLAS_MAX_IMAGE_PIXELS"),
+    ("max_image_dimension", "ATLAS_MAX_IMAGE_DIMENSION"),
+    ("variant_widths", "ATLAS_VARIANT_WIDTHS"),
+    ("rendition_formats", "ATLAS_RENDITION_FORMATS"),
+    ("magick_timeout_secs", "ATLAS_MAGICK_TIMEOUT_SECS"),
+    (
+        "image_processing_timeout_secs",
+        "ATLAS_IMAGE_PROCESSING_TIMEOUT_SECS",
+    ),
+    ("conversion_concurrency", "ATLAS_CONVERSION_CONCURRENCY"),
+    ("trash_retention_days", "ATLAS_TRASH_RETENTION_DAYS"),
+];
+
+/// The API-managed layer of the configuration.
+///
+/// Only fields present here override `atlas.toml`; a missing field leaves the
+/// operator's value alone. Environment variables still override this layer, so
+/// an operator retains the emergency override.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SettingsFile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) max_image_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) max_document_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) max_video_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) max_consumer_data_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) backup_upload_max_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) min_free_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) max_image_pixels: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) max_image_dimension: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) variant_widths: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rendition_formats: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) magick_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) image_processing_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) conversion_concurrency: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) trash_retention_days: Option<u64>,
+}
+
+impl SettingsFile {
+    pub(crate) fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join(MANAGED_SETTINGS_FILE)
+    }
+
+    pub(crate) fn load_from(data_dir: &Path) -> Result<Self, String> {
+        let path = Self::path(data_dir);
+        match fs::read_to_string(&path) {
+            Ok(contents) => toml::from_str(&contents)
+                .map_err(|error| format!("invalid settings file {}: {error}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(format!(
+                "cannot read settings file {}: {error}",
+                path.display()
+            )),
+        }
+    }
+
+    pub(crate) fn managed_field_names(&self) -> Vec<&'static str> {
+        SETTINGS_FIELDS
+            .iter()
+            .filter(|(name, _)| self.is_set(name))
+            .map(|(name, _)| *name)
+            .collect()
+    }
+
+    fn is_set(&self, name: &str) -> bool {
+        match name {
+            "max_image_bytes" => self.max_image_bytes.is_some(),
+            "max_document_bytes" => self.max_document_bytes.is_some(),
+            "max_video_bytes" => self.max_video_bytes.is_some(),
+            "max_consumer_data_bytes" => self.max_consumer_data_bytes.is_some(),
+            "backup_upload_max_bytes" => self.backup_upload_max_bytes.is_some(),
+            "min_free_bytes" => self.min_free_bytes.is_some(),
+            "max_image_pixels" => self.max_image_pixels.is_some(),
+            "max_image_dimension" => self.max_image_dimension.is_some(),
+            "variant_widths" => self.variant_widths.is_some(),
+            "rendition_formats" => self.rendition_formats.is_some(),
+            "magick_timeout_secs" => self.magick_timeout_secs.is_some(),
+            "image_processing_timeout_secs" => self.image_processing_timeout_secs.is_some(),
+            "conversion_concurrency" => self.conversion_concurrency.is_some(),
+            "trash_retention_days" => self.trash_retention_days.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Apply the fields a PATCH sent; absent fields leave the managed value
+    /// alone.
+    pub(crate) fn apply(&mut self, patch: &Self) {
+        macro_rules! apply {
+            ($($field:ident),* $(,)?) => {
+                $(
+                    if let Some(value) = patch.$field.clone() {
+                        self.$field = Some(value);
+                    }
+                )*
+            };
+        }
+        apply!(
+            max_image_bytes,
+            max_document_bytes,
+            max_video_bytes,
+            max_consumer_data_bytes,
+            backup_upload_max_bytes,
+            min_free_bytes,
+            max_image_pixels,
+            max_image_dimension,
+            variant_widths,
+            rendition_formats,
+            magick_timeout_secs,
+            image_processing_timeout_secs,
+            conversion_concurrency,
+            trash_retention_days,
+        );
+    }
+}
+
+/// The environment variable that overrides one managed field.
+pub(crate) fn environment_variable(name: &str) -> Option<&'static str> {
+    SETTINGS_FIELDS
+        .iter()
+        .find(|(field, _)| *field == name)
+        .map(|(_, variable)| *variable)
+}
+
+/// Settings that environment variables currently override.
+pub(crate) fn environment_overrides() -> Vec<&'static str> {
+    SETTINGS_FIELDS
+        .iter()
+        .filter(|(_, variable)| env::var_os(variable).is_some())
+        .map(|(name, _)| *name)
+        .collect()
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -83,12 +247,24 @@ impl Config {
             Err(error) => return Err(format!("cannot read ATLAS_CONFIG: {error}")),
         };
 
-        let max_image_dimension = setting(
+        let data_dir = setting(
+            &file.data_dir,
+            "ATLAS_DATA_DIR",
+            PathBuf::from("./data"),
+            parse_path,
+        )?;
+        let managed = SettingsFile::load_from(&data_dir)?;
+
+        let max_image_dimension = setting_with(
             &file.max_image_dimension,
+            &managed.max_image_dimension,
             "ATLAS_MAX_IMAGE_DIMENSION",
             12_000,
             parse_u32,
         )?;
+        if max_image_dimension == 0 {
+            return Err("ATLAS_MAX_IMAGE_DIMENSION must be greater than zero".to_owned());
+        }
         let id_length = setting(
             &file.id_length,
             "ATLAS_ID_LENGTH",
@@ -100,8 +276,8 @@ impl Config {
                 "ATLAS_ID_LENGTH must be between {MIN_LENGTH} and {MAX_LENGTH}"
             ));
         }
-        let variant_widths = variant_widths(&file, max_image_dimension)?;
-        let rendition_formats = rendition_formats(&file)?;
+        let variant_widths = variant_widths(&file, &managed, max_image_dimension)?;
+        let rendition_formats = rendition_formats(&file, &managed)?;
 
         Ok(Self {
             listen_addr: setting(
@@ -110,17 +286,13 @@ impl Config {
                 "127.0.0.1:3000".to_owned(),
                 parse_string,
             )?,
-            data_dir: setting(
-                &file.data_dir,
-                "ATLAS_DATA_DIR",
-                PathBuf::from("./data"),
-                parse_path,
-            )?,
+            data_dir,
             api_token,
             id_length,
             max_image_bytes: positive(
-                setting(
+                setting_with(
                     &file.max_image_bytes,
+                    &managed.max_image_bytes,
                     "ATLAS_MAX_IMAGE_BYTES",
                     20 * 1024 * 1024,
                     parse_u64,
@@ -128,8 +300,9 @@ impl Config {
                 "ATLAS_MAX_IMAGE_BYTES",
             )?,
             max_document_bytes: positive(
-                setting(
+                setting_with(
                     &file.max_document_bytes,
+                    &managed.max_document_bytes,
                     "ATLAS_MAX_DOCUMENT_BYTES",
                     50 * 1024 * 1024,
                     parse_u64,
@@ -137,8 +310,9 @@ impl Config {
                 "ATLAS_MAX_DOCUMENT_BYTES",
             )?,
             max_video_bytes: positive(
-                setting(
+                setting_with(
                     &file.max_video_bytes,
+                    &managed.max_video_bytes,
                     "ATLAS_MAX_VIDEO_BYTES",
                     512 * 1024 * 1024,
                     parse_u64,
@@ -146,8 +320,9 @@ impl Config {
                 "ATLAS_MAX_VIDEO_BYTES",
             )?,
             max_consumer_data_bytes: positive(
-                setting(
+                setting_with(
                     &file.max_consumer_data_bytes,
+                    &managed.max_consumer_data_bytes,
                     "ATLAS_MAX_CONSUMER_DATA_BYTES",
                     64 * 1024,
                     parse_u64,
@@ -155,23 +330,26 @@ impl Config {
                 "ATLAS_MAX_CONSUMER_DATA_BYTES",
             )?,
             backup_upload_max_bytes: positive(
-                setting(
+                setting_with(
                     &file.backup_upload_max_bytes,
+                    &managed.backup_upload_max_bytes,
                     "ATLAS_BACKUP_UPLOAD_MAX_BYTES",
                     4 * 1024 * 1024 * 1024,
                     parse_u64,
                 )?,
                 "ATLAS_BACKUP_UPLOAD_MAX_BYTES",
             )?,
-            min_free_bytes: setting(
+            min_free_bytes: setting_with(
                 &file.min_free_bytes,
+                &managed.min_free_bytes,
                 "ATLAS_MIN_FREE_BYTES",
                 1024 * 1024 * 1024,
                 parse_u64,
             )?,
             max_image_pixels: positive(
-                setting(
+                setting_with(
                     &file.max_image_pixels,
+                    &managed.max_image_pixels,
                     "ATLAS_MAX_IMAGE_PIXELS",
                     40_000_000,
                     parse_u64,
@@ -188,8 +366,9 @@ impl Config {
                 parse_string,
             )?,
             magick_timeout: Duration::from_secs(positive(
-                setting(
+                setting_with(
                     &file.magick_timeout_secs,
+                    &managed.magick_timeout_secs,
                     "ATLAS_MAGICK_TIMEOUT_SECS",
                     45,
                     parse_u64,
@@ -197,8 +376,9 @@ impl Config {
                 "ATLAS_MAGICK_TIMEOUT_SECS",
             )?),
             image_processing_timeout: Duration::from_secs(positive(
-                setting(
+                setting_with(
                     &file.image_processing_timeout_secs,
+                    &managed.image_processing_timeout_secs,
                     "ATLAS_IMAGE_PROCESSING_TIMEOUT_SECS",
                     120,
                     parse_u64,
@@ -206,8 +386,9 @@ impl Config {
                 "ATLAS_IMAGE_PROCESSING_TIMEOUT_SECS",
             )?),
             conversion_concurrency: {
-                let concurrency = setting(
+                let concurrency = setting_with(
                     &file.conversion_concurrency,
+                    &managed.conversion_concurrency,
                     "ATLAS_CONVERSION_CONCURRENCY",
                     1,
                     parse_usize,
@@ -220,8 +401,9 @@ impl Config {
                 concurrency
             },
             trash_retention_days: u32::try_from(positive(
-                setting(
+                setting_with(
                     &file.trash_retention_days,
+                    &managed.trash_retention_days,
                     "ATLAS_TRASH_RETENTION_DAYS",
                     30,
                     parse_u64,
@@ -230,6 +412,14 @@ impl Config {
             )?)
             .map_err(|_| "ATLAS_TRASH_RETENTION_DAYS must fit in 32 bits".to_owned())?,
         })
+    }
+
+    /// Reload configuration while keeping the canonical data directory the
+    /// process opened at startup.
+    pub(crate) fn reload(&self) -> Result<Self, String> {
+        let mut next = Self::from_env()?;
+        next.data_dir = self.data_dir.clone();
+        Ok(next)
     }
 }
 
@@ -282,26 +472,52 @@ fn setting<T: Clone>(
     }
 }
 
-fn variant_widths(file: &FileConfig, max_image_dimension: u32) -> Result<Vec<u32>, String> {
-    let widths = match setting(
-        &file.variant_widths,
-        "ATLAS_VARIANT_WIDTHS",
-        Vec::new(),
-        |value| {
-            value
-                .split(',')
-                .map(|item| item.trim().parse::<u32>())
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| {
-                    "ATLAS_VARIANT_WIDTHS must be a comma-separated list of widths".to_owned()
-                })
-        },
-    )? {
-        widths if !widths.is_empty() => widths,
-        _ => [320, 640, 960, 1280]
-            .into_iter()
-            .filter(|width| *width <= max_image_dimension)
-            .collect(),
+/// Resolve a setting the API may manage: environment, then the managed file,
+/// then `atlas.toml`, then the built-in default.
+fn setting_with<T: Clone>(
+    from_file: &Option<T>,
+    from_managed: &Option<T>,
+    variable: &str,
+    default: T,
+    parse: fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    match env::var(variable) {
+        Ok(value) => parse(&value).map_err(|error| format!("{variable} {error}")),
+        Err(env::VarError::NotPresent) => Ok(from_managed
+            .clone()
+            .or_else(|| from_file.clone())
+            .unwrap_or(default)),
+        Err(error) => Err(format!("cannot read {variable}: {error}")),
+    }
+}
+
+fn variant_widths(
+    file: &FileConfig,
+    managed: &SettingsFile,
+    max_image_dimension: u32,
+) -> Result<Vec<u32>, String> {
+    let widths = match env::var("ATLAS_VARIANT_WIDTHS") {
+        Ok(value) => value
+            .split(',')
+            .map(|item| item.trim().parse::<u32>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| {
+                "ATLAS_VARIANT_WIDTHS must be a comma-separated list of widths".to_owned()
+            })?,
+        Err(env::VarError::NotPresent) => {
+            match managed
+                .variant_widths
+                .clone()
+                .or_else(|| file.variant_widths.clone())
+            {
+                Some(widths) => widths,
+                None => [320, 640, 960, 1280]
+                    .into_iter()
+                    .filter(|width| *width <= max_image_dimension)
+                    .collect(),
+            }
+        }
+        Err(error) => return Err(format!("cannot read ATLAS_VARIANT_WIDTHS: {error}")),
     };
 
     let mut widths = widths;
@@ -328,13 +544,17 @@ fn variant_widths(file: &FileConfig, max_image_dimension: u32) -> Result<Vec<u32
 /// the canonical [`RenditionFormat::ALL`] order rather than the order it was
 /// written in: it is a set, duplicates collapse, and a stable order keeps
 /// `/readyz` and the generated OpenAPI example from moving on their own.
-fn rendition_formats(file: &FileConfig) -> Result<Vec<RenditionFormat>, String> {
+fn rendition_formats(
+    file: &FileConfig,
+    managed: &SettingsFile,
+) -> Result<Vec<RenditionFormat>, String> {
     let default = RenditionFormat::ALL
         .iter()
         .map(|format| format.key().to_owned())
         .collect();
-    let values = setting(
+    let values = setting_with(
         &file.rendition_formats,
+        &managed.rendition_formats,
         "ATLAS_RENDITION_FORMATS",
         default,
         |value| {
@@ -398,10 +618,13 @@ fn parse_usize(value: &str) -> Result<usize, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, MutexGuard, OnceLock};
+    use std::sync::OnceLock;
 
     use super::Config;
-    use crate::model::RenditionFormat;
+    use crate::{
+        model::RenditionFormat,
+        test_env::{lock as env_lock, remove_var, set_var},
+    };
 
     /// A local `.env` file supplies values, but never overrules the
     /// environment: an operator who exports a variable means it.
@@ -469,24 +692,6 @@ mod tests {
         remove_var("ATLAS_ENV_FILE");
     }
 
-    fn env_lock() -> MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// SAFETY: every test that mutates the process environment holds `env_lock`,
-    /// so no other thread can read or write these variables concurrently.
-    fn set_var(name: &str, value: &str) {
-        unsafe { std::env::set_var(name, value) };
-    }
-
-    /// SAFETY: see [`set_var`].
-    fn remove_var(name: &str) {
-        unsafe { std::env::remove_var(name) };
-    }
-
     /// Environment variables are process-global, so tests that set them must
     /// not run concurrently.
     fn write_config(directory: &std::path::Path, contents: &str) -> std::path::PathBuf {
@@ -520,6 +725,17 @@ mod tests {
             remove_var(name);
         }
         remove_var("ATLAS_CONFIG");
+        // Point every test at a private data directory so a developer's real
+        // `data/settings.toml` cannot leak into the assertions.
+        set_var("ATLAS_DATA_DIR", &isolated_data_dir().display().to_string());
+    }
+
+    fn isolated_data_dir() -> std::path::PathBuf {
+        static DIRECTORY: OnceLock<tempfile::TempDir> = OnceLock::new();
+        DIRECTORY
+            .get_or_init(|| tempfile::tempdir().unwrap())
+            .path()
+            .to_path_buf()
     }
 
     #[test]
@@ -658,6 +874,7 @@ mod tests {
     fn data_dir_comes_from_environment_or_file() {
         let _guard = env_lock();
         base_env();
+        remove_var("ATLAS_DATA_DIR");
         assert_eq!(
             Config::from_env().unwrap().data_dir,
             std::path::PathBuf::from("./data")
@@ -751,6 +968,56 @@ mod tests {
             Config::from_env().is_err(),
             "an explicitly empty list must not mean 'all'"
         );
+    }
+
+    #[test]
+    fn managed_settings_override_the_file_and_environment_wins() {
+        let _guard = env_lock();
+        base_env();
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("data");
+        std::fs::create_dir(&data_dir).unwrap();
+        std::fs::write(
+            super::SettingsFile::path(&data_dir),
+            "variant_widths = [200]\nrendition_formats = [\"webp\"]\n",
+        )
+        .unwrap();
+        set_var("ATLAS_DATA_DIR", &data_dir.display().to_string());
+
+        let config = Config::from_env().unwrap();
+        assert_eq!(config.variant_widths, vec![200]);
+        assert_eq!(config.rendition_formats, vec![RenditionFormat::Webp]);
+
+        set_var("ATLAS_VARIANT_WIDTHS", "800");
+        set_var("ATLAS_RENDITION_FORMATS", "png");
+        let config = Config::from_env().unwrap();
+        assert_eq!(
+            config.variant_widths,
+            vec![800],
+            "the environment beats the managed file"
+        );
+        assert_eq!(config.rendition_formats, vec![RenditionFormat::Png]);
+    }
+
+    #[test]
+    fn a_managed_setting_outside_the_api_schema_is_rejected() {
+        let _guard = env_lock();
+        base_env();
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("data");
+        std::fs::create_dir(&data_dir).unwrap();
+        set_var("ATLAS_DATA_DIR", &data_dir.display().to_string());
+        let path = super::SettingsFile::path(&data_dir);
+
+        std::fs::write(&path, "listen_addr = \"0.0.0.0:9000\"\n").unwrap();
+        let error = Config::from_env().unwrap_err();
+        assert!(
+            error.contains("settings file"),
+            "a startup-only field must not be accepted in the managed file: {error}"
+        );
+
+        std::fs::write(&path, "variant_widths = [0]\n").unwrap();
+        assert!(Config::from_env().is_err());
     }
 
     #[test]

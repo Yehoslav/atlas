@@ -1014,7 +1014,7 @@ mod tests {
         let state = AppState::new(test_config(directory.path().join("atlas")))
             .await
             .unwrap();
-        let root = state.config.data_dir.join("staging/restores");
+        let root = state.config().data_dir.join("staging/restores");
         let old = root.join("aaaaaaaaaaaaaaaa");
         let fresh = root.join("bbbbbbbbbbbbbbbb");
         std::fs::create_dir_all(&old).unwrap();

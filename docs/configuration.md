@@ -6,12 +6,13 @@ deployed instance, see [`deployment.md`](deployment.md).
 
 ## Configuration
 
-Atlas reads its settings from four places. In increasing order of precedence:
+Atlas reads its settings from five places. In increasing order of precedence:
 
 1. built-in defaults
 2. an optional TOML file, named by `ATLAS_CONFIG`
-3. a local `.env` file
-4. environment variables
+3. the API-managed `settings.toml` inside the data directory
+4. a local `.env` file
+5. environment variables
 
 A `.env` file is a convenience for development: copy `.env.example` to
 `.env` and the settings stop having to be exported by hand. Its values only
@@ -25,6 +26,19 @@ and share across sites. Secrets belong in the environment or in a `.env`
 file, both of which are gitignored — never in the TOML, which is why
 `ATLAS_API_TOKEN` is not a file setting and a config file that tries to set it
 will be refused.
+
+`PATCH /api/v1/settings` manages the mutable subset of that shape without
+touching the operator's file. It writes the private, atomically replaced
+`settings.toml` under the data directory and applies the result immediately;
+the file is loaded on the next start as well. `GET /api/v1/settings` reports
+the effective values, the fields the API owns, and any field the environment
+overrides. A PATCH naming an environment-overridden field is refused with
+`409 environment_override`, because the environment would keep winning.
+`DELETE /api/v1/settings` removes the managed layer and returns to the operator
+file and environment.
+`listen_addr`, `data_dir`, `id_length`, `magick_bin`, the API token, and the
+configuration paths remain startup-only and are not accepted by the managed
+file.
 
 ```toml
 # atlas.toml

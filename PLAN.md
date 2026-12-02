@@ -299,6 +299,13 @@ deliberately excluded from the file schema so a committed config can never
 carry a secret — unknown keys are rejected outright, which also surfaces typos.
 The rendition widths and formats are deployment shape: a site that only serves
 WebP configures that in the file, and the instance reports what it generates.
+A private `settings.toml` in the data directory is a managed layer between the
+operator file and the environment. `GET`/`PATCH /api/v1/settings` expose the
+mutable subset, write that file atomically, and apply the result immediately;
+the operator's `atlas.toml` is never rewritten. Environment variables still
+win, and a PATCH naming an overridden field is refused rather than silently
+ignored. `listen_addr`, `data_dir`, `id_length`, `magick_bin`, secrets, and
+configuration paths stay startup-only.
 
 ## Implemented prototype API
 
@@ -344,7 +351,12 @@ collections.
 - `GET /api/v1/formats` — authenticated accepted media types per collection,
   the `mime` groups they answer to, and whether renditions are generated.
   One media type per format in `formats`, every accepted spelling in
-  `media_types`.
+  `media_types`; the list does not depend on the configured rendition formats.
+- `GET /api/v1/settings` / `PATCH /api/v1/settings` — authenticated live
+  settings and partial updates. The managed file is private, atomically
+  replaced, loaded at startup, and applied in the running process; environment
+  overrides are reported and cannot be patched through the API. `DELETE`
+  removes the managed layer after revalidating the operator configuration.
 - `POST /api/v1/assets/state` — authenticated batch state for up to 500 ids the
   caller supplies, across collections. Not a listing, and Atlas learns nothing
   from the ids.
@@ -582,9 +594,12 @@ do with media, and only a consumer with its own content database can answer.
 - Public resolution rejects non-base36 or wrong-length IDs with `404` and cannot
   traverse outside the media root; validators and byte ranges refer to the
   selected stored representation.
-- Config precedence is defaults < TOML file < environment; a config file
-  containing a secret-like key is rejected; the API token is never read from a
-  file.
+- Config precedence is defaults < TOML file < managed settings < environment; a
+  config file containing a secret-like key is rejected; the API token is never
+  read from a file.
+- Live settings updates validate and verify the image processor before any
+  swap, persist atomically, refuse fields an environment variable overrides,
+  and leave the running configuration unchanged when validation fails.
 - Deleting stops public delivery before the files move; a trashed asset serves
   the placeholder; restore returns the bytes to the same URLs; purge keeps a
   tombstone and skips pinned assets.
