@@ -240,21 +240,9 @@ impl SourceFormat {
     pub fn is_video(self) -> bool {
         matches!(self, Self::Mp4 | Self::Webm)
     }
-
-    pub fn fallback(self, opaque: bool) -> RenditionFormat {
-        match self {
-            Self::Jpeg => RenditionFormat::Jpeg,
-            Self::Png => RenditionFormat::Png,
-            // Everything else that can carry alpha needs a fallback that does
-            // too; an opaque source is better served by JPEG's ubiquity.
-            Self::Webp | Self::Avif | Self::Jxl | Self::Heic if opaque => RenditionFormat::Jpeg,
-            Self::Webp | Self::Avif | Self::Jxl | Self::Heic => RenditionFormat::Png,
-            Self::Pdf | Self::Doc | Self::Docx | Self::Mp4 | Self::Webm => RenditionFormat::Png,
-        }
-    }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RenditionFormat {
     Jpeg,
@@ -265,12 +253,35 @@ pub enum RenditionFormat {
 }
 
 impl RenditionFormat {
-    /// Every rendition format Atlas can write.
+    /// Every rendition format Atlas can write, and the default set an instance
+    /// generates.
     ///
-    /// Both fallbacks are listed because the fallback depends on the source:
-    /// an opaque photo gets JPEG, one with alpha gets PNG.
+    /// A deployment may configure a subset. A transparent source is written
+    /// only in the alpha-capable members, so JPEG is absent for that source.
     pub const ALL: [RenditionFormat; 5] =
         [Self::Jpeg, Self::Png, Self::Webp, Self::Avif, Self::Jxl];
+
+    /// Whether the format can store transparency.
+    ///
+    /// JPEG is the only rendition format that cannot. A transparent source
+    /// therefore has to be written in one of the others; generating a JPEG
+    /// would silently flatten it onto a colour.
+    pub fn supports_alpha(self) -> bool {
+        !matches!(self, Self::Jpeg)
+    }
+
+    /// The configured formats in the order their encoders are invoked.
+    ///
+    /// JPEG XL comes first because ImageMagick's JXL coder must not see a
+    /// quality left over from a later write. A transparent source is written
+    /// only in the formats that can carry alpha; an empty result means the
+    /// configured set cannot represent the source at all.
+    pub fn generation_order(configured: &[Self], opaque: bool) -> Vec<Self> {
+        [Self::Jxl, Self::Webp, Self::Avif, Self::Jpeg, Self::Png]
+            .into_iter()
+            .filter(|format| configured.contains(format) && (opaque || format.supports_alpha()))
+            .collect()
+    }
 
     pub fn key(self) -> &'static str {
         match self {

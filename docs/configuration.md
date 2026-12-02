@@ -33,6 +33,7 @@ data_dir = "/var/lib/atlas"
 
 id_length = 18
 variant_widths = [320, 640, 960, 1280]
+rendition_formats = ["jpeg", "png", "webp", "avif", "jxl"]
 
 max_image_bytes = 20971520
 max_document_bytes = 52428800
@@ -72,6 +73,7 @@ Environment variables override the file, which is useful for per-host values:
 | `ATLAS_MAX_IMAGE_PIXELS` | 40,000,000 | Decoded image pixel limit |
 | `ATLAS_MAX_IMAGE_DIMENSION` | 12,000 | Maximum image width or height |
 | `ATLAS_VARIANT_WIDTHS` | `320,640,960,1280` | Fixed maximum-width profiles |
+| `ATLAS_RENDITION_FORMATS` | `jpeg,png,webp,avif,jxl` | Subset of `jpeg`, `png`, `webp`, `avif`, `jxl` to generate; an empty list is an error |
 | `ATLAS_MAGICK_BIN` | `magick` | ImageMagick executable |
 | `ATLAS_MAGICK_TIMEOUT_SECS` | 45 | Per ImageMagick invocation limit |
 | `ATLAS_IMAGE_PROCESSING_TIMEOUT_SECS` | 120 | Total processing limit per image |
@@ -96,6 +98,20 @@ Atlas applies any pending schema migrations, runs `PRAGMA integrity_check` and
 `PRAGMA foreign_key_check` (refusing to start if either reports a problem),
 removes incomplete staging data, and returns any interrupted delete or restore
 to the state its row records.
+
+`ATLAS_RENDITION_FORMATS` selects the formats each upload and re-render
+generates. The default is every format Atlas can write, so an existing
+deployment is unchanged. Names are case-insensitive and duplicates collapse.
+An empty list or an unknown name is a startup error. Startup also refuses a
+configured format its ImageMagick cannot write, but it only requires *read*
+support for the other accepted image upload formats: a WebP-only instance may
+accept a JPEG XL or HEIC source without having their writers. A transparent
+upload cannot be written as JPEG, so the configured set must include at least
+one of `png`, `webp`, `avif` or `jxl`; a JPEG-only instance refuses a
+transparent source with a clear error rather than flattening it. Narrowing the
+set does not delete existing renditions: `POST /api/v1/images/{id}/renditions`
+adds the configured formats an asset is missing, and a re-render writes the
+configured set as a new generation.
 
 Schema changes live in `migrations/` and run through `sqlx::migrate!`. See
 [`migrations/README.md`](../migrations/README.md) for the SQLite `ALTER TABLE`

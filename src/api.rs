@@ -148,7 +148,9 @@ pub(super) async fn ready(State(state): State<AppState>) -> Response {
                 version: env!("CARGO_PKG_VERSION"),
                 api: API_COMPATIBILITY,
                 rendition_widths: state.config.variant_widths.clone(),
-                formats: RenditionFormat::ALL
+                formats: state
+                    .config
+                    .rendition_formats
                     .iter()
                     .map(|format| format.key())
                     .collect(),
@@ -203,9 +205,10 @@ pub(super) struct ReadyResponse {
     api: u32,
     /// The widths this instance generates renditions at.
     rendition_widths: Vec<u32>,
-    /// Every rendition format the instance can write. Both fallbacks are
-    /// listed because the fallback depends on the source: JPEG for an opaque
-    /// photo, PNG for one with alpha. A set, not a list: no order is promised.
+    /// The rendition formats this instance generates. A set, not a list: no
+    /// order is promised. An opaque source is written in all of them; a
+    /// transparent one only in those that can carry alpha, so JPEG is absent
+    /// when the source needs transparency.
     formats: Vec<&'static str>,
     /// False when the volume cannot be read, or when uploads and re-renders
     /// would be refused by the free-space floor.
@@ -984,6 +987,7 @@ async fn convert_original(
                 source_format,
                 dimensions,
                 &state.config.variant_widths,
+                &state.config.rendition_formats,
                 staging_dir,
             )
             .await?;
@@ -2168,8 +2172,7 @@ pub(super) struct ActionsResponse {
     responses((status = 200, description = "The srcset for the requested widths.", body = SrcsetResponse),
         (status = 400, description = "Invalid widths.", body = ErrorResponse),
         (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
-        (status = 404, description = "No such image.", body = ErrorResponse),
-        (status = 406, description = "No stored format matches the request.", body = ErrorResponse))
+        (status = 404, description = "No such image.", body = ErrorResponse))
 )]
 pub(super) async fn get_srcset(
     State(state): State<AppState>,
@@ -2368,12 +2371,12 @@ pub(super) struct SrcsetEntryResponse {
 
 /// Generate the renditions an asset is missing.
 ///
-/// The widths an asset has are fixed when it is uploaded, and a deployment
-/// that configures the wrong widths leaves every asset unable to answer the
-/// widths its site needs. Nothing about that is recoverable from the outside:
-/// uploads are content-addressed, so the same bytes return the same asset,
-/// and uploading again under a new id leaves every reference the consumer
-/// holds pointing at a tombstone.
+/// The widths and formats an asset has are fixed when it is uploaded, and a
+/// deployment that configures the wrong widths or a new format leaves every
+/// asset unable to answer what its site needs. Nothing about that is
+/// recoverable from the outside: uploads are content-addressed, so the same
+/// bytes return the same asset, and uploading again under a new id leaves
+/// every reference the consumer holds pointing at a tombstone.
 ///
 /// This is the repair. The original bytes do not change, so the asset id does
 /// not have to change either, and a consumer's references keep working.
@@ -2381,9 +2384,9 @@ pub(super) struct SrcsetEntryResponse {
 /// What it does *not* do is replace a rendition that is already there. A
 /// public URL that changes its bytes is a lie to every cache that holds it,
 /// and the pages that reference it would keep the old copy for as long as
-/// their cache policy says. So the widths that exist are left exactly as
-/// they are, and only the missing ones are generated — which is what the
-/// mistake this repairs needs.
+/// their cache policy says. So the representations that exist are left exactly
+/// as they are, and only the missing widths and formats are generated — which
+/// is what the mistake this repairs needs.
 #[utoipa::path(
     post,
     path = "/api/v1/images/{id}/renditions",
@@ -2459,37 +2462,58 @@ pub(super) async fn refresh_renditions(
         }
     };
 
-    // A configured profile is metadata, even when a small image means that
-    // several profiles all resolve to the same actual width. Add rows for
-    // every profile. Existing actual widths reuse their existing files;
-    // only wholly new actual widths go through ImageMagick.
+    // A configured profile or format is metadata, even when a small image
+    // means that several profiles all resolve to the same actual width. Add
+    // rows for every configured profile and format. Existing actual
+    // representations reuse their existing files; only a representation that
+    // is genuinely absent goes through ImageMagick.
     let wanted = implied_widths(&state.config.variant_widths, dimensions.width);
-    let present_profiles: Vec<u32> = asset
+    let generation_formats =
+        RenditionFormat::generation_order(&state.config.rendition_formats, dimensions.opaque);
+    if generation_formats.is_empty() {
+        let _ = fs::remove_dir_all(&staging).await;
+        return Err(map_media_error(MediaError::Invalid(
+            "The image has transparency, and the configured rendition formats cannot \
+             store it. Configure png, webp, avif or jxl."
+                .to_owned(),
+        )));
+    }
+    let present: HashSet<(u32, RenditionFormat)> = asset
         .renditions
         .iter()
-        .map(|rendition| rendition.max_width)
+        .map(|rendition| (rendition.width, rendition.format))
         .collect();
-    let missing: Vec<(u32, u32)> = wanted
-        .into_iter()
-        .filter(|(profile, _)| !present_profiles.contains(profile))
-        .collect();
+    let mut missing: Vec<(u32, u32, Vec<RenditionFormat>)> = Vec::new();
+    let mut to_generate: Vec<u32> = Vec::new();
+    for (profile, actual) in wanted {
+        let present_formats: HashSet<RenditionFormat> = asset
+            .renditions
+            .iter()
+            .filter(|rendition| rendition.max_width == profile)
+            .map(|rendition| rendition.format)
+            .collect();
+        let needed: Vec<RenditionFormat> = generation_formats
+            .iter()
+            .copied()
+            .filter(|format| !present_formats.contains(format))
+            .collect();
+        if needed.is_empty() {
+            continue;
+        }
+        // One conversion writes every format at an actual width. It is only
+        // needed when a format that must be added is absent there too; a
+        // format already stored under another profile can be aliased.
+        if needed
+            .iter()
+            .any(|format| !present.contains(&(actual, *format)))
+            && !to_generate.contains(&actual)
+        {
+            to_generate.push(actual);
+        }
+        missing.push((profile, actual, needed));
+    }
 
     if !missing.is_empty() {
-        let mut to_generate: Vec<u32> = Vec::new();
-        for (_, actual) in &missing {
-            let already_stored = asset
-                .renditions
-                .iter()
-                .any(|rendition| rendition.width == *actual);
-            if !already_stored
-                && !to_generate
-                    .iter()
-                    .any(|profile| (*profile).min(dimensions.width) == *actual)
-            {
-                to_generate.push(missing.iter().find(|(_, width)| width == actual).unwrap().0);
-            }
-        }
-
         let generated = if to_generate.is_empty() {
             Vec::new()
         } else {
@@ -2500,6 +2524,7 @@ pub(super) async fn refresh_renditions(
                     source_format,
                     dimensions,
                     &to_generate,
+                    &state.config.rendition_formats,
                     &staging,
                 ),
             )
@@ -2529,21 +2554,35 @@ pub(super) async fn refresh_renditions(
         }
 
         let mut additions = Vec::new();
-        for (profile, actual) in &missing {
-            let generated_records: Vec<&RenditionRecord> = generated
-                .iter()
-                .filter(|record| record.width == *actual)
-                .collect();
-            let source_records: Vec<&RenditionRecord> = if !generated_records.is_empty() {
-                generated_records
-            } else {
-                asset
-                    .renditions
-                    .iter()
-                    .filter(|record| record.width == *actual)
-                    .collect()
-            };
-            for source in source_records {
+        for (profile, actual, needed) in &missing {
+            for format in needed {
+                // A representation that already exists keeps its recorded
+                // file and hashes; only a newly generated one is described by
+                // the fresh output. The two can share a file name, so mixing
+                // their metadata would describe bytes that are not on disk.
+                let source = if present.contains(&(*actual, *format)) {
+                    asset
+                        .renditions
+                        .iter()
+                        .find(|record| record.width == *actual && record.format == *format)
+                } else {
+                    generated
+                        .iter()
+                        .find(|record| record.width == *actual && record.format == *format)
+                        .or_else(|| {
+                            asset
+                                .renditions
+                                .iter()
+                                .find(|record| record.width == *actual && record.format == *format)
+                        })
+                };
+                let Some(source) = source else {
+                    let _ = fs::remove_dir_all(&staging).await;
+                    return Err(ApiError::internal(format!(
+                        "generation did not produce the {} rendition at width {actual}",
+                        format.key()
+                    )));
+                };
                 let mut alias = source.clone();
                 alias.max_width = *profile;
                 additions.push(alias);
@@ -2552,13 +2591,15 @@ pub(super) async fn refresh_renditions(
 
         // The files are moved into the asset directory before the rows that
         // name them are written, so a crash in between leaves files nobody
-        // points at rather than rows whose files are not there. The names
-        // are after actual widths the asset does not have yet, so nothing is
-        // overwritten. Existing actual widths are aliases to their current
-        // file names, not regenerated output.
+        // points at rather than rows whose files are not there. A format that
+        // already exists at this width is not promoted: its generation's
+        // bytes must not change under a URL that was handed out.
         let asset_dir = state.asset_dir(&id);
         let mut promoted = Vec::with_capacity(generated.len());
         for rendition in &generated {
+            if present.contains(&(rendition.width, rendition.format)) {
+                continue;
+            }
             let from = staging.join(&rendition.file_name);
             let to = asset_dir.join(&rendition.file_name);
             if let Err(error) = fs::rename(&from, &to).await {
@@ -2582,7 +2623,7 @@ pub(super) async fn refresh_renditions(
         }
     }
 
-    let mut added: Vec<u32> = missing.iter().map(|(profile, _)| *profile).collect();
+    let mut added: Vec<u32> = missing.iter().map(|(profile, _, _)| *profile).collect();
     added.sort_unstable();
     added.dedup();
 
@@ -2760,7 +2801,14 @@ async fn re_encode_staged(
                 .await?;
             let generated = state
                 .image_processor
-                .generate(&original, source_format, dimensions, &profiles, staging)
+                .generate(
+                    &original,
+                    source_format,
+                    dimensions,
+                    &profiles,
+                    &state.config.rendition_formats,
+                    staging,
+                )
                 .await?;
             Ok::<_, MediaError>((dimensions, generated))
         })
@@ -4208,7 +4256,8 @@ pub(super) struct RenditionRefreshResponse {
     generation: u32,
     /// The widths the instance generates.
     widths: Vec<u32>,
-    /// The widths this call added. Empty when the asset already had them all.
+    /// The profiles this call added at least one rendition for. Empty when
+    /// the asset already had every configured width and format.
     added: Vec<u32>,
     /// The asset's renditions, as they are now.
     renditions: Vec<RenditionResponse>,
@@ -4340,8 +4389,7 @@ pub(super) async fn get_original(
     security(()),
     params(("id" = String, Path), ("rendition" = String, Path, description = "The rendition name, e.g. w320."), RenditionQuery),
     responses((status = 200, description = "The selected representation.", content_type = "application/octet-stream"),
-        (status = 404, description = "No such asset or rendition.", body = ErrorResponse),
-        (status = 406, description = "No stored format matches the request.", body = ErrorResponse))
+        (status = 404, description = "No such asset or rendition.", body = ErrorResponse))
 )]
 pub(super) async fn get_rendition(
     State(state): State<AppState>,
@@ -4527,7 +4575,8 @@ fn resolve_rendition<'a>(
             .copied()
             .find(|rendition| rendition.format == format)
             .ok_or_else(|| ApiError::format_not_found(format, &group))?,
-        None => select_format(headers, &group).ok_or_else(ApiError::not_acceptable)?,
+        None => select_format(headers, &group, &state.config.rendition_formats)
+            .ok_or_else(ApiError::not_acceptable)?,
     };
     let path = state.asset_dir(id).join(&selected.file_name);
     let settled = is_settled(max_width, selected.width, is_exact, source_width);
@@ -4650,38 +4699,51 @@ fn map_media_error(error: MediaError) -> ApiError {
     }
 }
 
+/// Choose the stored representation for an `Accept` header.
+///
+/// A format the caller names outright wins by quality. A wildcard, a missing
+/// header, or a header naming only formats this instance does not generate
+/// uses the conventional fallback, so a narrow configuration never answers a
+/// rendition request with "no acceptable format".
 fn select_format<'a>(
     headers: &HeaderMap,
     choices: &[&'a RenditionRecord],
+    configured: &[RenditionFormat],
 ) -> Option<&'a RenditionRecord> {
+    // A stored format that is no longer configured is still served: a
+    // configuration change does not invalidate an existing URL. Negotiation
+    // prefers the configured set, and only falls back to the whole set when
+    // an old asset has nothing from it at this width.
+    let configured_choices: Vec<&RenditionRecord> = choices
+        .iter()
+        .copied()
+        .filter(|choice| configured.contains(&choice.format))
+        .collect();
+    let candidates: &[&RenditionRecord] = if configured_choices.is_empty() {
+        choices
+    } else {
+        &configured_choices
+    };
+    let fallback = fallback_choice(candidates, configured);
     let accept = headers.get(ACCEPT).and_then(|value| value.to_str().ok());
     let Some(accept) = accept else {
-        return choices
-            .iter()
-            .copied()
-            .find(|choice| is_fallback(choice.format));
+        return fallback;
     };
 
-    let preferred = [
-        RenditionFormat::Jxl,
-        RenditionFormat::Avif,
-        RenditionFormat::Webp,
-    ];
+    // Honour a format the caller names outright, by quality. A wildcard does
+    // not pick between encodings; it says only that some image is acceptable,
+    // and then the conventional fallback is the useful answer.
     let mut selected: Option<(f32, usize, &RenditionRecord)> = None;
-    for (rank, format) in preferred.into_iter().enumerate() {
-        let Some(choice) = choices
-            .iter()
-            .copied()
-            .find(|choice| choice.format == format)
+    for choice in candidates {
+        let Some(quality) =
+            accepted_quality(accept, choice.format.mime_type()).filter(|quality| *quality > 0.0)
         else {
             continue;
         };
-        if let Some(quality) = accepted_quality(accept, format.mime_type())
-            && quality > 0.0
-            && selected.is_none_or(|(best_quality, best_rank, _)| {
-                quality > best_quality || (quality == best_quality && rank < best_rank)
-            })
-        {
+        let rank = negotiation_rank(choice.format);
+        if selected.is_none_or(|(best_quality, best_rank, _)| {
+            quality > best_quality || (quality == best_quality && rank < best_rank)
+        }) {
             selected = Some((quality, rank, choice));
         }
     }
@@ -4689,11 +4751,59 @@ fn select_format<'a>(
         return Some(choice);
     }
 
-    choices.iter().copied().find(|choice| {
-        is_fallback(choice.format)
-            && accepted_quality_with_wildcards(accept, choice.format.mime_type())
-                .is_some_and(|quality| quality > 0.0)
-    })
+    let wildcard_accepts = candidates.iter().any(|choice| {
+        accepted_quality_with_wildcards(accept, choice.format.mime_type())
+            .is_some_and(|quality| quality > 0.0)
+    });
+    if wildcard_accepts {
+        return fallback;
+    }
+
+    // The header named only formats this instance does not have. Serving a
+    // configured one is better than answering "no acceptable format" on an
+    // instance whose configuration makes a fallback impossible.
+    fallback
+}
+
+/// The conventional answer when the caller does not name a format.
+///
+/// JPEG then PNG, because those are the formats every client can be assumed
+/// to display; otherwise the first configured format that exists here. This
+/// is what makes a WebP-only instance answer `Accept: */*` instead of 406.
+fn fallback_choice<'a>(
+    candidates: &[&'a RenditionRecord],
+    configured: &[RenditionFormat],
+) -> Option<&'a RenditionRecord> {
+    candidates
+        .iter()
+        .copied()
+        .find(|choice| choice.format == RenditionFormat::Jpeg)
+        .or_else(|| {
+            candidates
+                .iter()
+                .copied()
+                .find(|choice| choice.format == RenditionFormat::Png)
+        })
+        .or_else(|| {
+            configured.iter().find_map(|format| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|choice| choice.format == *format)
+            })
+        })
+        .or_else(|| candidates.first().copied())
+}
+
+/// Which modern format wins a tie in `Accept` quality.
+fn negotiation_rank(format: RenditionFormat) -> usize {
+    match format {
+        RenditionFormat::Jxl => 0,
+        RenditionFormat::Avif => 1,
+        RenditionFormat::Webp => 2,
+        RenditionFormat::Jpeg => 3,
+        RenditionFormat::Png => 4,
+    }
 }
 
 fn accepted_quality(accept: &str, mime_type: &str) -> Option<f32> {
@@ -4747,10 +4857,6 @@ fn parse_quality<'a>(parameters: impl Iterator<Item = &'a str>) -> f32 {
         }
     }
     1.0
-}
-
-fn is_fallback(format: RenditionFormat) -> bool {
-    matches!(format, RenditionFormat::Jpeg | RenditionFormat::Png)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5022,7 +5128,9 @@ mod tests {
             HeaderValue::from_static("image/avif, image/webp;q=0.8, image/jpeg;q=0.7"),
         );
         assert_eq!(
-            select_format(&headers, &choices).unwrap().format,
+            select_format(&headers, &choices, &RenditionFormat::ALL)
+                .unwrap()
+                .format,
             RenditionFormat::Avif
         );
 
@@ -5031,19 +5139,102 @@ mod tests {
             HeaderValue::from_static("image/jxl;q=0.5, image/avif;q=0.9, image/webp;q=0"),
         );
         assert_eq!(
-            select_format(&headers, &choices).unwrap().format,
+            select_format(&headers, &choices, &RenditionFormat::ALL)
+                .unwrap()
+                .format,
             RenditionFormat::Avif
         );
 
         headers.insert(ACCEPT, HeaderValue::from_static("image/jpeg"));
         assert_eq!(
-            select_format(&headers, &choices).unwrap().format,
+            select_format(&headers, &choices, &RenditionFormat::ALL)
+                .unwrap()
+                .format,
             RenditionFormat::Jpeg
         );
 
         headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
         assert_eq!(
-            select_format(&headers, &choices).unwrap().format,
+            select_format(&headers, &choices, &RenditionFormat::ALL)
+                .unwrap()
+                .format,
+            RenditionFormat::Jpeg
+        );
+    }
+
+    #[test]
+    fn format_negotiation_never_reaches_no_acceptable_format() {
+        let choices = [
+            rendition(RenditionFormat::Webp),
+            rendition(RenditionFormat::Avif),
+        ];
+        let choices: Vec<_> = choices.iter().collect();
+        let configured = [RenditionFormat::Webp];
+
+        for accept in [
+            None,
+            Some("image/avif"),
+            Some("image/jpeg"),
+            Some("image/*"),
+            Some("*/*"),
+            Some("image/webp;q=0"),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(accept) = accept {
+                headers.insert(ACCEPT, HeaderValue::from_static(accept));
+            }
+            assert_eq!(
+                select_format(&headers, &choices, &configured)
+                    .unwrap_or_else(|| panic!("{accept:?} selected nothing"))
+                    .format,
+                RenditionFormat::Webp,
+                "{accept:?} should fall back to the configured format"
+            );
+        }
+    }
+
+    #[test]
+    fn format_negotiation_honours_a_named_format_and_falls_back_to_conventional() {
+        let choices = [
+            rendition(RenditionFormat::Jxl),
+            rendition(RenditionFormat::Webp),
+            rendition(RenditionFormat::Png),
+        ];
+        let choices: Vec<_> = choices.iter().collect();
+        let configured = [
+            RenditionFormat::Png,
+            RenditionFormat::Webp,
+            RenditionFormat::Jxl,
+        ];
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("image/png;q=0.9, image/webp;q=0.8"),
+        );
+        assert_eq!(
+            select_format(&headers, &choices, &configured)
+                .unwrap()
+                .format,
+            RenditionFormat::Png
+        );
+
+        // The header names only an unconfigured format, so the fallback rule
+        // picks PNG ahead of the first configured format (WebP).
+        headers.insert(ACCEPT, HeaderValue::from_static("image/avif"));
+        assert_eq!(
+            select_format(&headers, &choices, &configured)
+                .unwrap()
+                .format,
+            RenditionFormat::Png
+        );
+
+        // A stored format that is no longer configured is still servable.
+        let old = [rendition(RenditionFormat::Jpeg)];
+        let old: Vec<_> = old.iter().collect();
+        headers.insert(ACCEPT, HeaderValue::from_static("image/jpeg"));
+        assert_eq!(
+            select_format(&headers, &old, &configured).unwrap().format,
             RenditionFormat::Jpeg
         );
     }
@@ -5096,6 +5287,7 @@ mod tests {
             max_image_pixels: 40_000_000,
             max_image_dimension: 12_000,
             variant_widths: vec![320, 640],
+            rendition_formats: RenditionFormat::ALL.to_vec(),
             magick_bin: "magick".to_owned(),
             magick_timeout: Duration::from_secs(45),
             image_processing_timeout: Duration::from_secs(120),
@@ -5954,6 +6146,7 @@ mod tests {
     async fn a_photo_smaller_than_every_profile_still_answers_each_one() {
         let directory = tempfile::tempdir().unwrap();
         let image = write_test_image(&directory.path().join("small.png"), "200x150");
+        let original = image.clone();
         let data_dir = directory.path().join("atlas");
 
         let mut config = test_config(data_dir.clone());
@@ -6016,10 +6209,7 @@ mod tests {
         let (status, headers, body) = fetch(&router, &format!("/media/{id}/original")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers["content-type"], "image/png");
-        assert!(
-            body.len() > expected,
-            "the original is larger than its rendition"
-        );
+        assert_eq!(body, original, "the original bytes are stored unchanged");
     }
 
     /// Every rendition entry reports the size of the file that actually backs
@@ -6233,8 +6423,8 @@ mod tests {
         let stored = std::fs::read_dir(data_dir.join("assets").join(&id))
             .unwrap()
             .count();
-        // The test configuration generates two widths: original plus 2x4 formats.
-        assert_eq!(stored, 9, "the original plus four formats at two widths");
+        // The test configuration generates two widths: original plus 2x5 formats.
+        assert_eq!(stored, 11, "the original plus five formats at two widths");
 
         let (status, body) = send(&router, upload_request("image/png", image)).await;
         assert_eq!(status, StatusCode::OK);
@@ -7623,6 +7813,45 @@ mod tests {
         assert!(body["free_bytes"].is_u64());
     }
 
+    #[tokio::test]
+    async fn readyz_reports_the_formats_this_instance_generates() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = test_config(directory.path().join("atlas"));
+        config.rendition_formats = vec![RenditionFormat::Webp];
+        let router = app(AppState::new(config).await.unwrap());
+
+        let (status, body) = send(
+            &router,
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["formats"],
+            json!(["webp"]),
+            "readiness names what is generated, not every format the build could write"
+        );
+
+        let (status, document) = send(
+            &router,
+            Request::builder()
+                .uri("/api/v1/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            document["paths"]["/readyz"]["get"]["responses"]["200"]["content"]["application/json"]
+                ["example"]["formats"],
+            json!(["webp"]),
+            "the live OpenAPI example carries this instance's formats"
+        );
+    }
+
     /// An unreadable volume is never writable, even when the floor is disabled
     /// and `0 >= 0` would otherwise say yes.
     #[test]
@@ -8260,6 +8489,72 @@ mod tests {
         assert_eq!(value["id"], id.as_str());
     }
 
+    /// A format added to the configuration is generated for existing assets,
+    /// and a representation that already exists keeps its bytes.
+    #[tokio::test]
+    async fn a_configured_format_can_be_added_without_rewriting_the_others() {
+        let directory = tempfile::tempdir().unwrap();
+        let image = write_test_image(&directory.path().join("source.png"), "800x600");
+        let data_dir = directory.path().join("atlas");
+
+        let mut config = test_config(data_dir.clone());
+        config.variant_widths = vec![400];
+        config.rendition_formats = vec![RenditionFormat::Png, RenditionFormat::Webp];
+        let router = app(AppState::new(config).await.unwrap());
+
+        let (status, value) = send(&router, upload_request("image/png", image)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = value["id"].as_str().unwrap().to_owned();
+
+        let (status, headers, before) =
+            fetch(&router, &format!("/media/{id}/w400?format=webp")).await;
+        assert_eq!(status, StatusCode::OK);
+        let etag = headers["etag"].clone();
+
+        // The operator adds AVIF and restarts. Regenerating the asset adds the
+        // missing representation without replacing WebP's bytes.
+        let mut config = test_config(data_dir);
+        config.variant_widths = vec![400];
+        config.rendition_formats = vec![
+            RenditionFormat::Png,
+            RenditionFormat::Webp,
+            RenditionFormat::Avif,
+        ];
+        let router = app(AppState::new(config).await.unwrap());
+
+        let (status, refreshed) = send(
+            &router,
+            authorized("POST", &format!("/api/v1/images/{id}/renditions")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            refreshed["added"],
+            json!([400]),
+            "the profile gained the new representation"
+        );
+        let formats: Vec<&str> = refreshed["renditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|entry| entry["formats"].as_array().unwrap())
+            .map(|format| format.as_str().unwrap())
+            .collect();
+        assert!(formats.contains(&"png"), "{formats:?}");
+        assert!(formats.contains(&"webp"), "{formats:?}");
+        assert!(formats.contains(&"avif"), "{formats:?}");
+
+        let (status, headers, after) =
+            fetch(&router, &format!("/media/{id}/w400?format=webp")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["etag"], etag, "WebP keeps its cached bytes");
+        assert_eq!(after, before, "WebP keeps its bytes");
+
+        let (status, _, avif) = fetch(&router, &format!("/media/{id}/w400?format=avif")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&avif[4..8], b"ftyp", "the new representation is AVIF");
+    }
+
     /// A rendition that is already there keeps its bytes.
     ///
     /// A public URL that changes its bytes is a lie to every cache that holds
@@ -8531,6 +8826,52 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
     }
 
+    /// A re-encode writes the configured set, and an older generation keeps
+    /// the formats it was handed out with.
+    #[tokio::test]
+    async fn a_re_encode_writes_only_the_configured_formats() {
+        let directory = tempfile::tempdir().unwrap();
+        let image = write_test_image(&directory.path().join("source.png"), "640x480");
+        let data_dir = directory.path().join("atlas");
+
+        let mut config = test_config(data_dir.clone());
+        config.variant_widths = vec![320];
+        config.rendition_formats = vec![RenditionFormat::Png, RenditionFormat::Webp];
+        let state = AppState::new(config).await.unwrap();
+        let router = app(state.clone());
+
+        let (status, uploaded) = send(&router, upload_request("image/png", image)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = AssetId::parse(uploaded["id"].as_str().unwrap()).unwrap();
+
+        let mut config = test_config(data_dir);
+        config.variant_widths = vec![320];
+        config.rendition_formats = vec![RenditionFormat::Webp];
+        let state = AppState::new(config).await.unwrap();
+        let router = app(state.clone());
+
+        let (status, refreshed) = send(&router, re_encode_request(id.as_str())).await;
+        assert_eq!(status, StatusCode::OK, "{refreshed}");
+        let stored = state.store.get_asset(&id).await.unwrap().unwrap();
+        assert_eq!(stored.asset.generation, 2);
+        assert_eq!(
+            stored
+                .renditions
+                .iter()
+                .map(|rendition| rendition.format)
+                .collect::<Vec<_>>(),
+            vec![RenditionFormat::Webp],
+            "the new generation follows the configuration"
+        );
+
+        // The superseded generation keeps its PNG, so a URL that named it
+        // still resolves.
+        let (status, headers, _) =
+            fetch_with(&router, &format!("/media/{id}/w320?g=1&format=png"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/png");
+    }
+
     /// A URL that names a generation keeps its bytes even when the asset
     /// gains a width.
     ///
@@ -8734,7 +9075,7 @@ mod tests {
 
         let stored = state.store.get_asset(&id).await.unwrap().unwrap();
         assert_eq!(stored.asset.generation, 2);
-        assert_eq!(stored.renditions.len(), 4, "every format is re-encoded");
+        assert_eq!(stored.renditions.len(), 5, "every format is re-encoded");
         assert!(
             stored
                 .renditions
@@ -9967,9 +10308,15 @@ mod tests {
     async fn a_caller_can_name_the_format_it_wants() {
         let directory = tempfile::tempdir().unwrap();
         let image = write_test_image(&directory.path().join("source.png"), "640x480");
-        let router = app(AppState::new(test_config(directory.path().join("atlas")))
-            .await
-            .unwrap());
+        let mut config = test_config(directory.path().join("atlas"));
+        // A PNG source with JPEG omitted exercises both configured generation
+        // and the "format the asset does not have" answer below.
+        config.rendition_formats = vec![
+            RenditionFormat::Png,
+            RenditionFormat::Webp,
+            RenditionFormat::Avif,
+        ];
+        let router = app(AppState::new(config).await.unwrap());
 
         let (status, value) = send(&router, upload_request("image/png", image)).await;
         assert_eq!(status, StatusCode::CREATED);
@@ -10017,8 +10364,8 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(error["error"]["code"], "invalid_format");
 
-        // A format the asset does not have at that width is a 404: this image
-        // is a PNG, so its fallback is a PNG and it has no JPEG rendition.
+        // A format the asset does not have at that width is a 404. JPEG is
+        // configured out of this test instance, so it has no JPEG rendition.
         let (status, error) = fetch_error(&router, &format!("/media/{id}/w320?format=jpeg")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(error["error"]["code"], "rendition_format_not_found");
@@ -11111,7 +11458,7 @@ mod tests {
         let (_, headers, _) = fetch(&router, &format!("/media/{id}/w320")).await;
         assert_eq!(
             headers["content-disposition"],
-            "inline; filename=\"asset.png\""
+            "inline; filename=\"asset.jpg\""
         );
     }
 
@@ -11312,8 +11659,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fallback.status(), StatusCode::OK);
-        assert_eq!(fallback.headers()["content-type"], "image/png");
+        assert_eq!(fallback.headers()["content-type"], "image/jpeg");
 
+        // A header that names nothing this instance stores is not a dead end:
+        // a configured instance always has a conventional fallback.
         let unacceptable = router
             .oneshot(
                 Request::builder()
@@ -11324,7 +11673,42 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(unacceptable.status(), StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(unacceptable.status(), StatusCode::OK);
+        assert_eq!(unacceptable.headers()["content-type"], "image/jpeg");
         assert_eq!(unacceptable.headers()["vary"], "Accept");
+    }
+
+    /// A WebP-only instance has no conventional fallback, so every `Accept`
+    /// header that does not name WebP still has to be answered with WebP.
+    #[tokio::test]
+    async fn a_webp_only_instance_never_answers_no_acceptable_format() {
+        let directory = tempfile::tempdir().unwrap();
+        let image = write_test_image(&directory.path().join("source.png"), "640x480");
+        let mut config = test_config(directory.path().join("atlas"));
+        config.variant_widths = vec![320];
+        config.rendition_formats = vec![RenditionFormat::Webp];
+        let router = app(AppState::new(config).await.unwrap());
+
+        let (status, body) = send(&router, upload_request("image/png", image)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["renditions"][0]["formats"], json!(["webp"]));
+        let id = body["id"].as_str().unwrap();
+
+        for accept in [
+            None,
+            Some("*/*"),
+            Some("image/*"),
+            Some("image/avif"),
+            Some("image/jpeg"),
+        ] {
+            let (status, headers, bytes) =
+                fetch_with(&router, &format!("/media/{id}/w320"), accept).await;
+            assert_eq!(status, StatusCode::OK, "Accept: {accept:?}");
+            assert_eq!(
+                headers["content-type"], "image/webp",
+                "Accept: {accept:?} should fall back to the configured format"
+            );
+            assert!(!bytes.is_empty());
+        }
     }
 }

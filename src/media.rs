@@ -124,7 +124,10 @@ impl ImageProcessor {
         Ok(dimensions)
     }
 
-    pub async fn verify_formats(&self) -> Result<(), MediaError> {
+    pub async fn verify_formats(
+        &self,
+        rendition_formats: &[RenditionFormat],
+    ) -> Result<(), MediaError> {
         let mut command = Command::new(&self.executable);
         command
             .args(["-list", "format"])
@@ -137,22 +140,31 @@ impl ImageProcessor {
         if !output.status.success() {
             return Err(MediaError::ProcessFailed);
         }
-        let available = read_write_formats(&String::from_utf8_lossy(&output.stdout));
+        let listing = String::from_utf8_lossy(&output.stdout);
+        let writable = read_write_formats(&listing);
+        let readable = read_formats(&listing);
 
-        // Every rendition format must be writable and readable back, and it is
-        // the same set `/readyz` publishes. HEIC is not a rendition format but
-        // an upload may be one, so it is required here as well. A build
-        // without the delegate refuses to start rather than failing on
-        // somebody's first upload.
-        let mut required: Vec<&str> = RenditionFormat::ALL
-            .iter()
-            .map(|format| format.magick_name())
-            .collect();
-        required.push("HEIC");
-        for required in required {
-            if !available.iter().any(|format| format == required) {
+        // A configured rendition format must be writable, and readable back:
+        // it is the set this instance generates. An upload may arrive in any
+        // accepted source image format, so those must be readable even when
+        // the instance does not generate that format. A WebP-only deployment
+        // therefore does not need a JPEG XL writer just because a JPEG XL
+        // file may still be uploaded.
+        for format in rendition_formats {
+            let required = format.magick_name();
+            if !writable.iter().any(|available| available == required) {
                 return Err(MediaError::Invalid(format!(
                     "ImageMagick must provide read/write support for {required}."
+                )));
+            }
+        }
+        for source in SourceFormat::ALL {
+            let Some(required) = source.magick_name() else {
+                continue;
+            };
+            if !readable.iter().any(|available| available == required) {
+                return Err(MediaError::Invalid(format!(
+                    "ImageMagick must provide read support for {required}."
                 )));
             }
         }
@@ -214,27 +226,35 @@ impl ImageProcessor {
     /// Where the renditions of one width are written, and what they are
     /// called.
     ///
-    /// The order is the order they are written in: JPEG XL first, then AVIF,
-    /// then WebP, then the conventional fallback.
+    /// The formats arrive in generation order. The order is the order they are
+    /// written in: JPEG XL first when configured, then WebP, AVIF, and the
+    /// conventional formats.
     fn output_paths(
         staging_dir: &Path,
         width: u32,
-        fallback: RenditionFormat,
+        formats: &[RenditionFormat],
     ) -> Vec<(RenditionFormat, PathBuf, String)> {
-        let named = |format: RenditionFormat| {
-            let extension = format.extension();
-            (
-                format,
-                staging_dir.join(format!("w{width}.{extension}")),
-                format!("w{width}.{extension}"),
-            )
-        };
-        vec![
-            named(RenditionFormat::Jxl),
-            named(RenditionFormat::Avif),
-            named(RenditionFormat::Webp),
-            named(fallback),
-        ]
+        formats
+            .iter()
+            .copied()
+            .map(|format| {
+                let extension = format.extension();
+                (
+                    format,
+                    staging_dir.join(format!("w{width}.{extension}")),
+                    format!("w{width}.{extension}"),
+                )
+            })
+            .collect()
+    }
+
+    /// The formats to write for one source, in generation order.
+    ///
+    /// A transparent source is written only in the formats that can carry
+    /// alpha. If the configured set cannot carry it at all, generation refuses
+    /// instead of flattening the image onto a colour.
+    fn generation_formats(configured: &[RenditionFormat], opaque: bool) -> Vec<RenditionFormat> {
+        RenditionFormat::generation_order(configured, opaque)
     }
 
     /// The ImageMagick arguments that write the renditions of one width.
@@ -249,60 +269,59 @@ impl ImageProcessor {
         width: u32,
         outputs: &[(RenditionFormat, PathBuf, String)],
     ) -> Vec<String> {
-        let path = |index: usize| outputs[index].1.display().to_string();
         let mut args = self.base_args(input, width);
 
-        // JPEG XL is written first, and with no quality setting in force.
-        //
-        // ImageMagick's JPEG XL coder does not take a quality: it turns one
-        // into a libjxl *distance*, where a larger distance means more loss,
-        // and libjxl's own default is a distance of 1.0. A quality left over
-        // from an earlier write therefore decides the distance without saying
-        // so — `-quality 55`, which the AVIF write below needs, lands in much
-        // the same place as `-quality 85`, well past visually lossless. The
-        // rendition comes out a third smaller and measurably worse, and
-        // nothing in the response says that anything was lost. Writing this
-        // format before any quality is set lets libjxl choose.
-        args.extend([
-            "-define".to_owned(),
-            "jxl:effort=3".to_owned(),
-            "-write".to_owned(),
-            format!("{}:{}", RenditionFormat::Jxl.magick_name(), path(0)),
-        ]);
-
-        args.extend([
-            "-quality".to_owned(),
-            "80".to_owned(),
-            "-define".to_owned(),
-            "webp:method=4".to_owned(),
-            "-write".to_owned(),
-            format!("{}:{}", RenditionFormat::Webp.magick_name(), path(2)),
-            "-quality".to_owned(),
-            "55".to_owned(),
-            "-define".to_owned(),
-            "heic:speed=8".to_owned(),
-            "-write".to_owned(),
-            format!("{}:{}", RenditionFormat::Avif.magick_name(), path(1)),
-        ]);
-
-        match outputs[3].0 {
-            RenditionFormat::Jpeg => {
-                args.extend([
+        for (format, path, _) in outputs {
+            let path = path.display().to_string();
+            match format {
+                // JPEG XL is written first, and with no quality setting in
+                // force.
+                //
+                // ImageMagick's JPEG XL coder does not take a quality: it
+                // turns one into a libjxl *distance*, where a larger distance
+                // means more loss, and libjxl's own default is a distance of
+                // 1.0. A quality left over from an earlier write therefore
+                // decides the distance without saying so — `-quality 55`,
+                // which the AVIF write needs, lands in much the same place as
+                // `-quality 85`, well past visually lossless. The rendition
+                // comes out a third smaller and measurably worse, and nothing
+                // in the response says that anything was lost. Writing this
+                // format before any quality is set lets libjxl choose.
+                RenditionFormat::Jxl => args.extend([
+                    "-define".to_owned(),
+                    "jxl:effort=3".to_owned(),
+                    "-write".to_owned(),
+                    format!("{}:{path}", RenditionFormat::Jxl.magick_name()),
+                ]),
+                RenditionFormat::Webp => args.extend([
+                    "-quality".to_owned(),
+                    "80".to_owned(),
+                    "-define".to_owned(),
+                    "webp:method=4".to_owned(),
+                    "-write".to_owned(),
+                    format!("{}:{path}", RenditionFormat::Webp.magick_name()),
+                ]),
+                RenditionFormat::Avif => args.extend([
+                    "-quality".to_owned(),
+                    "55".to_owned(),
+                    "-define".to_owned(),
+                    "heic:speed=8".to_owned(),
+                    "-write".to_owned(),
+                    format!("{}:{path}", RenditionFormat::Avif.magick_name()),
+                ]),
+                RenditionFormat::Jpeg => args.extend([
                     "-quality".to_owned(),
                     "85".to_owned(),
                     "-write".to_owned(),
-                    format!("{}:{}", RenditionFormat::Jpeg.magick_name(), path(3)),
-                ]);
-            }
-            RenditionFormat::Png => {
-                args.extend([
+                    format!("{}:{path}", RenditionFormat::Jpeg.magick_name()),
+                ]),
+                RenditionFormat::Png => args.extend([
                     "-define".to_owned(),
                     "png:compression-level=8".to_owned(),
                     "-write".to_owned(),
-                    format!("{}:{}", RenditionFormat::Png.magick_name(), path(3)),
-                ]);
+                    format!("{}:{path}", RenditionFormat::Png.magick_name()),
+                ]),
             }
-            _ => unreachable!("fallback format is JPEG or PNG"),
         }
         args.push("null:".to_owned());
         args
@@ -314,12 +333,21 @@ impl ImageProcessor {
         source_format: SourceFormat,
         dimensions: ImageDimensions,
         widths: &[u32],
+        formats: &[RenditionFormat],
         staging_dir: &Path,
     ) -> Result<Vec<RenditionRecord>, MediaError> {
         let magick_format = source_format
             .magick_name()
             .ok_or_else(|| MediaError::Invalid("The file is not an image.".to_owned()))?;
         let input = format!("{magick_format}:{}", input_path.display());
+        let formats = Self::generation_formats(formats, dimensions.opaque);
+        if formats.is_empty() {
+            return Err(MediaError::Invalid(
+                "The image has transparency, and the configured rendition formats cannot \
+                 store it. Configure png, webp, avif or jxl."
+                    .to_owned(),
+            ));
+        }
         let mut records = Vec::new();
         let mut previous_width = 0;
 
@@ -329,12 +357,11 @@ impl ImageProcessor {
                 continue;
             }
             previous_width = width;
-            let fallback = source_format.fallback(dimensions.opaque);
             let height = ((u64::from(dimensions.height) * u64::from(width)
                 + u64::from(dimensions.width) / 2)
                 / u64::from(dimensions.width)) as u32;
 
-            let mut outputs = Self::output_paths(staging_dir, width, fallback);
+            let mut outputs = Self::output_paths(staging_dir, width, &formats);
             let args = self.rendition_args(&input, width, &outputs);
 
             self.run(args, staging_dir).await?;
@@ -406,6 +433,11 @@ impl ImageProcessor {
     }
 }
 
+/// The formats ImageMagick can read, from `magick -list format`.
+fn read_formats(listing: &str) -> Vec<String> {
+    formats_with_mode(listing, |mode| mode.contains('r'))
+}
+
 /// The formats ImageMagick can both read and write, from `magick -list format`.
 ///
 /// The listing has more than one shape. A build without loadable modules
@@ -427,13 +459,17 @@ impl ImageProcessor {
 /// third for holding more than one image. Module names are upper case, so one
 /// of them can never be mistaken for a mode.
 fn read_write_formats(listing: &str) -> Vec<String> {
+    formats_with_mode(listing, |mode| mode.contains('r') && mode.contains('w'))
+}
+
+fn formats_with_mode(listing: &str, wanted: impl Fn(&str) -> bool) -> Vec<String> {
     listing
         .lines()
         .filter_map(|line| {
             let mut columns = line.split_whitespace();
             let name = columns.next()?.trim_end_matches('*');
             let mode = columns.find(|column| is_format_mode(column))?;
-            (mode.contains('r') && mode.contains('w')).then(|| name.to_ascii_uppercase())
+            wanted(mode).then(|| name.to_ascii_uppercase())
         })
         .collect()
 }
@@ -871,7 +907,7 @@ fn has_delegate(configure: &str, wanted: &str) -> bool {
 pub(crate) mod tests {
     use super::{
         ImageProcessor, MediaError, SRGB_PROFILE, detect_multiframe, has_delegate,
-        parse_dimensions, read_write_formats, validate_signature,
+        parse_dimensions, read_formats, read_write_formats, validate_signature,
     };
     use crate::model::{RenditionFormat, RenditionRecord, SourceFormat};
     use std::path::Path;
@@ -917,6 +953,9 @@ pub(crate) mod tests {
             // A format that only reads is not a format Atlas can write a
             // rendition in.
             assert!(!available.iter().any(|format| format == "3FR"));
+            // An accepted upload format only has to be readable, so a build
+            // without the JXL writer can still accept a JPEG XL source.
+            assert!(read_formats(listing).iter().any(|format| format == "3FR"));
         }
     }
 
@@ -926,6 +965,62 @@ pub(crate) mod tests {
     fn a_listing_without_modes_yields_no_formats() {
         assert!(read_write_formats("   Format  Mode  Description\n").is_empty());
         assert!(read_write_formats("").is_empty());
+        assert!(read_formats("").is_empty());
+    }
+
+    /// Startup requires a writer only for configured formats, but still
+    /// requires the accepted source formats to be readable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_checks_configured_writers_and_source_readers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("magick");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             cat <<'EOF'\n\
+             \x20   Format  Mode  Description\n\
+             \x20   AVIF* rw+   AV1 Image File Format\n\
+             \x20   HEIC* rw+   High Efficiency Image Format\n\
+             \x20    JXL* r--   JPEG XL, read-only in this fake build\n\
+             \x20   JPEG* rw-   Joint Photographic Experts Group JFIF format\n\
+             \x20    PNG* rw-   Portable Network Graphics\n\
+             \x20   WEBP* rw-   WebP Image Format\n\
+             EOF\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let processor = ImageProcessor::new(
+            script.display().to_string(),
+            std::path::PathBuf::from("/tmp/sRGB.icc"),
+            40_000_000,
+            12_000,
+            Duration::from_secs(45),
+        );
+
+        // A WebP-only instance accepts a JPEG XL source even though its build
+        // cannot write one.
+        processor
+            .verify_formats(&[RenditionFormat::Webp])
+            .await
+            .expect("read support is enough for an accepted source format");
+
+        let error = processor
+            .verify_formats(&[RenditionFormat::Jxl])
+            .await
+            .unwrap_err();
+        match error {
+            MediaError::Invalid(message) => assert!(
+                message.contains("JXL"),
+                "the message should name the missing writer: {message}"
+            ),
+            other => panic!("expected a missing-writer error, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1328,6 +1423,9 @@ pub(crate) mod tests {
         ("avif", 36.0),
         ("webp", 37.0),
         ("jpeg", 37.0),
+        // PNG is lossless, so it should match the reference exactly. The floor
+        // leaves room for colour-space rounding in the decoder.
+        ("png", 50.0),
     ];
 
     /// A rendition has to be a faithful copy of the source.
@@ -1366,14 +1464,15 @@ pub(crate) mod tests {
                 SourceFormat::Jpeg,
                 dimensions,
                 &[FIDELITY_WIDTH],
+                &RenditionFormat::ALL,
                 directory.path(),
             )
             .await
             .expect("the reference image should convert");
 
-        // A JPEG source gets the conventional JPEG fallback as well as the
-        // three modern formats.
-        assert_eq!(renditions.len(), 4, "every format should be written");
+        // A JPEG source gets both conventional formats as well as the three
+        // modern ones.
+        assert_eq!(renditions.len(), 5, "every format should be written");
         assert_renditions_are_faithful(
             &processor,
             &source,
@@ -1483,6 +1582,80 @@ pub(crate) mod tests {
         10.0 * (255.0f64 * 255.0 / mean).log10()
     }
 
+    /// A transparent source cannot be written as JPEG. A configuration that
+    /// offers no alpha-capable format refuses the upload instead of silently
+    /// flattening the image onto a colour.
+    #[tokio::test]
+    async fn a_transparent_source_refuses_a_jpeg_only_configuration() {
+        require_image_magick();
+
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("sRGB.icc");
+        std::fs::write(&profile, SRGB_PROFILE).unwrap();
+        let processor = ImageProcessor::new(
+            "magick".to_owned(),
+            profile,
+            40_000_000,
+            12_000,
+            Duration::from_secs(45),
+        );
+
+        let source = directory.path().join("transparent.png");
+        let generated = std::process::Command::new("magick")
+            .args(["-size", "60x40", "xc:none"])
+            .arg(format!("PNG:{}", source.display()))
+            .output()
+            .unwrap();
+        assert!(
+            generated.status.success(),
+            "could not generate a transparent PNG fixture"
+        );
+
+        let dimensions = processor
+            .inspect(&source, SourceFormat::Png, directory.path())
+            .await
+            .unwrap();
+        assert!(!dimensions.opaque, "the fixture should have transparency");
+
+        let error = processor
+            .generate(
+                &source,
+                SourceFormat::Png,
+                dimensions,
+                &[60],
+                &[RenditionFormat::Jpeg],
+                directory.path(),
+            )
+            .await
+            .unwrap_err();
+        match error {
+            MediaError::Invalid(message) => assert!(
+                message.contains("transparency"),
+                "the refusal should name transparency: {message}"
+            ),
+            other => panic!("expected a clear refusal, got {other:?}"),
+        }
+
+        // The same source converts when at least one configured format can
+        // carry alpha, and only the configured formats are written.
+        let renditions = processor
+            .generate(
+                &source,
+                SourceFormat::Png,
+                dimensions,
+                &[60],
+                &[RenditionFormat::Webp, RenditionFormat::Png],
+                directory.path(),
+            )
+            .await
+            .expect("WebP and PNG can both store transparency");
+        let formats: Vec<RenditionFormat> = renditions
+            .iter()
+            .map(|rendition| rendition.format)
+            .collect();
+        assert_eq!(formats, vec![RenditionFormat::Webp, RenditionFormat::Png]);
+    }
+
     /// The JPEG XL rendition is written before any quality or distance is set.
     ///
     /// A quality setting applies to every write after it, and ImageMagick's
@@ -1502,10 +1675,15 @@ pub(crate) mod tests {
             12_000,
             Duration::from_secs(45),
         );
-        let outputs =
-            ImageProcessor::output_paths(std::path::Path::new("/tmp"), 320, RenditionFormat::Jpeg);
+        let formats = ImageProcessor::generation_formats(&RenditionFormat::ALL, true);
+        let outputs = ImageProcessor::output_paths(std::path::Path::new("/tmp"), 320, &formats);
         let args = processor.rendition_args("JPEG:/tmp/source.jpg", 320, &outputs);
 
+        assert_eq!(
+            outputs[0].0,
+            RenditionFormat::Jxl,
+            "JPEG XL is written first"
+        );
         let jxl = args
             .iter()
             .position(|argument| argument.starts_with("JXL:"))
@@ -1520,6 +1698,74 @@ pub(crate) mod tests {
                 .iter()
                 .any(|argument| argument.starts_with("jxl:distance=")),
             "JPEG XL should use libjxl's own distance, not an unverified define: {args:?}"
+        );
+    }
+
+    /// Only the configured formats are written, in the order their encoder
+    /// settings require.
+    #[test]
+    fn a_configured_subset_writes_only_those_formats() {
+        let processor = ImageProcessor::new(
+            "magick".to_owned(),
+            std::path::PathBuf::from("/tmp/sRGB.icc"),
+            40_000_000,
+            12_000,
+            Duration::from_secs(45),
+        );
+        let formats = ImageProcessor::generation_formats(
+            &[RenditionFormat::Webp, RenditionFormat::Png],
+            true,
+        );
+        assert_eq!(
+            formats,
+            vec![RenditionFormat::Webp, RenditionFormat::Png],
+            "WebP is written before PNG, and no unconfigured format is added"
+        );
+        let outputs = ImageProcessor::output_paths(std::path::Path::new("/tmp"), 320, &formats);
+        let args = processor.rendition_args("PNG:/tmp/source.png", 320, &outputs);
+        let writes: Vec<&str> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, argument)| argument.as_str() == "-write")
+            .filter_map(|(index, _)| args.get(index + 1).map(String::as_str))
+            .collect();
+        assert_eq!(
+            writes,
+            vec!["WEBP:/tmp/w320.webp", "PNG:/tmp/w320.png"],
+            "only the configured formats are written: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|argument| argument.starts_with("JXL:")),
+            "an unconfigured JPEG XL write slipped in: {args:?}"
+        );
+    }
+
+    /// Transparency selects the alpha-capable formats, and a JPEG-only
+    /// configuration has no format that can represent the source.
+    #[test]
+    fn transparent_sources_never_select_jpeg() {
+        assert_eq!(
+            ImageProcessor::generation_formats(&RenditionFormat::ALL, false),
+            vec![
+                RenditionFormat::Jxl,
+                RenditionFormat::Webp,
+                RenditionFormat::Avif,
+                RenditionFormat::Png,
+            ]
+        );
+        assert_eq!(
+            ImageProcessor::generation_formats(&RenditionFormat::ALL, true),
+            vec![
+                RenditionFormat::Jxl,
+                RenditionFormat::Webp,
+                RenditionFormat::Avif,
+                RenditionFormat::Jpeg,
+                RenditionFormat::Png,
+            ]
+        );
+        assert!(
+            ImageProcessor::generation_formats(&[RenditionFormat::Jpeg], false).is_empty(),
+            "JPEG cannot store the alpha channel"
         );
     }
 

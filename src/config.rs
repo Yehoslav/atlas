@@ -4,7 +4,10 @@ use std::{
     time::Duration,
 };
 
-use crate::ident::{DEFAULT_LENGTH, MAX_LENGTH, MIN_LENGTH};
+use crate::{
+    ident::{DEFAULT_LENGTH, MAX_LENGTH, MIN_LENGTH},
+    model::RenditionFormat,
+};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -27,6 +30,9 @@ pub struct Config {
     pub max_image_pixels: u64,
     pub max_image_dimension: u32,
     pub variant_widths: Vec<u32>,
+    /// The rendition formats this instance generates. A deployment that only
+    /// serves WebP need not store four other encodings of every picture.
+    pub rendition_formats: Vec<RenditionFormat>,
     pub magick_bin: String,
     pub magick_timeout: Duration,
     pub image_processing_timeout: Duration,
@@ -95,6 +101,7 @@ impl Config {
             ));
         }
         let variant_widths = variant_widths(&file, max_image_dimension)?;
+        let rendition_formats = rendition_formats(&file)?;
 
         Ok(Self {
             listen_addr: setting(
@@ -173,6 +180,7 @@ impl Config {
             )?,
             max_image_dimension,
             variant_widths,
+            rendition_formats,
             magick_bin: setting(
                 &file.magick_bin,
                 "ATLAS_MAGICK_BIN",
@@ -240,6 +248,7 @@ struct FileConfig {
     max_image_pixels: Option<u64>,
     max_image_dimension: Option<u32>,
     variant_widths: Option<Vec<u32>>,
+    rendition_formats: Option<Vec<String>>,
     magick_bin: Option<String>,
     magick_timeout_secs: Option<u64>,
     image_processing_timeout_secs: Option<u64>,
@@ -312,6 +321,49 @@ fn variant_widths(file: &FileConfig, max_image_dimension: u32) -> Result<Vec<u32
     Ok(widths)
 }
 
+/// The rendition formats this instance generates.
+///
+/// The default is every format Atlas can write, so an existing deployment
+/// behaves exactly as it did before the setting existed. A subset is kept in
+/// the canonical [`RenditionFormat::ALL`] order rather than the order it was
+/// written in: it is a set, duplicates collapse, and a stable order keeps
+/// `/readyz` and the generated OpenAPI example from moving on their own.
+fn rendition_formats(file: &FileConfig) -> Result<Vec<RenditionFormat>, String> {
+    let default = RenditionFormat::ALL
+        .iter()
+        .map(|format| format.key().to_owned())
+        .collect();
+    let values = setting(
+        &file.rendition_formats,
+        "ATLAS_RENDITION_FORMATS",
+        default,
+        |value| {
+            Ok(value
+                .split(',')
+                .map(|item| item.trim().to_owned())
+                .collect())
+        },
+    )?;
+    if values.is_empty() {
+        return Err("ATLAS_RENDITION_FORMATS must name at least one format".to_owned());
+    }
+
+    let mut configured = Vec::with_capacity(values.len());
+    for value in values {
+        let Some(format) = RenditionFormat::from_key(&value.to_ascii_lowercase()) else {
+            return Err(format!(
+                "ATLAS_RENDITION_FORMATS contains unknown format {value:?}; \
+                 expected jpeg, png, webp, avif or jxl"
+            ));
+        };
+        configured.push(format);
+    }
+    Ok(RenditionFormat::ALL
+        .into_iter()
+        .filter(|format| configured.contains(format))
+        .collect())
+}
+
 fn parse_string(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
@@ -349,6 +401,7 @@ mod tests {
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
     use super::Config;
+    use crate::model::RenditionFormat;
 
     /// A local `.env` file supplies values, but never overrules the
     /// environment: an operator who exports a variable means it.
@@ -457,6 +510,7 @@ mod tests {
             "ATLAS_MAX_IMAGE_PIXELS",
             "ATLAS_MAX_IMAGE_DIMENSION",
             "ATLAS_VARIANT_WIDTHS",
+            "ATLAS_RENDITION_FORMATS",
             "ATLAS_MAGICK_BIN",
             "ATLAS_MAGICK_TIMEOUT_SECS",
             "ATLAS_IMAGE_PROCESSING_TIMEOUT_SECS",
@@ -639,6 +693,64 @@ mod tests {
         set_var("ATLAS_VARIANT_WIDTHS", "800,400,800");
         let config = Config::from_env().unwrap();
         assert_eq!(config.variant_widths, vec![400, 800]);
+    }
+
+    #[test]
+    fn rendition_formats_default_to_every_format() {
+        let _guard = env_lock();
+        base_env();
+        let config = Config::from_env().unwrap();
+        assert_eq!(config.rendition_formats, RenditionFormat::ALL.to_vec());
+    }
+
+    #[test]
+    fn rendition_formats_are_case_insensitive_and_deduplicated() {
+        let _guard = env_lock();
+        base_env();
+        set_var("ATLAS_RENDITION_FORMATS", "WEBP,avif,webp");
+        let config = Config::from_env().unwrap();
+        assert_eq!(
+            config.rendition_formats,
+            vec![RenditionFormat::Webp, RenditionFormat::Avif],
+            "the set is canonicalised, so reporting cannot depend on spelling"
+        );
+    }
+
+    #[test]
+    fn an_empty_or_unknown_rendition_format_is_rejected() {
+        let _guard = env_lock();
+        base_env();
+        for value in ["", "webp,", "gif", "jpeg,,png"] {
+            set_var("ATLAS_RENDITION_FORMATS", value);
+            assert!(Config::from_env().is_err(), "accepted {value:?}");
+        }
+    }
+
+    #[test]
+    fn rendition_formats_come_from_the_file_and_the_environment_wins() {
+        let _guard = env_lock();
+        base_env();
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_config(directory.path(), "rendition_formats = [\"webp\"]\n");
+        set_var("ATLAS_CONFIG", &path.display().to_string());
+        assert_eq!(
+            Config::from_env().unwrap().rendition_formats,
+            vec![RenditionFormat::Webp]
+        );
+
+        set_var("ATLAS_RENDITION_FORMATS", "png, JXL");
+        assert_eq!(
+            Config::from_env().unwrap().rendition_formats,
+            vec![RenditionFormat::Png, RenditionFormat::Jxl]
+        );
+
+        let empty = write_config(directory.path(), "rendition_formats = []\n");
+        set_var("ATLAS_CONFIG", &empty.display().to_string());
+        remove_var("ATLAS_RENDITION_FORMATS");
+        assert!(
+            Config::from_env().is_err(),
+            "an explicitly empty list must not mean 'all'"
+        );
     }
 
     #[test]
