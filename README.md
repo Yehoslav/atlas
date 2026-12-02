@@ -84,7 +84,9 @@ serves the picture. `GET /api/v1/formats` lists every image format Atlas accepts
 for upload, and every one of them can also be generated, so anything it serves
 can be uploaded again — the file you have just downloaded is not a dead end. An
 instance may be configured to generate only a subset (`rendition_formats`, all
-of them by default) and reports that subset at `/readyz`.
+of them by default) and reports that subset at `/readyz`. Mutable deployment
+settings can also be read and changed live through `GET` and `PATCH
+/api/v1/settings`; the operator's `atlas.toml` is never rewritten.
 
 ## Documentation
 
