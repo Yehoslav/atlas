@@ -19,7 +19,7 @@ use crate::{
     AppState, RequestPeer, api,
     error::{ApiError, ErrorResponse},
     ident::IdentError,
-    store::{ApiTokenRow, RevokeApiToken},
+    store::{ApiTokenRow, InsertApiToken, RevokeApiToken},
 };
 
 /// The prefix makes a copied secret recognisable without being a credential by
@@ -187,9 +187,9 @@ pub(crate) struct TokenListResponse {
     security(()),
     request_body = CreateTokenRequest,
     responses((status = 201, description = "The first token; its secret is shown once.", body = CreatedTokenResponse),
+        (status = 400, description = "Invalid token request; the first token may not expire.", body = ErrorResponse),
         (status = 403, description = "The API is declared exposed; bootstrap is disabled.", body = ErrorResponse),
-        (status = 409, description = "An active token already exists.", body = ErrorResponse),
-        (status = 422, description = "Invalid token request.", body = ErrorResponse))
+        (status = 409, description = "An API token has already been stored.", body = ErrorResponse))
 )]
 pub(crate) async fn bootstrap_token(
     State(state): State<AppState>,
@@ -205,22 +205,24 @@ pub(crate) async fn bootstrap_token(
     }
     let request: CreateTokenRequest = api::optional_json(&body)?;
     let (name, expiry) = request.validate()?;
-    let now = now()?;
-    let expires_at = expiry.and_then(|seconds| now.checked_add(seconds));
-    if expiry.is_some() && expires_at.is_none() {
-        return Err(ApiError::internal("token expiry overflowed"));
+    if expiry.is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_token_expiry",
+            "The first token cannot expire; create a replacement with an expiry after bootstrap.",
+        ));
     }
+    let now = now()?;
 
     let token = TokenSecret::generate().map_err(ApiError::internal)?;
     let created = state
         .store
-        .create_token_if_none_active(&token.id, &token.hash, name.as_deref(), now, expires_at)
+        .create_first_token(&token.id, &token.hash, name.as_deref(), now)
         .await
         .map_err(ApiError::internal)?;
     if !created {
         return Err(ApiError::conflict(
             "bootstrap_closed",
-            "An active API token already exists; authenticate to create another.",
+            "This instance has already stored an API token; authenticate or set a new ATLAS_API_TOKEN.",
         ));
     }
 
@@ -236,7 +238,7 @@ pub(crate) async fn bootstrap_token(
             token: token.secret,
             name,
             created_at: now,
-            expires_at,
+            expires_at: None,
         }),
     ))
 }
@@ -251,9 +253,9 @@ pub(crate) async fn bootstrap_token(
     path = "/api/v1/tokens",
     request_body = CreateTokenRequest,
     responses((status = 201, description = "A new token; its secret is shown once.", body = CreatedTokenResponse),
+        (status = 400, description = "Invalid token request.", body = ErrorResponse),
         (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
-        (status = 409, description = "The active-token limit was reached.", body = ErrorResponse),
-        (status = 422, description = "Invalid token request.", body = ErrorResponse))
+        (status = 409, description = "The active-token limit was reached, or an expiring token would leave no non-expiring anchor.", body = ErrorResponse))
 )]
 pub(crate) async fn create_token(
     State(state): State<AppState>,
@@ -282,13 +284,22 @@ pub(crate) async fn create_token(
         )
         .await
         .map_err(ApiError::internal)?;
-    if !inserted {
-        return Err(ApiError::conflict(
-            "token_limit",
-            format!(
-                "At most {MAX_ACTIVE_TOKENS} tokens may be active; revoke one before creating another."
-            ),
-        ));
+    match inserted {
+        InsertApiToken::Created => {}
+        InsertApiToken::Limit => {
+            return Err(ApiError::conflict(
+                "token_limit",
+                format!(
+                    "At most {MAX_ACTIVE_TOKENS} tokens may be active; revoke one before creating another."
+                ),
+            ));
+        }
+        InsertApiToken::PermanentRequired => {
+            return Err(ApiError::conflict(
+                "permanent_token_required",
+                "An expiring token requires an active token without an expiry to remain.",
+            ));
+        }
     }
 
     tracing::info!(token = %token.id, "created an API token");
@@ -342,7 +353,7 @@ pub(crate) async fn list_tokens(
     responses((status = 204, description = "The token is revoked."),
         (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
         (status = 404, description = "No such token.", body = ErrorResponse),
-        (status = 409, description = "This is the last active token.", body = ErrorResponse))
+        (status = 409, description = "This is the last active token, or the last non-expiring token beside expiring ones.", body = ErrorResponse))
 )]
 pub(crate) async fn revoke_token(
     State(state): State<AppState>,
@@ -368,6 +379,10 @@ pub(crate) async fn revoke_token(
         RevokeApiToken::LastActive => Err(ApiError::conflict(
             "last_token",
             "The last active token cannot be revoked; create a replacement first.",
+        )),
+        RevokeApiToken::LastPermanent => Err(ApiError::conflict(
+            "last_permanent_token",
+            "The last token without an expiry cannot be revoked while every other active token expires; create another non-expiring replacement first.",
         )),
     }
 }

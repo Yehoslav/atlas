@@ -81,12 +81,20 @@ operator configuration.
 API tokens are managed at `/api/v1/tokens`. A token secret is returned once and
 only its SHA-256 hash is stored. `POST /api/v1/tokens` creates a replacement
 while the current token keeps working; after the consumer is updated,
-`DELETE /api/v1/tokens/{id}` revokes the old one. The last active token cannot
-be revoked through the API, so a mistake cannot reopen bootstrap. A token can
-have a name and an optional lifetime in days; its `last_used_at` is recorded at
-five-minute resolution. A backup restore deliberately preserves the running
-instance's token rows instead of the bundle's, so a restore cannot resurrect a
-credential that was revoked after the backup was written.
+`DELETE /api/v1/tokens/{id}` revokes the old one. A token can have a name and an
+optional lifetime in days; its `last_used_at` is recorded at five-minute
+resolution.
+
+The first token is created without an expiry and acts as the permanent anchor.
+An expiring token is created only while a non-expiring active token remains,
+and the last non-expiring token cannot be revoked while every other active
+token expires. To rotate the anchor, create another token without
+`expires_in_days` first and revoke the old one after the consumer switches.
+This keeps the active set from silently reaching zero. Bootstrap also works
+only before the first token has ever been stored, so an expiry does not reopen
+it. A backup restore deliberately preserves the running instance's
+token rows instead of the bundle's, so a restore cannot resurrect a credential
+that was revoked after the backup was written.
 
 Changing `conversion_concurrency` replaces the semaphore. Conversions already
 in flight finish under the old limit, so total concurrency can briefly exceed

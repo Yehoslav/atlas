@@ -385,19 +385,20 @@ collections.
   removes the file, attempts to apply the operator configuration, and restores
   the file if that configuration is invalid.
 - `POST /api/v1/tokens/bootstrap` — the first token, unauthenticated only while
-  none is active and never when the API is declared exposed. Returns the secret
-  once; a second call is `409 bootstrap_closed`. The first caller wins, and the
-  resulting token is operator-equivalent. The endpoint is intended for loopback
-  and a container's private network only; the service logs the token id and
-  source address on success.
+  the instance has never stored a token and never when the API is declared
+  exposed. Returns the secret once; a second call is `409 bootstrap_closed`.
+  The first token cannot expire, so it is the permanent anchor. The first
+  caller wins, and the resulting token is operator-equivalent. The endpoint is
+  intended for loopback and a container's private network only; the service
+  logs the token id and source address on success.
 - `POST /api/v1/tokens` — authenticated creation of a replacement token with an
   optional name and lifetime, returning the secret once. The old token stays
   valid until revoked, which is what makes rotation an overlap rather than an
-  outage.
+  outage. An expiring token requires an active non-expiring token to remain.
 - `GET /api/v1/tokens` / `DELETE /api/v1/tokens/{id}` — authenticated token
   metadata and revocation. Secrets and hashes are never listed. The last active
-  token cannot be revoked, because ending with no stored credential would
-  reopen local bootstrap.
+  token cannot be revoked, nor the last non-expiring token while the others
+  expire, so the active set cannot reach zero through the API.
 - `POST /api/v1/assets/state` — authenticated batch state for up to 500 ids the
   caller supplies, across collections. Not a listing, and Atlas learns nothing
   from the ids.
@@ -644,12 +645,14 @@ do with media, and only a consumer with its own content database can answer.
   config file containing a secret-like key is rejected; the bootstrap token is
   never read from a file, and `ATLAS_API_EXPOSED=true` without a sufficiently
   long environment token refuses to start.
-- Tokens are stored only as hashes and shown once; bootstrap works only while
-  none is active and only from loopback or a container's private network; a
-  revoked, expired or replaced environment token cannot authenticate again and
-  a restart cannot revive it; the last active token cannot be revoked; token
-  names are capped and control characters refused. The active-token limit is
-  enforced in one immediate transaction.
+- Tokens are stored only as hashes and shown once; bootstrap works only before
+  the first token is stored and only from loopback or a container's private
+  network; the first token cannot expire; an expiring token requires a
+  non-expiring active anchor; the last active token, or the last non-expiring
+  token beside expiring ones, cannot be revoked; a revoked, expired or replaced
+  environment token cannot authenticate again and a restart cannot revive it;
+  token names are capped and control characters refused. The active-token limit
+  is enforced in one immediate transaction.
 - A local-only instance refuses API requests from outside its trust boundary;
   a host install trusts loopback only and a container trusts its own private
   subnet; an exposed instance disables bootstrap; bootstrap logs its source

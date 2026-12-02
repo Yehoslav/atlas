@@ -138,24 +138,30 @@ can be stored whole and served untouched instead of being re-encoded.
   the operator file and environment are authoritative again. The file is
   removed and the operator configuration is applied; if applying it fails, the
   file is restored and the request fails.
-- `POST /api/v1/tokens/bootstrap` — unauthenticated only while no token is
-  active, and never when `ATLAS_API_EXPOSED=true`. Creates the first token and
-  returns its secret once. A deployment with no environment file starts here;
-  a second call is `409 bootstrap_closed`. The first caller wins, and the token
-  is operator-equivalent, so do not expose this route to an untrusted network
-  before a token exists. Expected sources are loopback and, inside a container,
-  the container's private network.
+- `POST /api/v1/tokens/bootstrap` — unauthenticated only while the instance
+  has never stored a token, and never when `ATLAS_API_EXPOSED=true`. Creates
+  the first token and returns its secret once. A deployment with no environment
+  file starts here; a second call is `409 bootstrap_closed`. The first token
+  cannot expire: it is the permanent anchor that keeps the instance from
+  eventually reaching zero active credentials. The first caller wins, and the
+  token is operator-equivalent, so do not expose this route to an untrusted
+  network before a token exists. Expected sources are loopback and, inside a
+  container, the container's private network.
 - `POST /api/v1/tokens` — authenticated creation of a replacement token. Body
   `{"name": "consumer", "expires_in_days": 90}`; both fields are optional. The
   new token is active immediately, so a consumer can switch credentials before
-  the old one is revoked. Returns the secret once, and `201` with its public
-  `id`, `name`, `created_at` and `expires_at`.
+  the old one is revoked. An expiring token is refused with `409
+  permanent_token_required` when no active non-expiring token would remain.
+  Returns the secret once, and `201` with its public `id`, `name`, `created_at`
+  and `expires_at`.
 - `GET /api/v1/tokens` — authenticated metadata for every stored token,
   including revoked and expired ones. Never returns a secret or a hash;
   `active` says whether the token would authenticate right now.
 - `DELETE /api/v1/tokens/{id}` — authenticated revocation by public id.
-  Returns `204`, or `409 last_token` for the last active credential. Revoking
-  an already revoked token is a `204` no-op.
+  Returns `204`; `409 last_token` for the last active credential, or `409
+  last_permanent_token` when revoking the last non-expiring token would leave
+  only expiring credentials. Revoking an already revoked token is a `204`
+  no-op.
 - `POST /api/v1/assets/state` — authenticated batch state lookup for ids the
   caller already has, across both collections. Not a listing.
 - `POST /api/v1/assets/by-hash` — authenticated batch lookup of up to 500
@@ -566,14 +572,16 @@ network first. Atlas logs the new token id and source address when bootstrap
 succeeds; treat an unexpected creation as a compromise.
 
 Rotate without downtime by creating the replacement first, updating the
-consumer, and then revoking the old id:
+consumer, and then revoking the old id. When the token being replaced is the
+permanent first token, the replacement must also be permanent; create an
+expiring token only after a non-expiring anchor is in place:
 
 ```sh
-# Create the replacement with the current token.
+# Create a non-expiring replacement for the bootstrap token.
 curl -sS -X POST http://127.0.0.1:3000/api/v1/tokens \
   -H "Authorization: Bearer $ATLAS_API_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"name":"consumer-2026","expires_in_days":90}'
+  -d '{"name":"consumer-2026"}'
 
 # List ids, names and last-use times; no secrets are returned.
 curl -sS http://127.0.0.1:3000/api/v1/tokens \
@@ -582,16 +590,26 @@ curl -sS http://127.0.0.1:3000/api/v1/tokens \
 # After the consumer uses the new token, revoke the old id.
 curl -sS -X DELETE http://127.0.0.1:3000/api/v1/tokens/$OLD_ID \
   -H "Authorization: Bearer $ATLAS_API_TOKEN"
+
+# With the permanent replacement active, short-lived credentials are allowed.
+curl -sS -X POST http://127.0.0.1:3000/api/v1/tokens \
+  -H "Authorization: Bearer $NEW_PERMANENT_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"deploy-script","expires_in_days":30}'
 ```
 
-The last active token is `409 last_token` rather than revocable: ending with no
-stored credential would reopen local bootstrap, which is a weaker mode. An
+The token set always keeps at least one active credential. The first token has
+no expiry, and the API refuses to create an expiring token when no active
+non-expiring token would remain. The last active token is `409 last_token`, and
+the last non-expiring token is `409 last_permanent_token` when other active
+tokens all expire. Bootstrap does not reopen just because an expiry emptied the
+active set: it works only while the instance has never stored a token.
+`ATLAS_API_TOKEN` is a bootstrap credential, not a permanent shadow token: it
+seeds a row only when no token is active and that exact secret has never been
+stored, so rotating it away through the API works and a restart cannot revive a
+revoked or expired environment token. Recovery is a new environment value. An
 optional `expires_in_days` is between 1 and 3650; expired tokens stop
-authenticating but remain listed for audit. `ATLAS_API_TOKEN` is a bootstrap
-credential, not a permanent shadow token: it seeds a row only when no token is
-active and that exact secret has never been stored, so rotating it away through
-the API works and a restart cannot revive a revoked or expired environment
-token. Recovery is a new environment value. A backup restore preserves the
+authenticating but remain listed for audit. A backup restore preserves the
 running instance's token rows rather than the bundle's, so an old snapshot does
 not resurrect a revoked credential.
 

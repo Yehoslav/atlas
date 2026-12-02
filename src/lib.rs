@@ -186,9 +186,14 @@ impl AppState {
         backup::spawn_restore_cleanup(state.clone());
 
         state.seed_environment_token().await?;
-        if state.store.active_token_count(unix_now()?).await? == 0 {
+        let now = unix_now()?;
+        if state.store.active_token_count(now).await? == 0 {
             tracing::warn!(
                 "no API token is active; bootstrap is open to loopback and the container network until the first token is created. Set ATLAS_API_TOKEN before exposing the API."
+            );
+        } else if state.store.active_permanent_token_count().await? == 0 {
+            tracing::warn!(
+                "every active API token expires; create a token without an expiry before the last one runs out"
             );
         }
 

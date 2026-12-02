@@ -11577,22 +11577,31 @@ mod tests {
         let (status, _) = send(&router, authorized("GET", "/api/v1/tokens")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-        let bootstrap = || {
+        let bootstrap = |body: &'static str| {
             Request::builder()
                 .method("POST")
                 .uri("/api/v1/tokens/bootstrap")
-                .body(Body::empty())
+                .header("content-type", "application/json")
+                .body(Body::from(body))
                 .unwrap()
         };
-        let (status, first) = send(&router, bootstrap()).await;
+        // The first token is the permanent anchor; it cannot be created with
+        // an expiry that would eventually empty the active set.
+        let (status, error) = send(&router, bootstrap(r#"{"expires_in_days":30}"#)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"]["code"], "invalid_token_expiry");
+
+        let (status, first) = send(&router, bootstrap("{}")).await;
         assert_eq!(status, StatusCode::CREATED, "{first}");
         let first_id = first["id"].as_str().unwrap().to_owned();
         let first_secret = first["token"].as_str().unwrap().to_owned();
         assert!(first_secret.starts_with("atlas_"));
+        assert_eq!(first["expires_at"], serde_json::Value::Null);
         assert_ne!(first_id, first_secret);
 
-        // Bootstrap closes as soon as one active token exists.
-        let (status, error) = send(&router, bootstrap()).await;
+        // Bootstrap closes once any token has been stored, even if none stays
+        // active later.
+        let (status, error) = send(&router, bootstrap("{}")).await;
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
         assert_eq!(error["error"]["code"], "bootstrap_closed");
 
@@ -11614,15 +11623,41 @@ mod tests {
             "a list never repeats a secret"
         );
 
-        // Rolling: create the replacement while the old one still works.
-        let create = Request::builder()
-            .method("POST")
-            .uri("/api/v1/tokens")
-            .header("authorization", format!("Bearer {first_secret}"))
-            .header("content-type", "application/json")
-            .body(Body::from(r#"{"name":"consumer","expires_in_days":30}"#))
-            .unwrap();
-        let (status, second) = send(&router, create).await;
+        let create = |body: &'static str| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tokens")
+                .header("authorization", format!("Bearer {first_secret}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        // An expiring credential is allowed only because the permanent first
+        // token remains.
+        let (status, expiring) = send(
+            &router,
+            create(r#"{"name":"expiring","expires_in_days":30}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{expiring}");
+        let expiring_id = expiring["id"].as_str().unwrap().to_owned();
+
+        // The permanent anchor cannot be revoked while only expiring tokens
+        // would remain.
+        let (status, error) = send(
+            &router,
+            auth(
+                "DELETE",
+                &format!("/api/v1/tokens/{first_id}"),
+                &first_secret,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["error"]["code"], "last_permanent_token");
+
+        // Rolling: create the permanent replacement while the old one works.
+        let (status, second) = send(&router, create(r#"{"name":"consumer"}"#)).await;
         assert_eq!(status, StatusCode::CREATED, "{second}");
         let second_id = second["id"].as_str().unwrap().to_owned();
         let second_secret = second["token"].as_str().unwrap().to_owned();
@@ -11644,8 +11679,19 @@ mod tests {
         let (status, _) = send(&router, auth("GET", "/api/v1/tokens", &first_secret)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
+        let (status, _) = send(
+            &router,
+            auth(
+                "DELETE",
+                &format!("/api/v1/tokens/{expiring_id}"),
+                &second_secret,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
         // The last active credential cannot be revoked, because that would
-        // turn an accidental rotation into an open bootstrap.
+        // leave the instance without one.
         let (status, error) = send(
             &router,
             auth(

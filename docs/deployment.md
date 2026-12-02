@@ -262,8 +262,12 @@ and Atlas are on different machines:
   route is the boundary.
 - Keep the token only in the consumer's server-side secret store. Rotate on a
   schedule with `POST /api/v1/tokens`, switch the consumer, then revoke the old
-  id. Use `expires_in_days` for credentials that should not outlive a
-  deployment, and watch `last_used_at` for an old token that is still in use.
+  id. When replacing the first permanent token, create the replacement without
+  `expires_in_days` first; after that new anchor is active, shorter-lived
+  credentials are allowed. The first token is permanent by design, and an
+  expiring token requires a non-expiring active token to remain, so the
+  instance cannot age itself into zero active credentials. Watch
+  `last_used_at` for an old token that is still in use.
 - Monitor repeated `401` and `403` responses, and keep the data directory and
   backup archives private. The archive holds token hashes and usage metadata
   even though a secret cannot be recovered from it.
