@@ -9,13 +9,14 @@ mod media;
 mod model;
 mod settings;
 mod store;
+mod token;
 
 use std::{
     collections::HashMap,
     error::Error,
     path::{Path, PathBuf},
     sync::{
-        Arc, Weak,
+        Arc, LazyLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -184,6 +185,18 @@ impl AppState {
 
         backup::spawn_restore_cleanup(state.clone());
 
+        state.seed_environment_token().await?;
+        let now = unix_now()?;
+        if state.store.active_token_count(now).await? == 0 {
+            tracing::warn!(
+                "no API token is active; bootstrap is open to loopback and the container network until the first token is created. Set ATLAS_API_TOKEN before exposing the API."
+            );
+        } else if state.store.active_permanent_token_count().await? == 0 {
+            tracing::warn!(
+                "every active API token expires; create a token without an expiry before the last one runs out"
+            );
+        }
+
         match state.purge_expired_trash().await {
             Ok(0) => {}
             Ok(purged) => tracing::info!(purged, "purged expired trashed assets at startup"),
@@ -225,6 +238,38 @@ impl AppState {
 
     pub(crate) fn config(&self) -> Arc<Config> {
         self.config.load_full()
+    }
+
+    /// Apply `ATLAS_API_TOKEN` as a bootstrap credential when no stored token
+    /// is active. It becomes an ordinary hashed row, so it can be rotated away
+    /// through the API. A secret that was already stored and then revoked or
+    /// expired is not revived by a restart; recovery needs a new environment
+    /// value.
+    pub(crate) async fn seed_environment_token(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let config = self.config();
+        let Some(token) = config.api_token.as_deref() else {
+            return Ok(());
+        };
+        let now = unix_now()?;
+        let id = token::random_id().map_err(|error| {
+            std::io::Error::other(format!("cannot generate a token id: {error}"))
+        })?;
+        match self
+            .store
+            .seed_environment_token(&id, &token::hash(token), "environment", now)
+            .await
+        {
+            Ok(true) => tracing::info!(
+                "seeded the API token from ATLAS_API_TOKEN; it is now a normal stored token"
+            ),
+            Ok(false) => {
+                tracing::debug!(
+                    "ATLAS_API_TOKEN was not applied; a token is active or this secret was already stored and is now revoked or expired"
+                )
+            }
+            Err(error) => return Err(Box::new(error)),
+        }
+        Ok(())
     }
 
     pub(crate) fn image_processor(&self) -> Arc<ImageProcessor> {
@@ -571,6 +616,9 @@ pub fn app(state: AppState) -> Router {
             settings::update_settings,
             settings::delete_settings
         ))
+        .routes(routes!(token::create_token, token::list_tokens))
+        .routes(routes!(token::bootstrap_token))
+        .routes(routes!(token::revoke_token))
         .routes(routes!(api::list_trash))
         .routes(routes!(api::get_original))
         .routes(routes!(api::get_rendition))
@@ -584,13 +632,125 @@ pub fn app(state: AppState) -> Router {
     // of the same state replaces the first document.
     state.openapi.store(Some(Arc::new(document)));
     let router = router.with_state(state.clone());
-    // Everything holds a read guard; the apply route itself bypasses this and
-    // takes the write guard, so no request reads or writes the store while a
-    // restore swaps its database and directories.
-    router.layer(axum::middleware::from_fn_with_state(
-        state,
-        hold_restore_gate,
-    ))
+    // The access guard is the outer layer, so a request from outside the local
+    // trust boundary is refused before it can wait on instance state.
+    router
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            hold_restore_gate,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            guard_api_access,
+        ))
+}
+
+/// The peer address observed by the access guard, carried to handlers that
+/// want it for a log line. The extension is always present after this layer,
+/// with `None` when the router is driven in process without connection info.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RequestPeer(pub(crate) Option<std::net::SocketAddr>);
+
+/// Keep a local-only instance from accepting API requests from another host.
+///
+/// Atlas cannot see the host's port mapping or the reverse proxy's route
+/// table, so exposure is inferred from the connection it receives. Loopback is
+/// always local; inside a container, a private bridge peer is local too, which
+/// is how a port published on the same host reaches Atlas. This is best-effort:
+/// a published port or userland proxy can make an outside caller appear as the
+/// bridge gateway. Any other peer is refused until the operator sets
+/// `ATLAS_API_EXPOSED=true`. When that flag is set, startup also requires a
+/// bootstrap token, so the decision cannot be made by accident.
+///
+/// Public media, `/healthz` and `/readyz` are not part of this guard. Every
+/// `/api/v1/` path, including the OpenAPI document and token bootstrap, is.
+async fn guard_api_access(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let guarded = {
+        let path = request.uri().path();
+        path == "/api/v1" || path.starts_with("/api/v1/")
+    };
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|axum::extract::ConnectInfo(address)| *address);
+    request.extensions_mut().insert(RequestPeer(peer));
+
+    if !guarded || state.config().api_exposed {
+        return next.run(request).await;
+    }
+
+    // Tests and in-process consumers build the router without connection
+    // information. Treat that as local; a real socket served by `main` always
+    // carries it.
+    let local = peer.is_none_or(|peer| {
+        peer.ip().is_loopback() || (is_containerized() && container_peer_is_local(peer.ip()))
+    });
+    if local {
+        return next.run(request).await;
+    }
+
+    error::ApiError::new(
+        StatusCode::FORBIDDEN,
+        "api_not_exposed",
+        "This Atlas instance is local-only; set ATLAS_API_EXPOSED=true and ATLAS_API_TOKEN to accept API requests from another host.",
+    )
+    .into_response()
+}
+
+/// A container is the one common case where the API is reached through a
+/// private bridge address that is still the same host. A host install gets no
+/// such allowance: only loopback is local there, so a consumer on another
+/// machine must make the exposure decision explicitly.
+fn is_containerized() -> bool {
+    static CONTAINERIZED: LazyLock<bool> = LazyLock::new(|| {
+        Path::new("/.dockerenv").exists()
+            || Path::new("/run/.containerenv").exists()
+            || std::env::var_os("KUBERNETES_SERVICE_HOST").is_some()
+    });
+    *CONTAINERIZED
+}
+
+/// Whether a peer is on the container's own private subnet.
+///
+/// A consumer container arrives from another address on the same network, and
+/// a published port on the same host can arrive from the gateway. Both are
+/// treated as local, which is best-effort rather than a network boundary: a
+/// userland proxy can make an outside caller look like the gateway too. Docker's
+/// default networks are `/16`, and the local address is discovered from the
+/// route table without sending a packet, so a different machine on another
+/// private network is not admitted merely for being private.
+fn container_peer_is_local(peer: std::net::IpAddr) -> bool {
+    let std::net::IpAddr::V4(peer) = peer else {
+        return false;
+    };
+    if !peer.is_private() && !peer.is_link_local() {
+        return false;
+    }
+    let Some(local) = local_ipv4() else {
+        return false;
+    };
+    let local = local.octets();
+    let peer = peer.octets();
+    local[0] == peer[0] && local[1] == peer[1]
+}
+
+/// The address the host would use for an outbound connection.
+fn local_ipv4() -> Option<std::net::Ipv4Addr> {
+    static LOCAL: LazyLock<Option<std::net::Ipv4Addr>> = LazyLock::new(|| {
+        // TEST-NET-1 is not routable; connecting a UDP socket only asks the
+        // kernel to choose a source address and sends no packet.
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect("192.0.2.1:9").ok()?;
+        match socket.local_addr().ok()? {
+            std::net::SocketAddr::V4(address) => Some(*address.ip()),
+            std::net::SocketAddr::V6(_) => None,
+        }
+    });
+    *LOCAL
 }
 
 /// Keep a restore from swapping files under an in-flight request.

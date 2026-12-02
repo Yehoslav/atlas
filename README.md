@@ -35,14 +35,21 @@ One Atlas instance per site, on the same host as the site, with its data
 directory on local persistent storage. The API needs a bearer token, which
 stays on the server or in a CLI and never reaches browser code; the media URLs
 under `/media/` are public and served by a reverse proxy in front of both
-processes. Metadata lives in SQLite next to the files, because the two are
-useless separately.
+processes. Tokens are hashed in SQLite and managed through the API, so a fresh
+instance can start with no environment file and create its first token from a
+local request. Until the first token has ever been stored, bootstrap is
+unauthenticated and the first caller wins. The local-only guard is best-effort,
+and a published Docker port can make an outside caller look like the bridge
+gateway; do not publish the API port until a token exists. A deployment whose
+API is reachable from another host must say so explicitly with
+`ATLAS_API_EXPOSED=true` and keep `ATLAS_API_TOKEN` in its environment. Metadata
+lives in SQLite next to the files, because the two are useless separately.
 
 ## What it deliberately does not do, and why
 
 | Not in Atlas | Why |
 | --- | --- |
-| No browser UI inside Atlas | The API token is permanent, and a browser-facing upload needs a grant flow. An operator interface belongs to the consuming site's own application — `examples/cms-admin/` is one, written as an ordinary consumer. |
+| No browser UI inside Atlas | A browser-facing upload needs a grant flow, and a bearer token that an operator or consumer uses is still too broad to hand to a page. An operator interface belongs to the consuming site's own application — `examples/cms-admin/` is one, written as an ordinary consumer. |
 | No camera RAW | RAW decoders are the least reliable corner of ImageMagick, and a half-decoded RAW is a permanently broken original. Convert first. |
 | No upscaling; fixed width profiles | Resizing on demand is a CPU denial-of-service and an unbounded storage multiplier. Fixed profiles are predictable, cacheable and enumerable. |
 | No arbitrary transforms, no crop, no art direction | Every crop depends on the consuming site's layout, which Atlas does not know. Consumers supply their own `sizes` and `srcset`. |
@@ -57,11 +64,26 @@ useless separately.
 
 ```sh
 nix develop
+cargo run
+```
+
+A fresh instance has no token. Create the first one from a local request; the
+secret is returned once and stored only as a hash:
+
+```sh
+TOKEN=$(curl -sS -X POST http://127.0.0.1:3000/api/v1/tokens/bootstrap \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+```
+
+Or set `ATLAS_API_TOKEN` before the first start. It seeds the stored token set
+once, becomes an ordinary token, and can be rotated away later:
+
+```sh
 export ATLAS_API_TOKEN='a-long-random-secret'
 cargo run
 ```
 
-Or put the settings in a file, so they do not have to be exported every time:
+Other settings can go in a file, so they do not have to be exported every time:
 
 ```sh
 cp .env.example .env
@@ -73,7 +95,7 @@ In another shell:
 
 ```sh
 curl -X POST \
-  -H "Authorization: Bearer $ATLAS_API_TOKEN" \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: image/png' \
   --data-binary @photo.png \
   http://127.0.0.1:3000/api/v1/images

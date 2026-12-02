@@ -31,8 +31,10 @@ vulnerability shortly after.
   checks are the boundary. Anything that gets past them is worth knowing
   about.
 - **Credential handling.** The API token authorises every write. Anything that
-  reveals it, accepts it from somewhere it should not, or lets it reach a
-  browser is a vulnerability.
+  reveals it, accepts it from somewhere it should not, lets it reach a browser,
+  or lets a revoked or expired token authenticate again is a vulnerability.
+  Token secrets are stored only as hashes; the token-management routes are
+  operator-equivalent authority.
 - **Deletion and retention.** Bytes that should be gone, or should still be
   there and are not, are worth a report: the trash lifecycle and the pin
   mechanism are what stand between a mistaken delete and a broken page.
@@ -63,12 +65,31 @@ upgrading is a matter of replacing a binary and letting the migrations run.
 ## Deployment notes worth repeating
 
 - Run Atlas on loopback, behind the site's HTTPS reverse proxy, and route
-  `/media/` publicly while keeping the API server-side.
+  `/media/` publicly while keeping the API server-side. A host install treats
+  only loopback as local; a container also treats its private bridge network as
+  local. If another machine must reach the API, set `ATLAS_API_EXPOSED=true`
+  and keep `ATLAS_API_TOKEN` set; use TLS, a firewall or an allowlist in front
+  of it as well.
 - Keep the data directory private to the service account. Atlas refuses to
   start if an existing, non-empty data directory is readable by other users.
 - Keep the API token out of browser code and out of version control. It is a
   bearer token: whoever holds it can upload, delete and change every asset.
+  Rotate it through `/api/v1/tokens` by creating the replacement before
+  revoking the old id, and store secrets in the consumer, not in Atlas.
+- Bootstrap is unauthenticated until the first token has ever been stored, and
+  the first caller wins. Never publish the API port or attach Atlas to an
+  untrusted network before a token exists. The local-only guard is best-effort:
+  a published Docker port or userland proxy can make an outside caller appear
+  as the bridge gateway on the container's subnet. Set `ATLAS_API_TOKEN` first,
+  or let the intended consumer bootstrap over the private container network
+  before publishing anything. The first token cannot expire, so bootstrap does
+  not reopen when later tokens age out. An unexpected
+  `POST /api/v1/tokens/bootstrap` is a compromise: the new token is
+  operator-equivalent, and Atlas logs its id and source address.
 - Back up the database and the media directory together, and drill the
   restore. The API's backup routes and the manual runbook in
   [`docs/deployment.md`](docs/deployment.md) have the details; a backup that
-  has never been restored is not a backup.
+  has never been restored is not a backup. The archive contains token hashes
+  and usage metadata, so protect it even though it cannot reveal a usable
+  secret; an apply preserves the running instance's credentials rather than the
+  snapshot's.

@@ -368,18 +368,18 @@ test("low-level requests reject paths that could escape the configured origin", 
   );
 });
 
-test("assertCompatible accepts alpha.4 and later compatible releases", () => {
-  assert.equal(assertCompatible({ api: 1, version: "0.1.0-alpha.4" }), true);
+test("assertCompatible requires API 2 and an alpha.4-or-later server", () => {
+  assert.equal(assertCompatible({ api: 2, version: "0.1.0-alpha.4" }), true);
   assert.equal(
-    assertCompatible({ api: 1, version: "0.1.0-alpha.10" }),
+    assertCompatible({ api: 2, version: "0.1.0-alpha.10" }),
     true,
   );
   assert.throws(
-    () => assertCompatible({ api: 2, version: "0.1.0-alpha.4" }),
-    /expected api 1/,
+    () => assertCompatible({ api: 1, version: "0.1.0-alpha.4" }),
+    /expected api 2/,
   );
   assert.throws(
-    () => assertCompatible({ api: 1, version: "0.1.0-alpha.3" }),
+    () => assertCompatible({ api: 2, version: "0.1.0-alpha.3" }),
     /older than the minimum/,
   );
 });

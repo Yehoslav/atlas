@@ -1,4 +1,4 @@
-export const ATLAS_API = 1;
+export const ATLAS_API = 2;
 export const MIN_ATLAS_VERSION = "0.1.0-alpha.4";
 
 /**

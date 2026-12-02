@@ -56,7 +56,7 @@ pub(crate) async fn apply_restore(
     headers: HeaderMap,
     AxumPath(upload_id): AxumPath<String>,
 ) -> Result<Json<AppliedRestore>, ApiError> {
-    api::authorize(&state, &headers)?;
+    api::authorize(&state, &headers).await?;
     let upload_id = parse_upload_id(&upload_id)?;
     // Detach the swap from the connection: a disconnect must not release the
     // write gate or abort the file moves halfway through.
@@ -132,6 +132,15 @@ async fn apply_inner(state: &AppState, upload_id: &str) -> Result<Json<AppliedRe
 
     // Stop the pool before moving the database file: an open SQLite handle
     // with a `-wal` beside it would otherwise follow the wrong file.
+    //
+    // Credentials belong to this instance, not to the media snapshot: keep the
+    // current rows so a restore cannot resurrect a token revoked since the
+    // bundle was written.
+    let current_tokens = state
+        .store
+        .list_api_tokens()
+        .await
+        .map_err(ApiError::internal)?;
     state.store.close_pool().await;
 
     let swapped = swap_in(&data_dir, &tree, &rollback, &live_db).await;
@@ -167,6 +176,48 @@ async fn apply_inner(state: &AppState, upload_id: &str) -> Result<Json<AppliedRe
             "The restored database could not be opened: {error}"
         )));
     }
+
+    // Credentials are instance-local. Replace the bundle's snapshot with the
+    // rows this process had, then let the environment bootstrap apply if the
+    // instance had no token at all.
+    if let Err(error) = state.store.replace_api_tokens(&current_tokens).await {
+        tracing::error!(%error, "could not preserve API tokens across restore; rolling back");
+        if let Err(rollback_error) =
+            rollback_and_reload(state, &data_dir, &rollback, &live_db).await
+        {
+            tracing::error!(
+                ?rollback_error,
+                "restore rollback failed; live instance needs manual recovery"
+            );
+            return Err(ApiError::internal(
+                "The restored database failed and the previous files could not be restored; stop Atlas and recover from the deployment runbook.",
+            ));
+        }
+        return Err(ApiError::internal(
+            "The restore could not preserve the current API tokens; the previous instance was restored.",
+        ));
+    }
+    if let Err(error) = state.seed_environment_token().await {
+        tracing::error!(%error, "could not apply the environment token after restore; rolling back");
+        if let Err(rollback_error) =
+            rollback_and_reload(state, &data_dir, &rollback, &live_db).await
+        {
+            tracing::error!(
+                ?rollback_error,
+                "restore rollback failed; live instance needs manual recovery"
+            );
+            return Err(ApiError::internal(
+                "The restored database failed and the previous files could not be restored; stop Atlas and recover from the deployment runbook.",
+            ));
+        }
+        return Err(ApiError::internal(
+            "The restore could not apply the environment token; the previous instance was restored.",
+        ));
+    }
+    tracing::info!(
+        tokens = current_tokens.len(),
+        "preserved the running API tokens across the restore"
+    );
 
     // The new database opened and passed its checks. Removing the journal is
     // the commit point: from here a restart keeps the restored instance.

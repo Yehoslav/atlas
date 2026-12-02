@@ -379,7 +379,8 @@ mod tests {
         Config {
             listen_addr: "127.0.0.1:0".to_owned(),
             data_dir,
-            api_token: "prototype-test-token".to_owned(),
+            api_token: Some("prototype-test-token".to_owned()),
+            api_exposed: false,
             id_length: 18,
             max_image_bytes: 1024 * 1024,
             max_document_bytes: 1024,
@@ -611,6 +612,19 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED, "{backup}");
         let backup_id = backup["id"].as_str().unwrap().to_owned();
 
+        // A credential created after the snapshot must survive the restore;
+        // credentials belong to the running instance, not to the bundle.
+        let create_token = Request::builder()
+            .method("POST")
+            .uri("/api/v1/tokens")
+            .header("authorization", "Bearer prototype-test-token")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"name":"runtime"}"#))
+            .unwrap();
+        let (status, created_token) = send(&router, create_token).await;
+        assert_eq!(status, StatusCode::CREATED, "{created_token}");
+        let runtime_secret = created_token["token"].as_str().unwrap().to_owned();
+
         let (status, list) = send(&router, request("GET", "/api/v1/backups")).await;
         assert_eq!(status, StatusCode::OK, "{list}");
         assert_eq!(list["backups"][0]["id"], backup_id);
@@ -653,6 +667,27 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{applied}");
+
+        let runtime_tokens = Request::builder()
+            .method("GET")
+            .uri("/api/v1/tokens")
+            .header("authorization", format!("Bearer {runtime_secret}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, tokens) = send(&router, runtime_tokens).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a token created after the snapshot must survive the restore: {tokens}"
+        );
+        assert!(
+            tokens["tokens"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|token| token["name"] == "runtime"),
+            "{tokens}"
+        );
 
         let (status, listing) = send(&router, request("GET", "/api/v1/documents?limit=10")).await;
         assert_eq!(status, StatusCode::OK, "{listing}");

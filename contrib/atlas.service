@@ -8,9 +8,9 @@ Type=simple
 User=atlas
 Group=atlas
 
-# The token and the deployment's settings live in a file, not in the unit and
-# not on the command line: a command line is visible to every process on the
-# host. The file is read once, at start.
+# The deployment's settings, and optionally its bootstrap token, live in a file,
+# not in the unit and not on the command line: a command line is visible to
+# every process on the host. The file is read once, at start.
 EnvironmentFile=/etc/atlas/atlas.env
 
 # The data directory, with its owner and its mode. `StateDirectory` creates
