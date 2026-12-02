@@ -132,6 +132,7 @@ its `mediaBaseUrl`.
 
 | Client | Atlas `api` | Minimum Atlas |
 | --- | ---: | --- |
+| `0.2.x` | `2` | `0.1.0-alpha.4` |
 | `0.1.x` | `1` | `0.1.0-alpha.4` |
 
 The client exports `ATLAS_API`, `MIN_ATLAS_VERSION`, and `assertCompatible()`.
