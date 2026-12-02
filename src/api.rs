@@ -120,7 +120,7 @@ pub(super) async fn openapi(
 /// request/response field of a consumer-visible route changes or disappears —
 /// never for an additive field or route. It is a promise to be honest about
 /// breaking changes, not a promise that there are none.
-pub(crate) const API_COMPATIBILITY: u32 = 1;
+pub(crate) const API_COMPATIBILITY: u32 = 2;
 
 /// Readiness plus the contract a consumer gates a deploy on.
 ///
@@ -4389,7 +4389,8 @@ pub(super) async fn get_original(
     security(()),
     params(("id" = String, Path), ("rendition" = String, Path, description = "The rendition name, e.g. w320."), RenditionQuery),
     responses((status = 200, description = "The selected representation.", content_type = "application/octet-stream"),
-        (status = 404, description = "No such asset or rendition.", body = ErrorResponse))
+        (status = 404, description = "No such asset or rendition.", body = ErrorResponse),
+        (status = 406, description = "No stored format matches the request.", body = ErrorResponse))
 )]
 pub(super) async fn get_rendition(
     State(state): State<AppState>,
@@ -4701,10 +4702,11 @@ fn map_media_error(error: MediaError) -> ApiError {
 
 /// Choose the stored representation for an `Accept` header.
 ///
-/// A format the caller names outright wins by quality. A wildcard, a missing
-/// header, or a header naming only formats this instance does not generate
-/// uses the conventional fallback, so a narrow configuration never answers a
-/// rendition request with "no acceptable format".
+/// A format the caller names outright wins by quality. A missing header or a
+/// wildcard uses the conventional fallback, so a narrow configuration can
+/// still answer `Accept: */*`. A header that excludes every stored
+/// representation — by naming only formats this instance does not have, or by
+/// giving every one `q=0` — is not acceptable and selects nothing.
 fn select_format<'a>(
     headers: &HeaderMap,
     choices: &[&'a RenditionRecord],
@@ -4751,18 +4753,22 @@ fn select_format<'a>(
         return Some(choice);
     }
 
-    let wildcard_accepts = candidates.iter().any(|choice| {
-        accepted_quality_with_wildcards(accept, choice.format.mime_type())
-            .is_some_and(|quality| quality > 0.0)
-    });
-    if wildcard_accepts {
-        return fallback;
+    // No named format is acceptable. A wildcard still may be, but an exact
+    // `q=0` for a representation overrides a broader wildcard for it, which
+    // is why each candidate's effective quality is checked individually.
+    let wildcard_choices: Vec<&RenditionRecord> = candidates
+        .iter()
+        .copied()
+        .filter(|choice| {
+            accepted_quality_with_wildcards(accept, choice.format.mime_type())
+                .is_some_and(|quality| quality > 0.0)
+        })
+        .collect();
+    if !wildcard_choices.is_empty() {
+        return fallback_choice(&wildcard_choices, configured);
     }
 
-    // The header named only formats this instance does not have. Serving a
-    // configured one is better than answering "no acceptable format" on an
-    // instance whose configuration makes a fallback impossible.
-    fallback
+    None
 }
 
 /// The conventional answer when the caller does not name a format.
@@ -5163,7 +5169,7 @@ mod tests {
     }
 
     #[test]
-    fn format_negotiation_never_reaches_no_acceptable_format() {
+    fn format_negotiation_falls_back_only_when_accept_allows_it() {
         let choices = [
             rendition(RenditionFormat::Webp),
             rendition(RenditionFormat::Avif),
@@ -5171,14 +5177,7 @@ mod tests {
         let choices: Vec<_> = choices.iter().collect();
         let configured = [RenditionFormat::Webp];
 
-        for accept in [
-            None,
-            Some("image/avif"),
-            Some("image/jpeg"),
-            Some("image/*"),
-            Some("*/*"),
-            Some("image/webp;q=0"),
-        ] {
+        for accept in [None, Some("*/*"), Some("image/*")] {
             let mut headers = HeaderMap::new();
             if let Some(accept) = accept {
                 headers.insert(ACCEPT, HeaderValue::from_static(accept));
@@ -5191,10 +5190,58 @@ mod tests {
                 "{accept:?} should fall back to the configured format"
             );
         }
+
+        for accept in [
+            "image/avif",
+            "image/jpeg",
+            "image/webp;q=0",
+            "application/json",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT, HeaderValue::from_static(accept));
+            assert!(
+                select_format(&headers, &choices, &configured).is_none(),
+                "{accept} excludes every stored format and should select nothing"
+            );
+        }
     }
 
     #[test]
-    fn format_negotiation_honours_a_named_format_and_falls_back_to_conventional() {
+    fn an_explicit_exclusion_does_not_override_another_acceptable_format() {
+        let choices = [
+            rendition(RenditionFormat::Jxl),
+            rendition(RenditionFormat::Webp),
+            rendition(RenditionFormat::Png),
+        ];
+        let choices: Vec<_> = choices.iter().collect();
+        let configured = [
+            RenditionFormat::Png,
+            RenditionFormat::Webp,
+            RenditionFormat::Jxl,
+        ];
+
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("image/webp;q=0, */*"));
+        assert_eq!(
+            select_format(&headers, &choices, &configured)
+                .unwrap()
+                .format,
+            RenditionFormat::Png,
+            "WebP is refused, so the conventional fallback among the rest is PNG"
+        );
+
+        headers.insert(ACCEPT, HeaderValue::from_static("image/png;q=0, image/*"));
+        assert_eq!(
+            select_format(&headers, &choices, &configured)
+                .unwrap()
+                .format,
+            RenditionFormat::Webp,
+            "with PNG and JPEG excluded, the first configured format is WebP"
+        );
+    }
+
+    #[test]
+    fn format_negotiation_honours_a_named_format_and_refuses_an_unavailable_one() {
         let choices = [
             rendition(RenditionFormat::Jxl),
             rendition(RenditionFormat::Webp),
@@ -5219,14 +5266,11 @@ mod tests {
             RenditionFormat::Png
         );
 
-        // The header names only an unconfigured format, so the fallback rule
-        // picks PNG ahead of the first configured format (WebP).
+        // The header names only a format this instance does not store.
         headers.insert(ACCEPT, HeaderValue::from_static("image/avif"));
-        assert_eq!(
-            select_format(&headers, &choices, &configured)
-                .unwrap()
-                .format,
-            RenditionFormat::Png
+        assert!(
+            select_format(&headers, &choices, &configured).is_none(),
+            "a named format the asset does not have is not acceptable"
         );
 
         // A stored format that is no longer configured is still servable.
@@ -6205,7 +6249,11 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(error["error"]["code"], "asset_not_found");
 
-        // The original is untouched and still served.
+        // The original is untouched and still served. Compare its bytes to
+        // the upload rather than its size to a negotiated rendition: the
+        // fallback for this opaque PNG is JPEG, and a flat-colour JPEG can be
+        // larger than the source PNG, so a size comparison would test the
+        // fallback choice instead of "the original was preserved".
         let (status, headers, body) = fetch(&router, &format!("/media/{id}/original")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers["content-type"], "image/png");
@@ -7795,7 +7843,7 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["ok"], true);
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(body["api"], 1);
+        assert_eq!(body["api"], 2);
         assert_eq!(body["rendition_widths"], json!([320, 640]));
         let mut formats: Vec<&str> = body["formats"]
             .as_array()
@@ -7921,7 +7969,7 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["ok"], false);
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(body["api"], 1);
+        assert_eq!(body["api"], 2);
         assert_eq!(body["reason"], "metadata_database_unreachable");
         assert!(
             body.get("rendition_widths").is_none(),
@@ -11661,8 +11709,8 @@ mod tests {
         assert_eq!(fallback.status(), StatusCode::OK);
         assert_eq!(fallback.headers()["content-type"], "image/jpeg");
 
-        // A header that names nothing this instance stores is not a dead end:
-        // a configured instance always has a conventional fallback.
+        // A header that names nothing this instance stores is a 406, not a
+        // silently different format.
         let unacceptable = router
             .oneshot(
                 Request::builder()
@@ -11673,15 +11721,14 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(unacceptable.status(), StatusCode::OK);
-        assert_eq!(unacceptable.headers()["content-type"], "image/jpeg");
+        assert_eq!(unacceptable.status(), StatusCode::NOT_ACCEPTABLE);
         assert_eq!(unacceptable.headers()["vary"], "Accept");
     }
 
-    /// A WebP-only instance has no conventional fallback, so every `Accept`
-    /// header that does not name WebP still has to be answered with WebP.
+    /// A WebP-only instance still answers a wildcard with WebP, but an
+    /// explicit format it does not have, or an explicit refusal, is a 406.
     #[tokio::test]
-    async fn a_webp_only_instance_never_answers_no_acceptable_format() {
+    async fn a_webp_only_instance_falls_back_only_when_accept_allows_it() {
         let directory = tempfile::tempdir().unwrap();
         let image = write_test_image(&directory.path().join("source.png"), "640x480");
         let mut config = test_config(directory.path().join("atlas"));
@@ -11694,13 +11741,7 @@ mod tests {
         assert_eq!(body["renditions"][0]["formats"], json!(["webp"]));
         let id = body["id"].as_str().unwrap();
 
-        for accept in [
-            None,
-            Some("*/*"),
-            Some("image/*"),
-            Some("image/avif"),
-            Some("image/jpeg"),
-        ] {
+        for accept in [None, Some("*/*"), Some("image/*")] {
             let (status, headers, bytes) =
                 fetch_with(&router, &format!("/media/{id}/w320"), accept).await;
             assert_eq!(status, StatusCode::OK, "Accept: {accept:?}");
@@ -11709,6 +11750,17 @@ mod tests {
                 "Accept: {accept:?} should fall back to the configured format"
             );
             assert!(!bytes.is_empty());
+        }
+
+        for accept in ["image/avif", "image/jpeg", "image/webp;q=0"] {
+            let (status, headers, _) =
+                fetch_with(&router, &format!("/media/{id}/w320"), Some(accept)).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_ACCEPTABLE,
+                "Accept: {accept} names nothing this instance can serve"
+            );
+            assert_eq!(headers["vary"], "Accept");
         }
     }
 }

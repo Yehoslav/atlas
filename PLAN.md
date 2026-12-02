@@ -502,12 +502,12 @@ configured.
   their rows record, and leaves the trash otherwise untouched.
 
 HTTP errors use a small JSON envelope. Relevant statuses include `401`
-unauthorized, `409` when a purged asset cannot be restored, `413` upload too
+unauthorized, `406` when the `Accept` header excludes every stored
+representation, `409` when a purged asset cannot be restored, `413` upload too
 large, `415` unsupported/mismatched media type, `422` invalid or
 unprocessable media, and `507 insufficient_storage` when the data volume is
-below its configured free-space floor. A rendition request selects a stored
-configured format or a conventional fallback rather than answering `406`. Two
-`404` codes separate "no such asset"
+below its configured free-space floor. A missing `Accept` header or a wildcard
+still uses the conventional fallback. Two `404` codes separate "no such asset"
 (`asset_not_found`) from "that asset holds no rendition this narrow"
 (`rendition_not_found`, which lists the stored widths); a third
 (`job_not_found`) covers an unknown re-render or upload job id, and `503
@@ -576,9 +576,9 @@ do with media, and only a consumer with its own content database can answer.
 - ImageMagick failures/timeouts and database failures do not publish partial
   assets; startup cleanup handles unindexed directories left by a crash.
 - Auto-format negotiation honors `Accept` quality values, emits `Vary: Accept`,
-  uses the conventional fallback for wildcards and for formats the instance
-  does not generate, and never answers a configured instance with "no
-  acceptable format".
+  uses the conventional fallback for a missing header or an accepted wildcard,
+  and answers `406` when the header excludes every stored representation,
+  including an explicit `q=0`.
 - Public resolution rejects non-base36 or wrong-length IDs with `404` and cannot
   traverse outside the media root; validators and byte ranges refer to the
   selected stored representation.

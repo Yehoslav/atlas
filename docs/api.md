@@ -373,14 +373,14 @@ curl http://127.0.0.1:3000/media/4f2k9xq7m1b8w3z0pd/w64
 The format is negotiated from `Accept` among the formats this instance
 generates. An explicitly named format wins by quality, so
 `Accept: image/avif, image/webp;q=0.8` answers AVIF. A wildcard (`image/*` or
-`*/*`) says only that an image is acceptable, so it answers the conventional
-fallback: JPEG when configured, otherwise PNG, otherwise the first configured
-format that exists at that width. A request that names only an unconfigured
-format — or no `Accept` header at all — uses that same fallback. A configured
-instance therefore never answers a rendition request with "no acceptable
-format"; a WebP-only instance serves WebP to `Accept: */*` and to a client that
-asks for AVIF. Renderings stored before a configuration change are still served
-when they are all the asset has at that width.
+`*/*`), or no `Accept` header at all, answers the conventional fallback: JPEG
+when configured, otherwise PNG, otherwise the first configured format that
+exists at that width. A request that names only a format this instance does not
+store — or gives every stored format `q=0` — has excluded everything it can be
+given, and answers `406 not_acceptable`. A WebP-only instance therefore serves
+WebP to `Accept: */*`, but refuses `Accept: image/avif` and
+`Accept: image/webp;q=0`. Renderings stored before a configuration change are
+still served when they are all the asset has at that width.
 
 ### Asking for a format by name
 
@@ -646,7 +646,7 @@ leave this on the loopback.
 {
   "ok": true,
   "version": "0.1.0-alpha.4",
-  "api": 1,
+  "api": 2,
   "rendition_widths": [320, 640, 960, 1280],
   "formats": ["jpeg", "png", "webp", "avif", "jxl"],
   "writable": true,
@@ -672,7 +672,7 @@ When the database does not answer, the status is `503` and the body keeps the
 contract, so "down" and "too old" are distinguishable:
 
 ```json
-{"ok":false,"version":"0.1.0-alpha.4","api":1,"reason":"metadata_database_unreachable"}
+{"ok":false,"version":"0.1.0-alpha.4","api":2,"reason":"metadata_database_unreachable"}
 ```
 
 `api` is the compatibility marker. It starts at 1 and is incremented when a
@@ -680,6 +680,15 @@ route, a method, or a request/response field of a consumer-visible route
 changes or disappears — never for an additive field or route. It is a promise
 to be honest about breaking changes, not a promise that there are none.
 `version` is the crate version, the same one the image is labelled with.
+
+Current marker: **2**.
+
+- `2` — `formats` on `/readyz` now names the configured rendition formats this
+  instance generates, not every format the build is able to write. Rendition
+  negotiation returns `406 not_acceptable` when `Accept` explicitly excludes
+  every stored representation; a missing header or wildcard still uses the
+  conventional fallback.
+- `1` — initial public contract.
 
 ## Asking what Atlas can still serve
 
