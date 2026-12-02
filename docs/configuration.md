@@ -34,11 +34,24 @@ the file is loaded on the next start as well. `GET /api/v1/settings` reports
 the effective values, the fields the API owns, and any field the environment
 overrides. A PATCH naming an environment-overridden field is refused with
 `409 environment_override`, because the environment would keep winning.
-`DELETE /api/v1/settings` removes the managed layer and returns to the operator
-file and environment.
+`DELETE /api/v1/settings` removes the managed file and attempts to apply the
+operator configuration; if that fails, the file is restored and the live
+settings stay unchanged.
 `listen_addr`, `data_dir`, `id_length`, `magick_bin`, the API token, and the
 configuration paths remain startup-only and are not accepted by the managed
-file.
+file. They are also preserved from the running process during a settings
+reload, so editing them in `atlas.toml` takes effect only after a restart.
+
+The settings API is an operator-equivalent capability: the bearer token may
+lower the disk-space floor, decompression guards, byte limits, timeouts, and
+conversion concurrency. Treat it like filesystem access to the configuration.
+A corrupt `settings.toml` makes startup fail and `GET`/`PATCH /api/v1/settings`
+return `500`; `DELETE /api/v1/settings` or removing that file restores the
+operator configuration.
+
+Changing `conversion_concurrency` replaces the semaphore. Conversions already
+in flight finish under the old limit, so total concurrency can briefly exceed
+the new value.
 
 ```toml
 # atlas.toml

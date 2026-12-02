@@ -330,7 +330,7 @@ async fn validate(
     Ok(report)
 }
 
-fn configuration_differences(instance: &InstanceFacts, state: &AppState) -> Vec<String> {
+pub(super) fn configuration_differences(instance: &InstanceFacts, state: &AppState) -> Vec<String> {
     let mut differences = Vec::new();
     if instance.id_length != state.config().id_length as u32 {
         differences.push(format!(

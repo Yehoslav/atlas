@@ -101,6 +101,11 @@ pub(crate) async fn get_settings(
 /// Only fields present in the body change; a field managed earlier stays
 /// managed unless it is patched again. Startup-only shape and secrets are not
 /// part of this schema.
+///
+/// This is operator-equivalent authority: a caller may lower the disk-space
+/// floor, decompression guards, byte limits, timeouts, and conversion
+/// concurrency. The token that authenticates uploads is therefore enough to
+/// change every safety limit the deployment has.
 #[utoipa::path(
     patch,
     path = "/api/v1/settings",
@@ -304,6 +309,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(&temporary)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+    }
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
@@ -321,12 +331,12 @@ mod tests {
     // test's awaits, so the test cannot race a configuration reload.
     #![allow(clippy::await_holding_lock)]
 
-    use std::{path::PathBuf, time::Duration};
+    use std::{path::PathBuf, process::Command, time::Duration};
 
     use axum::{
         Router,
         body::{Body, to_bytes},
-        http::{Request, StatusCode, header::AUTHORIZATION},
+        http::{HeaderMap, Request, StatusCode, header::ACCEPT, header::AUTHORIZATION},
     };
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -337,6 +347,15 @@ mod tests {
         model::RenditionFormat,
         test_env::{lock as env_lock, remove_var, set_var},
     };
+
+    /// Remove an environment variable even when an assertion fails.
+    struct RemoveEnvOnDrop(&'static str);
+
+    impl Drop for RemoveEnvOnDrop {
+        fn drop(&mut self) {
+            remove_var(self.0);
+        }
+    }
 
     fn test_config(data_dir: PathBuf) -> Config {
         Config {
@@ -391,6 +410,52 @@ mod tests {
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, value)
+    }
+
+    fn upload_request(content_type: &str, body: Vec<u8>) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/images")
+            .header(AUTHORIZATION, "Bearer prototype-test-token")
+            .header("content-type", content_type)
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    async fn fetch_with(
+        router: &Router,
+        uri: &str,
+        accept: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut request = Request::builder().uri(uri);
+        if let Some(accept) = accept {
+            request = request.header(ACCEPT, accept);
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, headers, body)
+    }
+
+    fn write_test_image(path: &std::path::Path) -> Vec<u8> {
+        let generated = Command::new("magick")
+            .args(["-size", "640x480", "xc:red"])
+            .arg(format!("PNG:{}", path.display()))
+            .output()
+            .unwrap();
+        assert!(
+            generated.status.success(),
+            "could not generate the test image"
+        );
+        std::fs::read(path).unwrap()
     }
 
     #[tokio::test]
@@ -549,11 +614,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_only_fields_survive_a_settings_reload() {
+        let _guard = env_lock();
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("atlas");
+        clear_environment(&data_dir);
+        let atlas = directory.path().join("atlas.toml");
+        std::fs::write(
+            &atlas,
+            "id_length = 20\nlisten_addr = \"0.0.0.0:9999\"\nmagick_bin = \"not-magick\"\n",
+        )
+        .unwrap();
+        let _cleanup = RemoveEnvOnDrop("ATLAS_CONFIG");
+        set_var("ATLAS_CONFIG", &atlas.display().to_string());
+
+        let state = AppState::new(test_config(data_dir)).await.unwrap();
+        let router = app(state.clone());
+
+        let (status, _) = send(
+            &router,
+            request(
+                "PATCH",
+                "/api/v1/settings",
+                Some(json!({"rendition_formats": ["webp"]})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        assert_eq!(
+            state.config().id_length,
+            18,
+            "an unrelated PATCH must not pick up a startup-only config edit"
+        );
+        assert_eq!(state.config().listen_addr, "127.0.0.1:0");
+        assert_eq!(state.config().magick_bin, "magick");
+    }
+
+    #[tokio::test]
+    async fn corrupt_managed_settings_can_be_cleared() {
+        let _guard = env_lock();
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("atlas");
+        clear_environment(&data_dir);
+        let router = app(AppState::new(test_config(data_dir.clone())).await.unwrap());
+        std::fs::write(SettingsFile::path(&data_dir), "this is not = [valid toml\n").unwrap();
+
+        let (status, _) = send(&router, request("GET", "/api/v1/settings", None)).await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "a corrupt managed file has no readable effective values"
+        );
+        let (status, _) = send(
+            &router,
+            request(
+                "PATCH",
+                "/api/v1/settings",
+                Some(json!({"rendition_formats": ["webp"]})),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "PATCH cannot preserve fields it cannot parse"
+        );
+
+        let (status, cleared) = send(&router, request("DELETE", "/api/v1/settings", None)).await;
+        assert_eq!(status, StatusCode::OK, "{cleared}");
+        assert!(!SettingsFile::path(&data_dir).exists());
+
+        let (status, current) = send(&router, request("GET", "/api/v1/settings", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(current["managed"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn delete_restores_the_managed_file_when_apply_fails() {
+        let _guard = env_lock();
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("atlas");
+        clear_environment(&data_dir);
+        let router = app(AppState::new(test_config(data_dir.clone())).await.unwrap());
+        let managed_path = SettingsFile::path(&data_dir);
+        let managed = "rendition_formats = [\"webp\"]\n";
+        std::fs::write(&managed_path, managed).unwrap();
+
+        let atlas = directory.path().join("atlas.toml");
+        std::fs::write(&atlas, "variant_widths = [0]\n").unwrap();
+        let _cleanup = RemoveEnvOnDrop("ATLAS_CONFIG");
+        set_var("ATLAS_CONFIG", &atlas.display().to_string());
+
+        let (status, error) = send(&router, request("DELETE", "/api/v1/settings", None)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+        assert_eq!(error["error"]["code"], "invalid_settings");
+        assert_eq!(
+            std::fs::read_to_string(&managed_path).unwrap(),
+            managed,
+            "the file is restored when the operator configuration cannot be applied"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removed_format_stays_available_by_name_but_not_negotiation() {
+        let _guard = env_lock();
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("atlas");
+        clear_environment(&data_dir);
+        let mut config = test_config(data_dir.clone());
+        config.variant_widths = vec![320];
+        config.rendition_formats = vec![RenditionFormat::Png, RenditionFormat::Webp];
+        let router = app(AppState::new(config).await.unwrap());
+
+        let image = write_test_image(&directory.path().join("source.png"));
+        let (status, uploaded) = send(&router, upload_request("image/png", image)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = uploaded["id"].as_str().unwrap();
+
+        let (status, _) = send(
+            &router,
+            request(
+                "PATCH",
+                "/api/v1/settings",
+                Some(json!({"rendition_formats": ["webp"]})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, headers, _) =
+            fetch_with(&router, &format!("/media/{id}/w320?format=png"), None).await;
+        assert_eq!(status, StatusCode::OK, "an explicit format keeps working");
+        assert_eq!(headers["content-type"], "image/png");
+
+        let (status, _, _) =
+            fetch_with(&router, &format!("/media/{id}/w320"), Some("image/png")).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_ACCEPTABLE,
+            "negotiation only considers the configured formats"
+        );
+
+        let (status, headers, _) =
+            fetch_with(&router, &format!("/media/{id}/w320"), Some("*/*")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/webp");
+    }
+
+    #[tokio::test]
     async fn a_field_overridden_by_the_environment_is_refused() {
         let _guard = env_lock();
         let directory = tempfile::tempdir().unwrap();
         let data_dir = directory.path().join("atlas");
         clear_environment(&data_dir);
+        let _cleanup = RemoveEnvOnDrop("ATLAS_RENDITION_FORMATS");
         set_var("ATLAS_RENDITION_FORMATS", "png");
         let router = app(AppState::new(test_config(data_dir)).await.unwrap());
 
@@ -581,6 +796,5 @@ mod tests {
             current["environment_overrides"],
             json!(["rendition_formats"])
         );
-        remove_var("ATLAS_RENDITION_FORMATS");
     }
 }

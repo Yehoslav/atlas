@@ -60,7 +60,8 @@ media files and media metadata only.
   on reads and send `Vary: Accept`. A configured instance always has an
   answer: a named format wins by quality, a wildcard or no header uses the
   conventional fallback (JPEG, then PNG, then the first configured format),
-  and a header naming only unconfigured formats uses that same fallback.
+  while a header naming only unconfigured formats, or excluding every stored
+  representation with `q=0`, is a `406`.
 - The width says how wide, the format says which representation, and a caller
   may name the format in the URL: `/media/{id}/w800?format=webp`. The
   parameter wins over `Accept`, and the response then carries no `Vary:
@@ -69,10 +70,11 @@ media files and media metadata only.
   image for a marketplace needs a format the marketplace accepts, and that
   list does not always include the newest one Atlas has. Nothing is created,
   upscaled or stored: the parameter chooses among the representations that
-  were already generated. A format the asset does not have is a `404` rather
-  than a fallback to the negotiation, because a caller that names a format
-  and gets a different one has been handed a picture it cannot use in a
-  response that says it succeeded.
+  were already generated, including a format later removed from the configured
+  set. Automatic negotiation only considers configured formats. A format the
+  asset does not have is a `404` rather than a fallback to the negotiation,
+  because a caller that names a format and gets a different one has been
+  handed a picture it cannot use in a response that says it succeeded.
 - The JPEG XL rendition is written before any quality setting is in force, so
   libjxl chooses the distance. ImageMagick's JPEG XL coder does not take a
   quality: it turns one into a libjxl *distance*, where a larger distance
@@ -305,7 +307,13 @@ mutable subset, write that file atomically, and apply the result immediately;
 the operator's `atlas.toml` is never rewritten. Environment variables still
 win, and a PATCH naming an overridden field is refused rather than silently
 ignored. `listen_addr`, `data_dir`, `id_length`, `magick_bin`, secrets, and
-configuration paths stay startup-only.
+configuration paths stay startup-only and are preserved from the running
+process during a settings reload, even if the operator edits them in
+`atlas.toml`. The settings API is an operator-equivalent capability: the same
+token can lower the free-space floor, decompression guards, byte limits,
+timeouts, and conversion concurrency. A corrupt managed file fails startup and
+makes reads and patches return `500`; `DELETE` removes it and revalidates the
+operator configuration.
 
 ## Implemented prototype API
 
@@ -356,7 +364,8 @@ collections.
   settings and partial updates. The managed file is private, atomically
   replaced, loaded at startup, and applied in the running process; environment
   overrides are reported and cannot be patched through the API. `DELETE`
-  removes the managed layer after revalidating the operator configuration.
+  removes the file, attempts to apply the operator configuration, and restores
+  the file if that configuration is invalid.
 - `POST /api/v1/assets/state` — authenticated batch state for up to 500 ids the
   caller supplies, across collections. Not a listing, and Atlas learns nothing
   from the ids.
@@ -599,7 +608,9 @@ do with media, and only a consumer with its own content database can answer.
   read from a file.
 - Live settings updates validate and verify the image processor before any
   swap, persist atomically, refuse fields an environment variable overrides,
-  and leave the running configuration unchanged when validation fails.
+  preserve startup-only process shape, and leave the running configuration
+  unchanged when validation or the operator configuration fails. A corrupt
+  managed file is recoverable by deleting it.
 - Deleting stops public delivery before the files move; a trashed asset serves
   the placeholder; restore returns the bytes to the same URLs; purge keeps a
   tombstone and skips pinned assets.

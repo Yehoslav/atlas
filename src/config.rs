@@ -414,11 +414,19 @@ impl Config {
         })
     }
 
-    /// Reload configuration while keeping the canonical data directory the
-    /// process opened at startup.
+    /// Reload the live settings while preserving the shape the process was
+    /// started with.
+    ///
+    /// `from_env` re-reads `atlas.toml` and the environment, which is what the
+    /// managed layer needs. Startup-only fields are not part of the settings
+    /// API, so an unrelated PATCH must not pick up an operator edit to them.
     pub(crate) fn reload(&self) -> Result<Self, String> {
         let mut next = Self::from_env()?;
+        next.listen_addr = self.listen_addr.clone();
         next.data_dir = self.data_dir.clone();
+        next.api_token = self.api_token.clone();
+        next.id_length = self.id_length;
+        next.magick_bin = self.magick_bin.clone();
         Ok(next)
     }
 }
@@ -1018,6 +1026,24 @@ mod tests {
 
         std::fs::write(&path, "variant_widths = [0]\n").unwrap();
         assert!(Config::from_env().is_err());
+    }
+
+    #[test]
+    fn corrupt_managed_settings_fail_startup_with_the_path() {
+        let _guard = env_lock();
+        base_env();
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("data");
+        std::fs::create_dir(&data_dir).unwrap();
+        set_var("ATLAS_DATA_DIR", &data_dir.display().to_string());
+        let path = super::SettingsFile::path(&data_dir);
+        std::fs::write(&path, "not = [valid toml\n").unwrap();
+
+        let error = Config::from_env().unwrap_err();
+        assert!(
+            error.contains("settings file") && error.contains(&path.display().to_string()),
+            "the startup error should name the corrupt file: {error}"
+        );
     }
 
     #[test]
