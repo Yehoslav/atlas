@@ -39,12 +39,15 @@ that value does not reactivate it. Recovery is a new environment value, not a
 restart of the old one. This makes a bare container or a fresh data directory
 deployable without an environment file.
 
-While no token is active, bootstrap is unauthenticated from loopback and, in a
-container, from its private network. The first caller receives an
-operator-equivalent token. That is safe only while the API is not reachable
-from an untrusted network; set `ATLAS_API_TOKEN` before publishing the port, or
-let the intended consumer container bootstrap first. Atlas logs the token id
-and source address when bootstrap succeeds.
+Until the first token has ever been stored, bootstrap is unauthenticated from
+loopback and, in a container, from its private network. The first caller
+receives an operator-equivalent token. The local-only guard is best-effort: a
+published
+Docker port or userland proxy can make an outside caller appear as the bridge
+gateway on that subnet. Do not publish the API port until a token exists. Set
+`ATLAS_API_TOKEN` first, or let the intended consumer container bootstrap
+before publishing anything. Atlas logs the token id and source address when
+bootstrap succeeds.
 
 The default posture is `ATLAS_API_EXPOSED=false`: API requests from a public
 peer are refused, and a host install accepts only loopback. A container also

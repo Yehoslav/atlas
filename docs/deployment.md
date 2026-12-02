@@ -85,16 +85,21 @@ environment, then rotate it through the API when needed. The token authorises
 every write and every metadata read, and it never reaches a browser: the
 consuming application keeps it on its own server.
 
-> **Bootstrap is an unauthenticated window.** While no token is active, the
-> first caller that reaches `/api/v1/tokens/bootstrap` receives an
-> operator-equivalent token: it can create more tokens, upload, delete, download
-> backups and change settings. The intended consumer then fails, which is a
-> useful alarm but not a prevention. Do not publish the API port or attach the
-> container to an untrusted network until a token exists. The intended consumer
-> container may bootstrap at `http://atlas:3000` on the private Docker network;
-> otherwise set `ATLAS_API_TOKEN` before exposing the service. Atlas logs the
-> new token id and source address when bootstrap succeeds, so an unexpected
-> creation is visible in the service log.
+> **Bootstrap is an unauthenticated window.** Until the first token has ever
+> been stored, the first caller that reaches `/api/v1/tokens/bootstrap`
+> receives an operator-equivalent token: it can create more tokens, upload,
+> delete, download backups and change settings. The intended consumer then
+> fails, which is a useful alarm but not a prevention.
+>
+> The local-only guard is best-effort, not a boundary. Bootstrap is allowed
+> from loopback and, inside a container, from the container's own subnet. A
+> published Docker port or a userland proxy can make an outside caller appear
+> as the bridge gateway on that subnet. **Do not publish the API port, even to
+> a loopback-looking host interface, until a token exists.** Set
+> `ATLAS_API_TOKEN` first, or let the intended consumer container bootstrap at
+> `http://atlas:3000` on the private Docker network before publishing anything.
+> Atlas logs the new token id and source address when bootstrap succeeds, so an
+> unexpected creation is visible in the service log.
 
 `ATLAS_API_EXPOSED` defaults to `false`. In that mode a host install accepts API
 requests only from loopback, and a container also accepts its private container
@@ -173,30 +178,35 @@ docker save ghcr.io/yehoslav/atlas:0.1.0-alpha.4 | gzip > atlas-0.1.0-alpha.4.ta
 gunzip -c atlas-0.1.0-alpha.4.tar.gz | docker load
 ```
 
-A fresh container needs no environment file. Start it with the data directory
-on a volume and the port published to the host's loopback:
+A fresh container needs no environment file. Start it **without publishing the
+API port**, so bootstrap cannot be reached from outside its network:
 
 ```sh
 sudo docker run --detach --name atlas \
-    --publish 127.0.0.1:3000:3000 \
     --volume atlas-data:/var/lib/atlas \
     ghcr.io/yehoslav/atlas:0.1.0-alpha.4
 ```
 
-Create the first token from the consumer container over the private Docker
-network, using the service name:
+When Atlas and the consumer share a user-defined Docker network, add
+`--network <network>` to the run command; the consumer can then create the
+first token at the container name:
 
 ```sh
 curl -sS -X POST http://atlas:3000/api/v1/tokens/bootstrap
 ```
 
-If the bootstrap request must come from the host instead, run it inside the
-container, where the source is true loopback:
+Otherwise run the request inside the container, where the source is true
+loopback:
 
 ```sh
 docker exec atlas wget -qO- --post-data='{}' \
   http://127.0.0.1:3000/api/v1/tokens/bootstrap
 ```
+
+After the token exists, recreate the container with the port published to host
+loopback (`--publish 127.0.0.1:3000:3000`), or leave the API unpublished and
+point a proxy container at `atlas:3000`. The data volume carries the token
+across the recreate.
 
 Keep the returned secret in the consumer. If you prefer to supply a bootstrap
 token instead, copy `contrib/atlas.container.env.example` to
@@ -245,9 +255,9 @@ deliberately accepts another machine's connection, and it still needs the token.
 ### If Atlas runs on another host
 
 Atlas cannot see the host's firewall, the proxy's route table, or whether a
-container port is published beyond loopback. Its local-only guard is a safe
-default, not a substitute for the deployment's own boundary. When the consumer
-and Atlas are on different machines:
+container port is published beyond loopback. Its local-only guard is a
+best-effort default, not a substitute for the deployment's own boundary. When
+the consumer and Atlas are on different machines:
 
 - Set `ATLAS_API_EXPOSED=true` and keep `ATLAS_API_TOKEN` (at least 32
   characters; `openssl rand -hex 32` is the shape) in a private environment

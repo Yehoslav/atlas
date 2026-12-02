@@ -557,19 +557,22 @@ curl -sS -X POST http://127.0.0.1:3000/api/v1/tokens/bootstrap
 # {"id":"…","token":"atlas_…","name":null,"created_at":…,"expires_at":null}
 ```
 
-The `token` is shown once; only its hash is stored. Bootstrap works only while
-no token is active and only from the local trust boundary: loopback, or the
-container's private network. When `ATLAS_API_EXPOSED=true`, startup requires
-`ATLAS_API_TOKEN` and bootstrap is disabled, because a remotely reachable
-instance must not let a first caller claim it.
+The `token` is shown once; only its hash is stored. Bootstrap works only before
+the first token has ever been stored, and only from the local trust boundary:
+loopback, or the container's private network. When `ATLAS_API_EXPOSED=true`,
+startup requires `ATLAS_API_TOKEN` and bootstrap is disabled, because a remotely
+reachable instance must not let a first caller claim it.
 
 The bootstrap window is unauthenticated on purpose. The first caller becomes
 the operator: it can mint more tokens, upload and delete media, download
 backups and change settings. The intended consumer then fails, which is a
-useful alarm but not prevention. Set `ATLAS_API_TOKEN` before exposing the
-service, or let the consumer container bootstrap over the private Docker
-network first. Atlas logs the new token id and source address when bootstrap
-succeeds; treat an unexpected creation as a compromise.
+useful alarm but not prevention. The local-only guard is best-effort, not a
+network boundary: a published Docker port or userland proxy can make an outside
+caller appear as the bridge gateway on the container's subnet. Set
+`ATLAS_API_TOKEN` before exposing the service, or let the consumer container
+bootstrap over the private Docker network before publishing the API port. Atlas
+logs the new token id and source address when bootstrap succeeds; treat an
+unexpected creation as a compromise.
 
 Rotate without downtime by creating the replacement first, updating the
 consumer, and then revoking the old id. When the token being replaced is the

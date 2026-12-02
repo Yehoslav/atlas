@@ -655,9 +655,11 @@ do with media, and only a consumer with its own content database can answer.
   is enforced in one immediate transaction.
 - A local-only instance refuses API requests from outside its trust boundary;
   a host install trusts loopback only and a container trusts its own private
-  subnet; an exposed instance disables bootstrap; bootstrap logs its source
-  address; a backup apply preserves the running token rows instead of the
-  snapshot's.
+  subnet. That guard is best-effort: a published Docker port or userland proxy
+  can present an outside caller as the bridge gateway, so publishing the API
+  port before a token exists can expose bootstrap. An exposed instance disables
+  bootstrap; bootstrap logs its source address; a backup apply preserves the
+  running token rows instead of the snapshot's.
 - Live settings updates validate and verify the image processor before any
   swap, persist atomically, refuse fields an environment variable overrides,
   preserve startup-only process shape, and leave the running configuration

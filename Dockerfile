@@ -9,7 +9,7 @@
 # than the image starting and refusing to serve.
 #
 #     docker build -t atlas .
-#     docker run --rm -p 127.0.0.1:3000:3000 \
+#     docker run --rm \
 #         -v atlas-data:/var/lib/atlas \
 #         atlas
 #
@@ -17,11 +17,13 @@
 # No environment file is needed for a local deployment: the consumer container
 # can create the first API token over the private Docker network with
 # POST /api/v1/tokens/bootstrap. Bootstrap is unauthenticated until the first
-# token exists, so do not publish the API port or attach the network to an
-# untrusted host before that. When a token is supplied, put it in a private
-# environment file rather than on the command line, where it would be visible
-# in `ps`. Set ATLAS_API_EXPOSED=true in that file only when another host must
-# reach the API.
+# token has ever been stored. The local-only guard is best-effort; a published
+# port can make an outside caller look like the bridge gateway, so do not
+# publish the API port or attach the network to an untrusted host before that.
+# Start with ATLAS_API_TOKEN in a private environment file when the port must
+# be published immediately, or add the port after the token exists. Set
+# ATLAS_API_EXPOSED=true in that file only when another host must reach the
+# API.
 
 # --- the service ------------------------------------------------------------
 
@@ -74,8 +76,9 @@ RUN addgroup -S atlas \
 
 ENV ATLAS_DATA_DIR=/var/lib/atlas
 # Inside a container the service is behind the host's proxy, and a listener
-# on the container's own loopback would be unreachable from the host. Publish
-# the port to the host's loopback only: `-p 127.0.0.1:3000:3000`.
+# on the container's own loopback would be unreachable from the host. Once a
+# token exists, publish the port to the host's loopback only:
+# `-p 127.0.0.1:3000:3000`.
 ENV ATLAS_LISTEN_ADDR=0.0.0.0:3000
 
 VOLUME ["/var/lib/atlas"]

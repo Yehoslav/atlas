@@ -656,8 +656,9 @@ pub(crate) struct RequestPeer(pub(crate) Option<std::net::SocketAddr>);
 /// Atlas cannot see the host's port mapping or the reverse proxy's route
 /// table, so exposure is inferred from the connection it receives. Loopback is
 /// always local; inside a container, a private bridge peer is local too, which
-/// is how a port published on the same host reaches Atlas. Any other peer is
-/// somebody else and is refused until the operator sets
+/// is how a port published on the same host reaches Atlas. This is best-effort:
+/// a published port or userland proxy can make an outside caller appear as the
+/// bridge gateway. Any other peer is refused until the operator sets
 /// `ATLAS_API_EXPOSED=true`. When that flag is set, startup also requires a
 /// bootstrap token, so the decision cannot be made by accident.
 ///
@@ -715,12 +716,13 @@ fn is_containerized() -> bool {
 
 /// Whether a peer is on the container's own private subnet.
 ///
-/// A published port on the same host arrives from the container network's
-/// gateway, and a consumer container arrives from another address on the same
-/// network. Both are the same host. Docker's default networks are `/16`, and
-/// the local address is discovered from the route table without sending a
-/// packet, so a different machine on another private network is not admitted
-/// merely for being private.
+/// A consumer container arrives from another address on the same network, and
+/// a published port on the same host can arrive from the gateway. Both are
+/// treated as local, which is best-effort rather than a network boundary: a
+/// userland proxy can make an outside caller look like the gateway too. Docker's
+/// default networks are `/16`, and the local address is discovered from the
+/// route table without sending a packet, so a different machine on another
+/// private network is not admitted merely for being private.
 fn container_peer_is_local(peer: std::net::IpAddr) -> bool {
     let std::net::IpAddr::V4(peer) = peer else {
         return false;

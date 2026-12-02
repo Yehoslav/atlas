@@ -178,9 +178,10 @@ pub(crate) struct TokenListResponse {
 /// exchanges the returned secret for whatever it keeps in its own
 /// configuration.
 ///
-/// The first caller wins. The API must not be reachable from an untrusted
-/// network while no token exists, or that caller can claim the instance and
-/// become its operator.
+/// The first caller wins. The local-only guard is best-effort, not a network
+/// boundary: a published Docker port or userland proxy can make an outside
+/// caller look like the bridge gateway. Do not publish the API port while no
+/// token exists, or that caller can claim the instance and become its operator.
 #[utoipa::path(
     post,
     path = "/api/v1/tokens/bootstrap",
