@@ -211,9 +211,10 @@ can be stored whole and served untouched instead of being re-encoded.
   already in flight, then answers `503 restore_busy`; retry when they finish.
   A missing or already-applied upload is `404 restore_not_found`.
 - `GET /media/{id}/original` — public original delivery.
-- `GET /media/{id}/w{width}` — public width rendition. Atlas selects a
-  pre-generated JXL, AVIF, WebP, or JPEG/PNG fallback using `Accept` and returns
-  `Vary: Accept`. The optional `g` parameter names the generation, and the URLs
+- `GET /media/{id}/w{width}` — public width rendition. Atlas selects among the
+  pre-generated configured formats using `Accept`, falling back to JPEG, then
+  PNG, then the first configured format, and returns `Vary: Accept`. The
+  optional `g` parameter names the generation, and the URLs
   the API hands out always carry it: `?g=2` is immutable and cached for a
   year, while the bare URL serves the current generation and is cached for an
   hour. An unknown generation is a `404 generation_not_found`; a `g` that is
@@ -243,18 +244,18 @@ can be stored whole and served untouched instead of being re-encoded.
   URLs name the current generation, which the response also reports as
   `generation`.
 - `POST /api/v1/images/{id}/renditions` — authenticated generation of the
-  renditions an asset is missing. The widths an asset has are fixed when it is
-  uploaded, so a deployment that configures the wrong widths leaves assets
-  that can never gain the widths its site needs, and nothing about that is
-  recoverable from the outside: uploads are content-addressed, so the same
-  bytes return the same asset, and uploading again under a new id leaves every
-  reference a consumer holds pointing at a tombstone. This is the repair. The
-  original bytes do not change, so the asset id does not have to change
-  either, and a consumer's references keep working. It answers with the
-  widths the instance generates, the widths this call added, and the asset's
-  renditions as they are now. It never replaces a rendition that is already
-  there: a public URL that changes its bytes is a lie to every cache that
-  holds it.
+  renditions an asset is missing. The widths and formats an asset has are fixed
+  when it is uploaded, so a deployment that configures the wrong widths or a
+  new format leaves assets that can never gain what its site needs, and nothing
+  about that is recoverable from the outside: uploads are content-addressed, so
+  the same bytes return the same asset, and uploading again under a new id
+  leaves every reference a consumer holds pointing at a tombstone. This is the
+  repair. The original bytes do not change, so the asset id does not have to
+  change either, and a consumer's references keep working. It answers with the
+  configured widths, the profiles this call added a rendition for, and the
+  asset's renditions as they are now. It never replaces a rendition that is
+  already there: a public URL that changes its bytes is a lie to every cache
+  that holds it.
 
   With the body `{"re_encode": true}` it instead re-encodes every rendition
   from the original as a new generation: every profile the asset has, plus
@@ -318,11 +319,15 @@ are sent.
 The default rendition widths are 320, 640, 960, and 1280 pixels. They preserve
 the original aspect ratio and are not upscaled. Configure a different fixed
 set with `ATLAS_VARIANT_WIDTHS=320,640,1280`; arbitrary sizes are not generated
-on public requests. `GET /api/v1/summary` reports the widths the instance
-generates, so a consumer can check its assets against the configuration in one
-request. `POST /api/v1/images/{id}/renditions` generates the ones an asset is
-missing, which is how a deployment that configured the wrong widths repairs
-its assets without re-uploading them. Consuming sites can fetch
+on public requests. The default rendition formats are `jpeg`, `png`, `webp`,
+`avif` and `jxl`; `ATLAS_RENDITION_FORMATS` selects a subset, such as
+`webp` only, so a deployment does not pay to store encodings its site never
+requests. `GET /api/v1/summary` reports the widths the instance generates, and
+`GET /readyz` reports both the widths and formats, so a consumer can check its
+assets against the configuration in one request.
+`POST /api/v1/images/{id}/renditions` generates the widths and formats an asset
+is missing, which is how a deployment that changed either setting repairs its
+assets without re-uploading them. Consuming sites can fetch
 `/api/v1/images/{id}/srcset` and set their own `sizes` value. Atlas does not
 index media *content* — it filters on filenames, media types and lifecycle
 state, and leaves meaning to the consumer — and it never converts or
@@ -365,6 +370,18 @@ curl http://127.0.0.1:3000/media/4f2k9xq7m1b8w3z0pd/w64
 {"error":{"code":"rendition_not_found","message":"The asset has no rendition at or below 64 pixels; stored widths are 320, 640, 960, 1280."}}
 ```
 
+The format is negotiated from `Accept` among the formats this instance
+generates. An explicitly named format wins by quality, so
+`Accept: image/avif, image/webp;q=0.8` answers AVIF. A wildcard (`image/*` or
+`*/*`), or no `Accept` header at all, answers the conventional fallback: JPEG
+when configured, otherwise PNG, otherwise the first configured format that
+exists at that width. A request that names only a format this instance does not
+store — or gives every stored format `q=0` — has excluded everything it can be
+given, and answers `406 not_acceptable`. A WebP-only instance therefore serves
+WebP to `Accept: */*`, but refuses `Accept: image/avif` and
+`Accept: image/webp;q=0`. Renderings stored before a configuration change are
+still served when they are all the asset has at that width.
+
 ### Asking for a format by name
 
 The width says how wide; the format says which representation. By default the
@@ -389,12 +406,11 @@ response carries no `Vary: Accept`, because the URL already says which
 representation it is and one copy per URL is enough. The names are the ones
 Atlas uses in a response: `jxl`, `avif`, `webp`, `jpeg`, `png`.
 
-Nothing is created, upscaled or stored: every width already has a JXL, an
-AVIF, a WebP and a conventional fallback, and the parameter only chooses
-among them. A format the asset does not have at that width is a `404`, not a
-fallback to the negotiation — a caller that names a format and gets a
-different one has been handed a picture it cannot use, in a response that
-says it succeeded.
+Nothing is created, upscaled or stored: every width was written in the
+configured formats when it was generated, and the parameter only chooses among
+them. A format the asset does not have at that width is a `404`, not a fallback
+to the negotiation — a caller that names a format and gets a different one has
+been handed a picture it cannot use, in a response that says it succeeded.
 
 ### Generations
 
@@ -630,7 +646,7 @@ leave this on the loopback.
 {
   "ok": true,
   "version": "0.1.0-alpha.4",
-  "api": 1,
+  "api": 2,
   "rendition_widths": [320, 640, 960, 1280],
   "formats": ["jpeg", "png", "webp", "avif", "jxl"],
   "writable": true,
@@ -645,9 +661,10 @@ data, not readiness — `writable` is false when the data volume is below
 hold a deploy. A volume that cannot be read at all is reported as zero free
 and is never writable, whatever the floor says, and the log says why.
 
-`formats` is a set, not a list: it names every rendition format the instance
-can write, including both fallbacks (JPEG for an opaque source, PNG for one
-with alpha), and no order is promised. The answer is sent with
+`formats` is a set, not a list: it names the rendition formats this instance
+generates, not every format it could write. A transparent source is written
+only in the alpha-capable formats among them, so JPEG is absent for that
+source. No order is promised. The answer is sent with
 `Cache-Control: no-store`, because a cached readiness answer is worse than
 none.
 
@@ -655,7 +672,7 @@ When the database does not answer, the status is `503` and the body keeps the
 contract, so "down" and "too old" are distinguishable:
 
 ```json
-{"ok":false,"version":"0.1.0-alpha.4","api":1,"reason":"metadata_database_unreachable"}
+{"ok":false,"version":"0.1.0-alpha.4","api":2,"reason":"metadata_database_unreachable"}
 ```
 
 `api` is the compatibility marker. It starts at 1 and is incremented when a
@@ -663,6 +680,15 @@ route, a method, or a request/response field of a consumer-visible route
 changes or disappears — never for an additive field or route. It is a promise
 to be honest about breaking changes, not a promise that there are none.
 `version` is the crate version, the same one the image is labelled with.
+
+Current marker: **2**.
+
+- `2` — `formats` on `/readyz` now names the configured rendition formats this
+  instance generates, not every format the build is able to write. Rendition
+  negotiation returns `406 not_acceptable` when `Accept` explicitly excludes
+  every stored representation; a missing header or wildcard still uses the
+  conventional fallback.
+- `1` — initial public contract.
 
 ## Asking what Atlas can still serve
 

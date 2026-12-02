@@ -357,6 +357,7 @@ mod tests {
             max_image_pixels: 40_000_000,
             max_image_dimension: 12_000,
             variant_widths: vec![320, 640],
+            rendition_formats: crate::model::RenditionFormat::ALL.to_vec(),
             magick_bin: "magick".to_owned(),
             magick_timeout: Duration::from_secs(45),
             image_processing_timeout: Duration::from_secs(120),

@@ -207,6 +207,15 @@ Placed at `examples/family-album/`.
       without changing job state. The issue deferred this deliberately — add
       it when polling proves insufficient, not before.
 
+### Rendition format narrowing
+
+- [ ] **Prune renditions for formats no longer configured.** Narrowing
+      `rendition_formats` stops new generation but leaves existing files and
+      rows in place, and the media URLs for them keep working. A deliberate
+      pruning operation could reclaim that disk, but it must not silently
+      break a URL that a consumer already holds. The first pass deliberately
+      does not delete anything.
+
 ## Things that got through, and why
 
 Worth keeping because each shipped green and each was found by hand:

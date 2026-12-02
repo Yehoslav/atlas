@@ -141,7 +141,9 @@ impl AppState {
             config.max_image_dimension,
             config.magick_timeout,
         );
-        image_processor.verify_formats().await?;
+        image_processor
+            .verify_formats(&config.rendition_formats)
+            .await?;
         image_processor.verify_colour_management().await?;
 
         let conversion_concurrency = config.conversion_concurrency;
@@ -602,7 +604,9 @@ fn restore_in_progress() -> Response {
 /// contract becoming a description of one host.
 fn add_live_examples(document: &mut utoipa::openapi::OpenApi, state: &AppState) {
     let widths = state.config.variant_widths.clone();
-    let formats: Vec<&'static str> = model::RenditionFormat::ALL
+    let formats: Vec<&'static str> = state
+        .config
+        .rendition_formats
         .iter()
         .map(|format| format.key())
         .collect();
