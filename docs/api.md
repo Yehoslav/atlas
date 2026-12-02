@@ -138,6 +138,21 @@ can be stored whole and served untouched instead of being re-encoded.
   the operator file and environment are authoritative again. The file is
   removed and the operator configuration is applied; if applying it fails, the
   file is restored and the request fails.
+- `POST /api/v1/tokens/bootstrap` — unauthenticated only while no token is
+  active, and never when `ATLAS_API_EXPOSED=true`. Creates the first token and
+  returns its secret once. A local deployment with no environment file starts
+  here; a second call is `409 bootstrap_closed`.
+- `POST /api/v1/tokens` — authenticated creation of a replacement token. Body
+  `{"name": "consumer", "expires_in_days": 90}`; both fields are optional. The
+  new token is active immediately, so a consumer can switch credentials before
+  the old one is revoked. Returns the secret once, and `201` with its public
+  `id`, `name`, `created_at` and `expires_at`.
+- `GET /api/v1/tokens` — authenticated metadata for every stored token,
+  including revoked and expired ones. Never returns a secret or a hash;
+  `active` says whether the token would authenticate right now.
+- `DELETE /api/v1/tokens/{id}` — authenticated revocation by public id.
+  Returns `204`, or `409 last_token` for the last active credential. Revoking
+  an already revoked token is a `204` no-op.
 - `POST /api/v1/assets/state` — authenticated batch state lookup for ids the
   caller already has, across both collections. Not a listing.
 - `POST /api/v1/assets/by-hash` — authenticated batch lookup of up to 500
@@ -519,9 +534,53 @@ uploaded format. For example:
 />
 ```
 
-Uploads require `Authorization: Bearer $ATLAS_API_TOKEN`. Keep this token in the
-consuming server or CLI, never in browser code. Public media reads do not need a
-token.
+## Authentication and token rotation
+
+Every authenticated route takes `Authorization: Bearer <token>`. Keep the token
+in the consuming server or CLI, never in browser code. Public media reads do not
+need a token.
+
+Tokens live in SQLite as SHA-256 hashes. A fresh instance has none, so the first
+token is created locally:
+
+```sh
+curl -sS -X POST http://127.0.0.1:3000/api/v1/tokens/bootstrap
+# {"id":"…","token":"atlas_…","name":null,"created_at":…,"expires_at":null}
+```
+
+The `token` is shown once; only its hash is stored. Bootstrap works only while
+no token is active and only from the local trust boundary. When
+`ATLAS_API_EXPOSED=true`, startup requires `ATLAS_API_TOKEN` and bootstrap is
+disabled, because a remotely reachable instance must not let a first caller
+claim it.
+
+Rotate without downtime by creating the replacement first, updating the
+consumer, and then revoking the old id:
+
+```sh
+# Create the replacement with the current token.
+curl -sS -X POST http://127.0.0.1:3000/api/v1/tokens \
+  -H "Authorization: Bearer $ATLAS_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"consumer-2026","expires_in_days":90}'
+
+# List ids, names and last-use times; no secrets are returned.
+curl -sS http://127.0.0.1:3000/api/v1/tokens \
+  -H "Authorization: Bearer $ATLAS_API_TOKEN"
+
+# After the consumer uses the new token, revoke the old id.
+curl -sS -X DELETE http://127.0.0.1:3000/api/v1/tokens/$OLD_ID \
+  -H "Authorization: Bearer $ATLAS_API_TOKEN"
+```
+
+The last active token is `409 last_token` rather than revocable: ending with no
+stored credential would reopen local bootstrap, which is a weaker mode. An
+optional `expires_in_days` is between 1 and 3650; expired tokens stop
+authenticating but remain listed for audit. `ATLAS_API_TOKEN` is a bootstrap
+credential, not a permanent shadow token: it seeds a row only when no token is
+active, so rotating it away through the API works. A backup restore preserves
+the running instance's token rows rather than the bundle's, so an old snapshot
+does not resurrect a revoked credential.
 
 ## Uploading a file
 
@@ -674,9 +733,10 @@ instead of reporting a change that would not take effect. `DELETE
 /api/v1/settings` removes the managed file and then tries to apply the operator
 configuration. If that configuration cannot be applied, the file is restored
 and the request fails, so the previous live settings stay in force. Startup-only
-shape — `listen_addr`, `data_dir`, `id_length`, `magick_bin`, the API token,
-and the configuration paths — is not part of this API and is preserved across
-settings changes even if the operator edits it in `atlas.toml`.
+shape — `listen_addr`, `data_dir`, `api_exposed`, `id_length`, `magick_bin`, the
+API token, and the configuration paths — is not part of this API and is
+preserved across settings changes even if the operator edits it in
+`atlas.toml`.
 
 The settings API is an operator-level capability. A holder of
 `ATLAS_API_TOKEN` can lower safety limits, including the free-space floor,

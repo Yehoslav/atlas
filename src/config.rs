@@ -177,7 +177,17 @@ pub(crate) fn environment_overrides() -> Vec<&'static str> {
 pub struct Config {
     pub listen_addr: String,
     pub data_dir: PathBuf,
-    pub api_token: String,
+    /// The bootstrap token from `ATLAS_API_TOKEN`.
+    ///
+    /// It is not the live credential store: on startup it seeds a hash in the
+    /// database when no token is active, and from then on tokens are managed
+    /// through the API. It stays optional so a local deployment can start
+    /// without any environment file and create its first token from the API.
+    pub api_token: Option<String>,
+    /// Explicit acknowledgement that the API may be reached from another
+    /// host. Local-only is the default; when this is true a bootstrap token
+    /// is required at startup.
+    pub api_exposed: bool,
     pub id_length: usize,
     pub max_image_bytes: u64,
     pub max_document_bytes: u64,
@@ -233,19 +243,43 @@ impl Config {
     }
 
     pub fn from_env() -> Result<Self, String> {
-        // The API token is deliberately excluded: secrets stay in the environment
-        // and never live in a file that could be committed.
-        let api_token = env::var("ATLAS_API_TOKEN")
-            .map_err(|_| "ATLAS_API_TOKEN must be set to enable authenticated uploads")?;
-        if api_token.trim().is_empty() {
-            return Err("ATLAS_API_TOKEN must not be empty".to_owned());
-        }
+        Self::from_env_with(None)
+    }
+
+    fn from_env_with(fallback_api_token: Option<&str>) -> Result<Self, String> {
+        // The API token is deliberately excluded from the TOML file: secrets
+        // stay in the environment and never live in a file that could be
+        // committed. It is optional because a local instance can start with no
+        // environment at all and create its first token through the API.
+        let api_token = match env::var("ATLAS_API_TOKEN") {
+            Ok(value) if value.trim().is_empty() => None,
+            Ok(value) => Some(value.trim().to_owned()),
+            Err(env::VarError::NotPresent) => {
+                fallback_api_token.map(|token| token.trim().to_owned())
+            }
+            Err(error) => return Err(format!("cannot read ATLAS_API_TOKEN: {error}")),
+        };
 
         let file = match env::var("ATLAS_CONFIG") {
             Ok(path) => FileConfig::load(Path::new(&path))?,
             Err(env::VarError::NotPresent) => FileConfig::default(),
             Err(error) => return Err(format!("cannot read ATLAS_CONFIG: {error}")),
         };
+
+        let api_exposed = setting(&file.api_exposed, "ATLAS_API_EXPOSED", false, parse_bool)?;
+        if api_exposed {
+            let token = api_token.as_deref().ok_or_else(|| {
+                "ATLAS_API_EXPOSED=true requires ATLAS_API_TOKEN in the environment or .env file; \
+                 an exposed API may not rely on first-run bootstrap"
+                    .to_owned()
+            })?;
+            if token.len() < 32 {
+                return Err(
+                    "ATLAS_API_TOKEN must be at least 32 characters when ATLAS_API_EXPOSED=true"
+                        .to_owned(),
+                );
+            }
+        }
 
         let data_dir = setting(
             &file.data_dir,
@@ -288,6 +322,7 @@ impl Config {
             )?,
             data_dir,
             api_token,
+            api_exposed,
             id_length,
             max_image_bytes: positive(
                 setting_with(
@@ -421,10 +456,11 @@ impl Config {
     /// managed layer needs. Startup-only fields are not part of the settings
     /// API, so an unrelated PATCH must not pick up an operator edit to them.
     pub(crate) fn reload(&self) -> Result<Self, String> {
-        let mut next = Self::from_env()?;
+        let mut next = Self::from_env_with(self.api_token.as_deref())?;
         next.listen_addr = self.listen_addr.clone();
         next.data_dir = self.data_dir.clone();
         next.api_token = self.api_token.clone();
+        next.api_exposed = self.api_exposed;
         next.id_length = self.id_length;
         next.magick_bin = self.magick_bin.clone();
         Ok(next)
@@ -436,6 +472,7 @@ impl Config {
 struct FileConfig {
     listen_addr: Option<String>,
     data_dir: Option<PathBuf>,
+    api_exposed: Option<bool>,
     id_length: Option<usize>,
     max_image_bytes: Option<u64>,
     max_document_bytes: Option<u64>,
@@ -600,6 +637,14 @@ fn parse_path(value: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(value))
 }
 
+fn parse_bool(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err("must be true or false".to_owned()),
+    }
+}
+
 fn positive(value: u64, name: &str) -> Result<u64, String> {
     if value == 0 {
         return Err(format!("{name} must be greater than zero"));
@@ -733,6 +778,7 @@ mod tests {
             remove_var(name);
         }
         remove_var("ATLAS_CONFIG");
+        remove_var("ATLAS_API_EXPOSED");
         // Point every test at a private data directory so a developer's real
         // `data/settings.toml` cannot leak into the assertions.
         set_var("ATLAS_DATA_DIR", &isolated_data_dir().display().to_string());
@@ -747,11 +793,70 @@ mod tests {
     }
 
     #[test]
-    fn token_is_required() {
+    fn token_is_optional_but_required_when_the_api_is_exposed() {
         let _guard = env_lock();
         base_env();
         remove_var("ATLAS_API_TOKEN");
-        assert!(Config::from_env().is_err());
+        let config = Config::from_env().unwrap();
+        assert!(
+            config.api_token.is_none(),
+            "a local instance may start with no environment file"
+        );
+        assert!(!config.api_exposed);
+
+        set_var("ATLAS_API_EXPOSED", "true");
+        let error = Config::from_env().unwrap_err();
+        assert!(error.contains("ATLAS_API_TOKEN"), "{error}");
+
+        set_var("ATLAS_API_TOKEN", "too-short");
+        let error = Config::from_env().unwrap_err();
+        assert!(error.contains("32 characters"), "{error}");
+
+        set_var("ATLAS_API_TOKEN", "0123456789abcdef0123456789abcdef");
+        let config = Config::from_env().unwrap();
+        assert!(config.api_exposed);
+        assert_eq!(
+            config.api_token.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+
+        remove_var("ATLAS_API_EXPOSED");
+    }
+
+    #[test]
+    fn reload_keeps_the_exposed_token_when_the_environment_is_gone() {
+        let _guard = env_lock();
+        base_env();
+        set_var("ATLAS_API_TOKEN", "0123456789abcdef0123456789abcdef");
+        set_var("ATLAS_API_EXPOSED", "true");
+        let config = Config::from_env().unwrap();
+
+        remove_var("ATLAS_API_TOKEN");
+        remove_var("ATLAS_API_EXPOSED");
+        let reloaded = config.reload().unwrap();
+        assert!(reloaded.api_exposed);
+        assert_eq!(
+            reloaded.api_token.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+    }
+
+    #[test]
+    fn exposed_api_can_come_from_the_config_file() {
+        let _guard = env_lock();
+        base_env();
+        set_var("ATLAS_API_TOKEN", "0123456789abcdef0123456789abcdef");
+        let directory = tempfile::tempdir().unwrap();
+        let path = write_config(directory.path(), "api_exposed = true\n");
+        set_var("ATLAS_CONFIG", &path.display().to_string());
+
+        assert!(Config::from_env().unwrap().api_exposed);
+
+        set_var("ATLAS_API_EXPOSED", "false");
+        assert!(
+            !Config::from_env().unwrap().api_exposed,
+            "the environment wins over the file"
+        );
     }
 
     #[test]

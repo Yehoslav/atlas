@@ -10,13 +10,15 @@
 #
 #     docker build -t atlas .
 #     docker run --rm -p 127.0.0.1:3000:3000 \
-#         --env-file /etc/atlas/atlas.container.env \
 #         -v atlas-data:/var/lib/atlas \
 #         atlas
 #
 # The volume holds the database and the media files, and nothing else does.
-# The token is read from a private environment file, not from the command
-# line, where it would be visible in `ps`.
+# No environment file is needed for a local deployment: create the first API
+# token with POST /api/v1/tokens/bootstrap. When a token is supplied, put it in
+# a private environment file rather than on the command line, where it would be
+# visible in `ps`. Set ATLAS_API_EXPOSED=true in that file only when another
+# host must reach the API.
 
 # --- the service ------------------------------------------------------------
 

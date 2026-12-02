@@ -26,8 +26,12 @@ design record — the decisions and the reasoning behind them — is
   a retention window, and leave a tombstone. A consumer can pin an asset it
   still uses, and that pin is the only hint Atlas ever gets about consumer
   content.
-- **The token is the only coupling.** Public media reads need no token; every
-  write needs one.
+- **Tokens are stored credentials, and the only coupling.** Public media reads
+  need no token; every write needs one. Secrets are returned once and kept only
+  as hashes in SQLite, so rotation is an ordinary create-then-revoke through the
+  API and a fresh local instance can create its first token without an
+  environment file. A deployment that accepts another host's connection says so
+  with `ATLAS_API_EXPOSED=true`, which also requires a bootstrap token.
 - **Backup is one consistent pair.** `POST /api/v1/backups` writes a tar that
   pairs a `VACUUM INTO` database snapshot with the `assets/` and `trash/`
   bytes, then verifies that every live asset the snapshot names is present.
@@ -38,7 +42,7 @@ design record — the decisions and the reasoning behind them — is
 
 | Path | What is in it |
 | --- | --- |
-| `src/` | The service: `api.rs` (routes and responses), `backup/` (bundle creation, restore validation, and apply/rollback), `store.rs` (SQLite), `media.rs` (ImageMagick), `disk.rs` (free space), `model.rs`, `config.rs`, `ident.rs` (asset ids), `filename.rs` (upload names), `lib.rs` (wiring). |
+| `src/` | The service: `api.rs` (routes and responses), `backup/` (bundle creation, restore validation, and apply/rollback), `store.rs` (SQLite), `media.rs` (ImageMagick), `disk.rs` (free space), `model.rs`, `config.rs`, `ident.rs` (asset ids), `token.rs` (API tokens), `filename.rs` (upload names), `lib.rs` (wiring). |
 | `migrations/` | Additive SQL migrations, applied at startup. `migrations/README.md` explains the SQLite constraints that shape them. |
 | `examples/family-album/` | A Flask consumer with its own database: the integration contract from the site side. |
 | `examples/cms-admin/` | A Rust consumer with no database at all: the same API seen from an operator's side. |

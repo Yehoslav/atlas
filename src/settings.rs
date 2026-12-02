@@ -92,7 +92,7 @@ pub(crate) async fn get_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<SettingsResponse>, ApiError> {
-    api::authorize(&state, &headers)?;
+    api::authorize(&state, &headers).await?;
     Ok(Json(current(&state).await?))
 }
 
@@ -121,7 +121,7 @@ pub(crate) async fn update_settings(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<SettingsResponse>, ApiError> {
-    api::authorize(&state, &headers)?;
+    api::authorize(&state, &headers).await?;
     let patch: SettingsFile = api::optional_json(&body)?;
 
     let _guard = state.settings_lock.clone().lock_owned().await;
@@ -175,7 +175,7 @@ pub(crate) async fn delete_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<SettingsResponse>, ApiError> {
-    api::authorize(&state, &headers)?;
+    api::authorize(&state, &headers).await?;
 
     let _guard = state.settings_lock.clone().lock_owned().await;
     let path = SettingsFile::path(&state.config().data_dir);
@@ -361,7 +361,8 @@ mod tests {
         Config {
             listen_addr: "127.0.0.1:0".to_owned(),
             data_dir,
-            api_token: "prototype-test-token".to_owned(),
+            api_token: Some("prototype-test-token".to_owned()),
+            api_exposed: false,
             id_length: 18,
             max_image_bytes: 1024 * 1024,
             max_document_bytes: 1024,

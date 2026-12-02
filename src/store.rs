@@ -464,6 +464,47 @@ pub enum PublishAsset {
     DuplicateId,
 }
 
+/// One stored API token. The bearer secret is deliberately absent: only its
+/// hash is in the database, and `id` is the public identifier used for listing
+/// and revocation.
+#[derive(Clone, Debug)]
+pub(crate) struct ApiTokenRow {
+    pub id: String,
+    /// The hash used for bearer lookup. It is not returned by the API.
+    pub token_hash: String,
+    pub name: Option<String>,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+impl ApiTokenRow {
+    pub(crate) fn is_active(&self, now: i64) -> bool {
+        self.revoked_at.is_none() && self.expires_at.is_none_or(|expires| expires > now)
+    }
+
+    fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            token_hash: row.try_get("token_hash")?,
+            name: row.try_get("name")?,
+            created_at: row.try_get("created_at")?,
+            last_used_at: row.try_get("last_used_at")?,
+            expires_at: row.try_get("expires_at")?,
+            revoked_at: row.try_get("revoked_at")?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RevokeApiToken {
+    NotFound,
+    Revoked,
+    /// The token is active and it is the only active credential.
+    LastActive,
+}
+
 impl Store {
     pub async fn connect(path: &Path) -> Result<Self, StoreError> {
         let pool = Self::open_pool(path).await?;
@@ -516,6 +557,257 @@ impl Store {
             return Err(error);
         }
         self.pool.store(candidate.pool.load_full());
+        Ok(())
+    }
+
+    /// Seed the environment bootstrap token when no stored token is active.
+    ///
+    /// `ATLAS_API_TOKEN` is a bootstrap credential, not a permanent shadow
+    /// token: once a token is active, editing the environment variable has no
+    /// effect. If every stored token has expired or been revoked, the
+    /// environment value can bring a known recovery credential back.
+    pub async fn seed_environment_token(
+        &self,
+        id: &str,
+        token_hash: &str,
+        name: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let mut transaction = self.pool.load().begin_with("BEGIN IMMEDIATE").await?;
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM api_tokens
+             WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .bind(now)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if active > 0 {
+            return Ok(false);
+        }
+
+        // A token hash is unique. Reusing the row rather than inserting a
+        // second copy keeps the public id stable through a recovery.
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT id FROM api_tokens WHERE token_hash = ?")
+                .bind(token_hash)
+                .fetch_optional(&mut *transaction)
+                .await?;
+        match existing {
+            Some(existing) => {
+                sqlx::query(
+                    "UPDATE api_tokens
+                     SET revoked_at = NULL, expires_at = NULL, last_used_at = NULL
+                     WHERE id = ?",
+                )
+                .bind(&existing)
+                .execute(&mut *transaction)
+                .await?;
+            }
+            None => {
+                sqlx::query(
+                    "INSERT INTO api_tokens (id, token_hash, name, created_at)
+                     VALUES (?, ?, ?, ?)",
+                )
+                .bind(id)
+                .bind(token_hash)
+                .bind(name)
+                .bind(now)
+                .execute(&mut *transaction)
+                .await?;
+            }
+        }
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    /// Create the first token only if no credential is active, in the same
+    /// immediate transaction that reads the count. Two simultaneous bootstrap
+    /// requests therefore cannot both mint a token.
+    pub async fn create_token_if_none_active(
+        &self,
+        id: &str,
+        token_hash: &str,
+        name: Option<&str>,
+        created_at: i64,
+        expires_at: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let mut transaction = self.pool.load().begin_with("BEGIN IMMEDIATE").await?;
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM api_tokens
+             WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .bind(created_at)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if active > 0 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO api_tokens (id, token_hash, name, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(token_hash)
+        .bind(name)
+        .bind(created_at)
+        .bind(expires_at)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn insert_api_token(
+        &self,
+        id: &str,
+        token_hash: &str,
+        name: Option<&str>,
+        created_at: i64,
+        expires_at: Option<i64>,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO api_tokens (id, token_hash, name, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(token_hash)
+        .bind(name)
+        .bind(created_at)
+        .bind(expires_at)
+        .execute(&**self.pool.load())
+        .await?;
+        Ok(())
+    }
+
+    /// The active token matching a bearer secret's hash, if there is one.
+    pub async fn active_api_token(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<ApiTokenRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, token_hash, name, created_at, last_used_at, expires_at, revoked_at
+             FROM api_tokens
+             WHERE token_hash = ? AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > ?)
+             LIMIT 1",
+        )
+        .bind(token_hash)
+        .bind(now)
+        .fetch_optional(&**self.pool.load())
+        .await?;
+        row.as_ref()
+            .map(ApiTokenRow::from_row)
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    /// Record token use without writing on every request. A coarser
+    /// `last_used_at` is enough to tell an unused credential from a live one.
+    pub async fn touch_api_token(&self, id: &str, now: i64) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE api_tokens SET last_used_at = ?
+             WHERE id = ? AND (last_used_at IS NULL OR last_used_at < ?)",
+        )
+        .bind(now)
+        .bind(id)
+        .bind(now - 300)
+        .execute(&**self.pool.load())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn active_token_count(&self, now: i64) -> Result<i64, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*) FROM api_tokens
+             WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .bind(now)
+        .fetch_one(&**self.pool.load())
+        .await?)
+    }
+
+    pub async fn list_api_tokens(&self) -> Result<Vec<ApiTokenRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, token_hash, name, created_at, last_used_at, expires_at, revoked_at
+             FROM api_tokens ORDER BY created_at DESC, id DESC",
+        )
+        .fetch_all(&**self.pool.load())
+        .await?;
+        rows.iter()
+            .map(ApiTokenRow::from_row)
+            .collect::<Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    pub async fn revoke_api_token(&self, id: &str, now: i64) -> Result<RevokeApiToken, StoreError> {
+        let mut transaction = self.pool.load().begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query(
+            "SELECT id, token_hash, name, created_at, last_used_at, expires_at, revoked_at
+             FROM api_tokens WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some(row) = row.as_ref().map(ApiTokenRow::from_row).transpose()? else {
+            return Ok(RevokeApiToken::NotFound);
+        };
+        if !row.is_active(now) {
+            // Revoking an already revoked or expired token is a no-op, so a
+            // retried rotation is harmless.
+            return Ok(RevokeApiToken::Revoked);
+        }
+
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM api_tokens
+             WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .bind(now)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if active <= 1 {
+            return Ok(RevokeApiToken::LastActive);
+        }
+
+        sqlx::query("UPDATE api_tokens SET revoked_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(RevokeApiToken::Revoked)
+    }
+
+    /// Replace the stored credentials with the set a running instance already
+    /// had.
+    ///
+    /// Used after a restore: the database in a bundle is a snapshot of an
+    /// earlier instance, and restoring its token table would resurrect
+    /// credentials that had since been revoked. Credentials belong to the
+    /// running deployment, not to the media bundle, so the current rows are
+    /// carried across the swap instead.
+    pub async fn replace_api_tokens(&self, tokens: &[ApiTokenRow]) -> Result<(), StoreError> {
+        let mut transaction = self.pool.load().begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM api_tokens")
+            .execute(&mut *transaction)
+            .await?;
+        for token in tokens {
+            sqlx::query(
+                "INSERT INTO api_tokens
+                    (id, token_hash, name, created_at, last_used_at, expires_at, revoked_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&token.id)
+            .bind(&token.token_hash)
+            .bind(&token.name)
+            .bind(token.created_at)
+            .bind(token.last_used_at)
+            .bind(token.expires_at)
+            .bind(token.revoked_at)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
         Ok(())
     }
 

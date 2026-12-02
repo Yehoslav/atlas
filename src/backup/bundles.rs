@@ -43,7 +43,7 @@ pub(crate) async fn create_backup(
     headers: HeaderMap,
     Query(query): Query<CreateBackupQuery>,
 ) -> Result<(StatusCode, Json<CreatedBackup>), ApiError> {
-    api::authorize(&state, &headers)?;
+    api::authorize(&state, &headers).await?;
     let shallow = query.shallow.unwrap_or(false);
     // Detach the work from this connection. A client that disconnects must not
     // drop the backup or restore gate while the copy is still running.
@@ -190,7 +190,7 @@ pub(crate) async fn list_backups(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<BackupsResponse>, ApiError> {
-    api::authorize(&state, &headers)?;
+    api::authorize(&state, &headers).await?;
     let mut backups = Vec::new();
     let mut entries = async_fs::read_dir(state.backups_dir())
         .await
@@ -236,7 +236,7 @@ pub(crate) async fn download_backup(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
-    api::authorize(&state, &headers)?;
+    api::authorize(&state, &headers).await?;
     let id = parse_backup_id(&id)?;
     let path = state.backup_path(&id);
     let metadata = async_fs::metadata(&path).await.map_err(|error| {
@@ -280,7 +280,7 @@ pub(crate) async fn delete_backup(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    api::authorize(&state, &headers)?;
+    api::authorize(&state, &headers).await?;
     let id = parse_backup_id(&id)?;
     async_fs::remove_file(state.backup_path(&id))
         .await

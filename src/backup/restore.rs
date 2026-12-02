@@ -37,7 +37,7 @@ pub(crate) async fn upload_restore(
     State(state): State<AppState>,
     request: Request,
 ) -> Result<Json<RestoreReport>, ApiError> {
-    api::authorize(&state, request.headers())?;
+    api::authorize(&state, request.headers()).await?;
     let content_type = request
         .headers()
         .get(CONTENT_TYPE)

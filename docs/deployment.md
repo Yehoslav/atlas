@@ -11,8 +11,10 @@ private directory of its own.
 
 There are two ways to deploy it: a systemd unit on a host, or a container
 image. Both need the same three things — the binary, an ImageMagick with the
-codecs, and a private data directory — and both put the token in a file
-rather than on a command line.
+codecs, and a private data directory. The token is no longer required before
+the first start: it is hashed in SQLite and can be created through the API.
+An environment file is still the right place for a bootstrap token and for the
+explicit exposure decision when another host reaches the API.
 
 ### What a host needs
 
@@ -46,9 +48,9 @@ rather than on a command line.
 
 ### The environment file
 
-The token is a secret and lives in a file, not in a unit file and not on a
-command line where it would show up in `ps`. `contrib/atlas.env.example` is a
-starting point:
+The environment file is optional on a local deployment. Put the bootstrap token
+in a file rather than in a unit file or on a command line where it would show
+up in `ps`; `contrib/atlas.env.example` is a starting point:
 
 ```sh
 useradd --system --user-group --home-dir /var/lib/atlas \
@@ -65,16 +67,38 @@ ATLAS_DATA_DIR=/var/lib/atlas
 ATLAS_VARIANT_WIDTHS=320,640,960,1280
 ```
 
-The token authorises every write and every metadata read, and it never
-reaches a browser: the consuming application keeps it on its own server. The
-widths belong in this file *before the first upload* — an asset keeps the
+`ATLAS_API_TOKEN` is a bootstrap credential. On first start it seeds a normal
+hashed token; the token then lives in SQLite and is managed at
+`/api/v1/tokens`. Changing the variable later does not add a permanent shadow
+credential while another token is active. To start with no token at all, omit
+the variable and create the first one from the host or container:
+
+```sh
+curl -sS -X POST http://127.0.0.1:3000/api/v1/tokens/bootstrap
+```
+
+The secret in the response is shown once. Store it in the consumer's own
+environment, then rotate it through the API when needed. The token authorises
+every write and every metadata read, and it never reaches a browser: the
+consuming application keeps it on its own server.
+
+`ATLAS_API_EXPOSED` defaults to `false`. In that mode a host install accepts API
+requests only from loopback, and a container also accepts its private container
+network so a port published on the same host works. If the API is reachable
+from another machine, set `ATLAS_API_EXPOSED=true` and a token of at least 32
+characters. Startup refuses the flag without a token, and unauthenticated
+bootstrap is disabled. The flag documents a larger trust boundary; it does not
+replace TLS, a firewall or a token.
+
+The widths belong in this file *before the first upload* — an asset keeps the
 widths it was uploaded with, and
 `POST /api/v1/images/{id}/renditions` adds the ones that are missing, so a
 wrong setting is repairable but not free.
 
 The other settings are described under [Configuration](configuration.md). A
 TOML file is the better place for the non-secret shape of a deployment; the
-environment file is the better place for the token.
+environment file is the better place for the bootstrap token and the exposure
+decision.
 
 ### The systemd unit
 
@@ -135,20 +159,29 @@ docker save ghcr.io/yehoslav/atlas:0.1.0-alpha.4 | gzip > atlas-0.1.0-alpha.4.ta
 gunzip -c atlas-0.1.0-alpha.4.tar.gz | docker load
 ```
 
-Copy `contrib/atlas.container.env.example` to `/etc/atlas/atlas.container.env`,
-set the token, and make the file readable only by root. Run it with that file,
-the data directory on a volume, and the port published to the host's loopback:
+A fresh container needs no environment file. Start it with the data directory
+on a volume and the port published to the host's loopback:
 
 ```sh
-sudo install -o root -g root -m 0600 contrib/atlas.container.env.example /etc/atlas/atlas.container.env
-sudoedit /etc/atlas/atlas.container.env
-
 sudo docker run --detach --name atlas \
     --publish 127.0.0.1:3000:3000 \
-    --env-file /etc/atlas/atlas.container.env \
     --volume atlas-data:/var/lib/atlas \
     ghcr.io/yehoslav/atlas:0.1.0-alpha.4
 ```
+
+Then create the first token from the host:
+
+```sh
+curl -sS -X POST http://127.0.0.1:3000/api/v1/tokens/bootstrap
+```
+
+Keep the returned secret in the consumer. If you prefer to supply a bootstrap
+token instead, copy `contrib/atlas.container.env.example` to
+`/etc/atlas/atlas.container.env`, set the token, make the file readable only by
+root, and add `--env-file /etc/atlas/atlas.container.env` to the run command.
+The same file is where `ATLAS_API_EXPOSED=true` belongs when another host must
+reach the API; the container's private network is otherwise treated as local
+so the published loopback port works.
 
 Two details worth knowing. A **named volume** inherits its ownership from the
 image, so the service account can write to it; a **bind mount** takes the host
@@ -156,7 +189,9 @@ directory's ownership instead, and the service account is uid 100 and gid 101,
 so the host directory has to be given to it (`chown 100:101`) or every upload
 fails with a permission error. And the port is published to the host's
 loopback on purpose: the media is meant to be public, but through the site's
-own proxy, not through a port the whole internet can reach.
+own proxy, not through a port the whole internet can reach. Publishing it on
+`0.0.0.0` without `ATLAS_API_EXPOSED=true` is refused for API requests from a
+public peer, but the proxy still must not expose `/api/v1/`.
 
 ### The reverse proxy
 
@@ -178,7 +213,43 @@ proxy that folds case turns a valid ID into a `404`.
 The proxy routes `/media/` and nothing else. `/api/v1/…`, `/healthz` and
 `/readyz` stay on the host's loopback, where the consuming backend and the
 deploy gate reach them directly; a catch-all `location /` that forwards
-everything to Atlas would publish them along with the media.
+everything to Atlas would publish them along with the media. Atlas's local-only
+guard refuses a public peer, but a proxy on the same host arrives from
+loopback, so the guard cannot tell that `/api/v1/` was proxied. The proxy rule
+is the boundary there; `ATLAS_API_EXPOSED=true` is for a deployment that
+deliberately accepts another machine's connection, and it still needs the token.
+
+### If Atlas runs on another host
+
+Atlas cannot see the host's firewall, the proxy's route table, or whether a
+container port is published beyond loopback. Its local-only guard is a safe
+default, not a substitute for the deployment's own boundary. When the consumer
+and Atlas are on different machines:
+
+- Set `ATLAS_API_EXPOSED=true` and keep `ATLAS_API_TOKEN` (at least 32
+  characters; `openssl rand -hex 32` is the shape) in a private environment
+  file. Startup refuses the flag without it, and bootstrap is disabled.
+- Terminate TLS at a proxy with a valid certificate and do not send the token
+  over plain HTTP, even on a private network. Prefer a firewall allowlist for
+  the consumer's address, and mTLS or a private overlay network if the two
+  hosts do not share a trusted switch.
+- If the proxy can reach `/api/v1/`, it must also enforce the allowlist and a
+  request-rate/size limit there. A proxy on the same host connects from
+  loopback, so Atlas cannot distinguish it from the local consumer; the proxy
+  route is the boundary.
+- Keep the token only in the consumer's server-side secret store. Rotate on a
+  schedule with `POST /api/v1/tokens`, switch the consumer, then revoke the old
+  id. Use `expires_in_days` for credentials that should not outlive a
+  deployment, and watch `last_used_at` for an old token that is still in use.
+- Monitor repeated `401` and `403` responses, and keep the data directory and
+  backup archives private. The archive holds token hashes and usage metadata
+  even though a secret cannot be recovered from it.
+- Set `ATLAS_API_EXPOSED=false` again if the remote consumer is retired; the
+  setting is the record that the larger boundary was deliberate.
+
+Atlas implements token hashing, revocation, expiry and the local-only guard,
+but not TLS, rate limiting, account lockout or network policy. Those belong to
+the reverse proxy and the host.
 
 ### The health check
 
@@ -228,11 +299,13 @@ sudo docker stop atlas
 sudo docker rm atlas
 sudo docker run --detach --name atlas \
     --publish 127.0.0.1:3000:3000 \
-    --env-file /etc/atlas/atlas.container.env \
     --volume atlas-data:/var/lib/atlas \
     ghcr.io/yehoslav/atlas:X.Y.Z-alpha.N
 sudo docker logs atlas
 ```
+
+Add `--env-file /etc/atlas/atlas.container.env` only if that file holds the
+bootstrap token or `ATLAS_API_EXPOSED=true` for this deployment.
 
 For a systemd deployment:
 
@@ -323,6 +396,12 @@ UPLOAD=$(python3 -c 'import json; print(json.load(open("/tmp/restore.json"))["up
 curl -sS -X POST -H "Authorization: Bearer $TOKEN" \
   "$ATLAS/api/v1/backups/restore/$UPLOAD/apply"
 ```
+
+Credentials are instance-local: the apply preserves the running instance's
+token rows instead of the bundle's, so restoring an old snapshot cannot
+resurrect a token that was revoked after the backup was written. Treat the
+archive itself as sensitive anyway; it contains token hashes, names and usage
+timestamps even though it does not contain usable secrets.
 
 `ATLAS_BACKUP_UPLOAD_MAX_BYTES` must exceed the source instance's data
 directory; raise it before uploading a large bundle. Validation refuses an

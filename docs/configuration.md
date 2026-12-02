@@ -27,6 +27,24 @@ file, both of which are gitignored — never in the TOML, which is why
 `ATLAS_API_TOKEN` is not a file setting and a config file that tries to set it
 will be refused.
 
+The API token is stored hashed in SQLite, not read from the environment on
+every request. `ATLAS_API_TOKEN` is a *bootstrap* credential: on startup it
+seeds a normal token row when no token is active, and a deployment can instead
+start with no token at all and create the first one with `POST
+/api/v1/tokens/bootstrap` from a local request. After that, rotate credentials
+through the token API; changing the environment variable has no effect while a
+stored token is active. This makes a bare container or a fresh data directory
+deployable without an environment file.
+
+The default posture is `ATLAS_API_EXPOSED=false`: API requests from a public
+peer are refused, and a host install accepts only loopback. A container also
+treats its private container network as local, because a published port on the
+same host arrives from the bridge rather than from loopback. Set
+`ATLAS_API_EXPOSED=true` when another host must reach the API; startup then
+requires `ATLAS_API_TOKEN` of at least 32 characters and disables unauthenticated
+bootstrap. That flag is an explicit acknowledgement of the larger trust
+boundary, not an authentication mechanism by itself.
+
 `PATCH /api/v1/settings` manages the mutable subset of that shape without
 touching the operator's file. It writes the private, atomically replaced
 `settings.toml` under the data directory and applies the result immediately;
@@ -37,10 +55,11 @@ overrides. A PATCH naming an environment-overridden field is refused with
 `DELETE /api/v1/settings` removes the managed file and attempts to apply the
 operator configuration; if that fails, the file is restored and the live
 settings stay unchanged.
-`listen_addr`, `data_dir`, `id_length`, `magick_bin`, the API token, and the
-configuration paths remain startup-only and are not accepted by the managed
-file. They are also preserved from the running process during a settings
-reload, so editing them in `atlas.toml` takes effect only after a restart.
+`listen_addr`, `data_dir`, `api_exposed`, `id_length`, `magick_bin`, the API
+token, and the configuration paths remain startup-only and are not accepted by
+the managed file. They are also preserved from the running process during a
+settings reload, so editing them in `atlas.toml` takes effect only after a
+restart.
 
 The settings API is an operator-equivalent capability: the bearer token may
 lower the disk-space floor, decompression guards, byte limits, timeouts, and
@@ -48,6 +67,16 @@ conversion concurrency. Treat it like filesystem access to the configuration.
 A corrupt `settings.toml` makes startup fail and `GET`/`PATCH /api/v1/settings`
 return `500`; `DELETE /api/v1/settings` or removing that file restores the
 operator configuration.
+
+API tokens are managed at `/api/v1/tokens`. A token secret is returned once and
+only its SHA-256 hash is stored. `POST /api/v1/tokens` creates a replacement
+while the current token keeps working; after the consumer is updated,
+`DELETE /api/v1/tokens/{id}` revokes the old one. The last active token cannot
+be revoked through the API, so a mistake cannot reopen bootstrap. A token can
+have a name and an optional lifetime in days; its `last_used_at` is recorded at
+five-minute resolution. A backup restore deliberately preserves the running
+instance's token rows instead of the bundle's, so a restore cannot resurrect a
+credential that was revoked after the backup was written.
 
 Changing `conversion_concurrency` replaces the semaphore. Conversions already
 in flight finish under the old limit, so total concurrency can briefly exceed
@@ -57,6 +86,8 @@ the new value.
 # atlas.toml
 listen_addr = "127.0.0.1:3000"
 data_dir = "/var/lib/atlas"
+# Only when another host must reach the API; it also requires ATLAS_API_TOKEN.
+api_exposed = false
 
 id_length = 18
 variant_widths = [320, 640, 960, 1280]
@@ -87,7 +118,8 @@ Environment variables override the file, which is useful for per-host values:
 | --- | --- | --- |
 | `ATLAS_CONFIG` | unset | Path to a TOML configuration file |
 | `ATLAS_ENV_FILE` | unset | Path to a `.env` file; defaults to `.env` in the working directory |
-| `ATLAS_API_TOKEN` | Required | Bearer token for uploads and metadata lookup |
+| `ATLAS_API_TOKEN` | unset | Bootstrap bearer token; seeds a stored token when none is active, and required when `ATLAS_API_EXPOSED=true` |
+| `ATLAS_API_EXPOSED` | `false` | Accept API requests from another host; requires `ATLAS_API_TOKEN` and disables bootstrap |
 | `ATLAS_LISTEN_ADDR` | `127.0.0.1:3000` | Bind address |
 | `ATLAS_DATA_DIR` | `./data` | Private persistent state directory; keep it outside the public web root |
 | `ATLAS_ID_LENGTH` | `18` | Asset ID length, 12–24 characters |

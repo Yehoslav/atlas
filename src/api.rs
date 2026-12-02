@@ -22,7 +22,6 @@ use axum::{
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
 use tokio::{
     fs::{self, File},
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
@@ -43,10 +42,11 @@ use crate::{
         AssetRecord, AssetState, Kind, RenditionFormat, RenditionRecord, SourceFormat, StoredAsset,
     },
     store::{
-        CreateUploadJob, DEFAULT_LIST_LIMIT, ListQuery, MAX_LIST_LIMIT, NewUploadJob, Order,
-        PromoteUpload, PublishAsset, ReRenderJobOutcome, ReRenderJobState, Sort, StateFilter,
-        StoreError, UploadJobRow, UploadJobState,
+        ApiTokenRow, CreateUploadJob, DEFAULT_LIST_LIMIT, ListQuery, MAX_LIST_LIMIT, NewUploadJob,
+        Order, PromoteUpload, PublishAsset, ReRenderJobOutcome, ReRenderJobState, Sort,
+        StateFilter, StoreError, UploadJobRow, UploadJobState,
     },
+    token,
 };
 
 const CACHE_POLICY: &str = "public, max-age=31536000, immutable";
@@ -602,7 +602,7 @@ pub(super) struct UploadQuery {
 /// `/api/v1/images` is refused, not quietly stored.
 async fn upload_into(state: AppState, kind: Kind, request: Request) -> Result<Response, ApiError> {
     let state = &state;
-    authorize(state, request.headers())?;
+    authorize(state, request.headers()).await?;
     let query = Query::<UploadQuery>::try_from_uri(request.uri()).map_err(|error| {
         ApiError::bad_request(
             "invalid_query",
@@ -1061,7 +1061,7 @@ pub(super) async fn get_asset(
     headers: HeaderMap,
     Path((kind, id)): Path<(String, String)>,
 ) -> Result<Json<AssetResponse>, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
     let kind = parse_kind(&kind)?;
     let asset = load_asset(&state, &parse_id(&id)?, Some(kind)).await?;
     // One of only two places a consumer's own data is attached; see the field.
@@ -1089,7 +1089,7 @@ pub(super) async fn delete_asset(
     headers: HeaderMap,
     Path((kind, id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
     let kind = parse_kind(&kind)?;
     let id = parse_id(&id)?;
     load_asset(&state, &id, Some(kind)).await?;
@@ -1145,7 +1145,7 @@ pub(super) async fn restore_asset(
     headers: HeaderMap,
     Path((kind, id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
     let kind = parse_kind(&kind)?;
     let id = parse_id(&id)?;
     load_asset(&state, &id, Some(kind)).await?;
@@ -1201,7 +1201,7 @@ pub(super) async fn set_pin(
     Path((kind, id)): Path<(String, String)>,
     Json(body): Json<PinRequest>,
 ) -> Result<Json<AssetResponse>, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
     let kind = parse_kind(&kind)?;
     let id = parse_id(&id)?;
     // Checked before the write, so a wrong collection cannot pin an asset that
@@ -1234,7 +1234,7 @@ pub(super) async fn set_data(
     Path((kind, id)): Path<(String, String)>,
     Json(body): Json<DataRequest>,
 ) -> Result<Json<AssetResponse>, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
     let kind = parse_kind(&kind)?;
     let id = parse_id(&id)?;
     if let Some(data) = body.data.as_deref()
@@ -1302,7 +1302,7 @@ pub(super) async fn rename_asset(
     Path((kind, id)): Path<(String, String)>,
     Json(body): Json<FilenameRequest>,
 ) -> Result<Json<AssetResponse>, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
     let kind = parse_kind(&kind)?;
     let id = parse_id(&id)?;
     let filename = match body.filename {
@@ -1389,7 +1389,7 @@ pub(super) async fn asset_states(
     headers: HeaderMap,
     Json(body): Json<StateRequest>,
 ) -> Result<Json<StateResponse>, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
 
     if body.ids.len() > MAX_STATE_IDS {
         return Err(ApiError::bad_request(
@@ -1453,7 +1453,7 @@ pub(super) async fn assets_by_hash(
     headers: HeaderMap,
     Json(body): Json<ByHashRequest>,
 ) -> Result<Json<ByHashResponse>, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
 
     if body.hashes.len() > MAX_HASHES {
         return Err(ApiError::bad_request(
@@ -1578,7 +1578,7 @@ async fn list_collection(
     params: ListParams,
 ) -> Result<Json<ListResponse>, ApiError> {
     let state = &state;
-    authorize(state, &headers)?;
+    authorize(state, &headers).await?;
     let query = params.into_query(kind)?;
 
     let (assets, total) = state
@@ -1837,7 +1837,7 @@ pub(super) async fn summary(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<SummaryResponse>, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
     let rows = state.store.summary().await.map_err(ApiError::internal)?;
     let now = crate::unix_now().map_err(ApiError::internal)?;
     let (converting, stale) = state
@@ -1950,7 +1950,7 @@ pub(super) async fn list_formats(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<FormatsResponse>, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
     let for_kind = |kind: Kind| -> AcceptedFormats {
         let formats = accepted_formats(kind);
         // The groups a `mime` filter may name for this collection: the type
@@ -2052,7 +2052,7 @@ pub(super) async fn bulk_actions(
     Path(kind): Path<String>,
     Json(body): Json<ActionRequest>,
 ) -> Result<Json<ActionsResponse>, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
     let kind = parse_kind(&kind)?;
     let action = body.action()?;
 
@@ -2181,7 +2181,7 @@ pub(super) async fn get_srcset(
     Path(id): Path<String>,
     Query(params): Query<SrcsetParams>,
 ) -> Result<Json<SrcsetResponse>, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
     let id = parse_id(&id)?;
     let asset = load_asset(&state, &id, Some(Kind::Image)).await?;
     // Without a `widths` parameter the answer is the instance's own set of
@@ -2406,7 +2406,7 @@ pub(super) async fn refresh_renditions(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<RenditionRefreshResponse>, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
     let request: RenditionsRequest = optional_json(&body)?;
     let id = parse_id(&id)?;
     // Reject an unknown id before waiting behind another conversion.
@@ -2946,7 +2946,7 @@ pub(super) async fn re_render_images(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
     let request: ReRenderRequest = optional_json(&body)?;
     // Both modes write renditions, so the same floor as an upload applies
     // before any work is queued or started.
@@ -3656,7 +3656,7 @@ pub(super) async fn get_re_render_job(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> Result<Json<ReRenderJobResponse>, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
     // A job id is opaque; anything Atlas has not heard of is a 404, the
     // rule asset ids already get on public media paths.
     let not_found = || {
@@ -4179,7 +4179,7 @@ pub(super) async fn get_upload_job(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> Result<Json<UploadJobResponse>, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
     let not_found = || {
         ApiError::new(
             StatusCode::NOT_FOUND,
@@ -4282,7 +4282,7 @@ pub(super) async fn list_trash(
     headers: HeaderMap,
     Query(query): Query<TrashQuery>,
 ) -> Result<Json<TrashResponse>, ApiError> {
-    authorize(&state, &headers)?;
+    authorize(&state, &headers).await?;
 
     let limit = query
         .limit
@@ -4652,7 +4652,16 @@ fn serve_placeholder(request_headers: &HeaderMap) -> Response {
         .expect("static placeholder response is well formed")
 }
 
-pub(crate) fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+/// Authenticate a bearer token against the stored, hashed credential set.
+///
+/// The token secret is hashed before lookup, so no plaintext credential is
+/// ever compared with or read from the database. The returned row names the
+/// credential that succeeded; callers that only need the permission can use
+/// [`authorize`].
+pub(crate) async fn authenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<ApiTokenRow, ApiError> {
     let Some(value) = headers.get(AUTHORIZATION) else {
         return Err(ApiError::unauthorized());
     };
@@ -4665,18 +4674,27 @@ pub(crate) fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Api
     if !scheme.eq_ignore_ascii_case("Bearer") || token.is_empty() || token.contains(' ') {
         return Err(ApiError::unauthorized());
     }
-    if state
-        .config()
-        .api_token
-        .as_bytes()
-        .ct_eq(token.as_bytes())
-        .unwrap_u8()
-        == 1
-    {
-        Ok(())
-    } else {
-        Err(ApiError::unauthorized())
+
+    let now = crate::unix_now().map_err(ApiError::internal)?;
+    let token_hash = token::hash(token);
+    let Some(row) = state
+        .store
+        .active_api_token(&token_hash, now)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        return Err(ApiError::unauthorized());
+    };
+    if let Err(error) = state.store.touch_api_token(&row.id, now).await {
+        // A failed timestamp update must not reject an otherwise valid
+        // credential; the next request tries again.
+        tracing::warn!(%error, token = %row.id, "could not record API token use");
     }
+    Ok(row)
+}
+
+pub(crate) async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    authenticate(state, headers).await.map(|_| ())
 }
 
 /// A collection segment. Anything that is not a collection is not a route.
@@ -5323,7 +5341,8 @@ mod tests {
         Config {
             listen_addr: "127.0.0.1:0".to_owned(),
             data_dir,
-            api_token: "prototype-test-token".to_owned(),
+            api_token: Some("prototype-test-token".to_owned()),
+            api_exposed: false,
             id_length: 18,
             max_image_bytes: 1024 * 1024,
             max_document_bytes: 1024,
@@ -8071,6 +8090,9 @@ mod tests {
             "/api/v1/openapi.json",
             "/api/v1/settings",
             "/api/v1/summary",
+            "/api/v1/tokens",
+            "/api/v1/tokens/bootstrap",
+            "/api/v1/tokens/{id}",
             "/api/v1/trash",
             "/api/v1/uploads/{job_id}",
             "/api/v1/{kind}/actions",
@@ -11542,6 +11564,202 @@ mod tests {
             .unwrap();
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(unauthorized.headers()["www-authenticate"], "Bearer");
+    }
+
+    #[tokio::test]
+    async fn tokens_can_be_bootstrapped_rotated_and_revoked() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = test_config(directory.path().join("atlas"));
+        config.api_token = None;
+        let router = app(AppState::new(config).await.unwrap());
+
+        // Nothing is authenticated yet.
+        let (status, _) = send(&router, authorized("GET", "/api/v1/tokens")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let bootstrap = || {
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tokens/bootstrap")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (status, first) = send(&router, bootstrap()).await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        let first_id = first["id"].as_str().unwrap().to_owned();
+        let first_secret = first["token"].as_str().unwrap().to_owned();
+        assert!(first_secret.starts_with("atlas_"));
+        assert_ne!(first_id, first_secret);
+
+        // Bootstrap closes as soon as one active token exists.
+        let (status, error) = send(&router, bootstrap()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["error"]["code"], "bootstrap_closed");
+
+        let auth = |method: &str, uri: &str, secret: &str| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {secret}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (status, list) = send(&router, auth("GET", "/api/v1/tokens", &first_secret)).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["tokens"].as_array().unwrap().len(), 1);
+        assert_eq!(list["tokens"][0]["id"], first_id);
+        assert_eq!(list["tokens"][0]["active"], true);
+        assert!(
+            list["tokens"][0].get("token").is_none(),
+            "a list never repeats a secret"
+        );
+
+        // Rolling: create the replacement while the old one still works.
+        let create = Request::builder()
+            .method("POST")
+            .uri("/api/v1/tokens")
+            .header("authorization", format!("Bearer {first_secret}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"name":"consumer","expires_in_days":30}"#))
+            .unwrap();
+        let (status, second) = send(&router, create).await;
+        assert_eq!(status, StatusCode::CREATED, "{second}");
+        let second_id = second["id"].as_str().unwrap().to_owned();
+        let second_secret = second["token"].as_str().unwrap().to_owned();
+        assert_eq!(second["name"], "consumer");
+
+        // Both credentials overlap until the old id is revoked.
+        let (status, _) = send(&router, auth("GET", "/api/v1/tokens", &second_secret)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(
+            &router,
+            auth(
+                "DELETE",
+                &format!("/api/v1/tokens/{first_id}"),
+                &second_secret,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = send(&router, auth("GET", "/api/v1/tokens", &first_secret)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // The last active credential cannot be revoked, because that would
+        // turn an accidental rotation into an open bootstrap.
+        let (status, error) = send(
+            &router,
+            auth(
+                "DELETE",
+                &format!("/api/v1/tokens/{second_id}"),
+                &second_secret,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["error"]["code"], "last_token");
+    }
+
+    #[tokio::test]
+    async fn an_environment_token_seeds_once_and_can_be_rotated_away() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("atlas");
+        let config = test_config(data_dir.clone());
+        let state = AppState::new(config.clone()).await.unwrap();
+        let router = app(state.clone());
+
+        let (status, list) = send(&router, authorized("GET", "/api/v1/tokens")).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["tokens"].as_array().unwrap().len(), 1);
+        assert_eq!(list["tokens"][0]["name"], "environment");
+        let environment_id = list["tokens"][0]["id"].as_str().unwrap().to_owned();
+
+        let create = Request::builder()
+            .method("POST")
+            .uri("/api/v1/tokens")
+            .header("authorization", "Bearer prototype-test-token")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"name":"runtime"}"#))
+            .unwrap();
+        let (status, created) = send(&router, create).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let runtime_secret = created["token"].as_str().unwrap().to_owned();
+
+        let revoke = Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/tokens/{environment_id}"))
+            .header("authorization", format!("Bearer {runtime_secret}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = send(&router, revoke).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _) = send(&router, authorized("GET", "/api/v1/tokens")).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "the environment value is a bootstrap credential, not a permanent shadow token"
+        );
+
+        // Restarting with the same environment value must not resurrect it
+        // while another token is active.
+        drop(router);
+        drop(state);
+        let restarted = app(AppState::new(config).await.unwrap());
+        let (status, _) = send(&restarted, authorized("GET", "/api/v1/tokens")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let runtime = Request::builder()
+            .method("GET")
+            .uri("/api/v1/tokens")
+            .header("authorization", format!("Bearer {runtime_secret}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = send(&restarted, runtime).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_exposed_instance_disables_bootstrap_and_refuses_public_peers_when_local() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = test_config(directory.path().join("atlas"));
+        config.api_token = Some("0123456789abcdef0123456789abcdef".to_owned());
+        config.api_exposed = true;
+        let router = app(AppState::new(config).await.unwrap());
+
+        let bootstrap = Request::builder()
+            .method("POST")
+            .uri("/api/v1/tokens/bootstrap")
+            .body(Body::empty())
+            .unwrap();
+        let (status, error) = send(&router, bootstrap).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+        assert_eq!(error["error"]["code"], "bootstrap_disabled");
+
+        // A local-only instance accepts the same route from loopback and
+        // refuses a public peer with an explicit code.
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = test_config(directory.path().join("atlas"));
+        config.api_exposed = false;
+        let router = app(AppState::new(config).await.unwrap());
+        let mut local = authorized("GET", "/api/v1/tokens");
+        local
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                1234,
+            ))));
+        let (status, _) = send(&router, local).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let mut remote = authorized("GET", "/api/v1/tokens");
+        remote
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [203, 0, 113, 7],
+                1234,
+            ))));
+        let (status, error) = send(&router, remote).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+        assert_eq!(error["error"]["code"], "api_not_exposed");
     }
 
     #[tokio::test]
