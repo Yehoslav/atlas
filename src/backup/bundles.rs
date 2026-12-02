@@ -139,8 +139,8 @@ async fn create_inner(
         },
         database_sha256: database_sha256.clone(),
         instance: InstanceFacts {
-            id_length: state.config.id_length as u32,
-            rendition_widths: state.config.variant_widths.clone(),
+            id_length: state.config().id_length as u32,
+            rendition_widths: state.config().variant_widths.clone(),
             accepted_formats: crate::model::SourceFormat::ALL
                 .iter()
                 .map(|format| format.mime_type().to_owned())
@@ -149,7 +149,7 @@ async fn create_inner(
         shallow,
     };
 
-    let data_dir = state.config.data_dir.clone();
+    let data_dir = state.config().data_dir.clone();
     let snapshot_for_tar = snapshot.to_owned();
     let tar_path = tar_path.to_owned();
     let live_ids = inspection.live_asset_ids.clone();
@@ -295,7 +295,7 @@ pub(crate) async fn delete_backup(
 }
 
 async fn ensure_backup_space(state: &AppState, shallow: bool) -> Result<(), ApiError> {
-    let data_dir = state.config.data_dir.clone();
+    let data_dir = state.config().data_dir.clone();
     let (media, database) = tokio::task::spawn_blocking(move || {
         let media = bundle_size(&data_dir, shallow)?;
         let database = fs::metadata(data_dir.join(DATABASE_MEMBER))
@@ -306,8 +306,8 @@ async fn ensure_backup_space(state: &AppState, shallow: bool) -> Result<(), ApiE
     .await
     .map_err(ApiError::internal)?
     .map_err(ApiError::internal)?;
-    let floor = state.config.min_free_bytes;
-    let space = disk::space(&state.config.data_dir).map_err(ApiError::internal)?;
+    let floor = state.config().min_free_bytes;
+    let space = disk::space(&state.config().data_dir).map_err(ApiError::internal)?;
     // The tar is one copy of the media, and the snapshot is one database-sized
     // file beside it. Nothing else is written, so the floor is the only other
     // reservation.

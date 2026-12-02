@@ -6,12 +6,13 @@ deployed instance, see [`deployment.md`](deployment.md).
 
 ## Configuration
 
-Atlas reads its settings from four places. In increasing order of precedence:
+Atlas reads its settings from five places. In increasing order of precedence:
 
 1. built-in defaults
 2. an optional TOML file, named by `ATLAS_CONFIG`
-3. a local `.env` file
-4. environment variables
+3. the API-managed `settings.toml` inside the data directory
+4. a local `.env` file
+5. environment variables
 
 A `.env` file is a convenience for development: copy `.env.example` to
 `.env` and the settings stop having to be exported by hand. Its values only
@@ -26,6 +27,32 @@ file, both of which are gitignored — never in the TOML, which is why
 `ATLAS_API_TOKEN` is not a file setting and a config file that tries to set it
 will be refused.
 
+`PATCH /api/v1/settings` manages the mutable subset of that shape without
+touching the operator's file. It writes the private, atomically replaced
+`settings.toml` under the data directory and applies the result immediately;
+the file is loaded on the next start as well. `GET /api/v1/settings` reports
+the effective values, the fields the API owns, and any field the environment
+overrides. A PATCH naming an environment-overridden field is refused with
+`409 environment_override`, because the environment would keep winning.
+`DELETE /api/v1/settings` removes the managed file and attempts to apply the
+operator configuration; if that fails, the file is restored and the live
+settings stay unchanged.
+`listen_addr`, `data_dir`, `id_length`, `magick_bin`, the API token, and the
+configuration paths remain startup-only and are not accepted by the managed
+file. They are also preserved from the running process during a settings
+reload, so editing them in `atlas.toml` takes effect only after a restart.
+
+The settings API is an operator-equivalent capability: the bearer token may
+lower the disk-space floor, decompression guards, byte limits, timeouts, and
+conversion concurrency. Treat it like filesystem access to the configuration.
+A corrupt `settings.toml` makes startup fail and `GET`/`PATCH /api/v1/settings`
+return `500`; `DELETE /api/v1/settings` or removing that file restores the
+operator configuration.
+
+Changing `conversion_concurrency` replaces the semaphore. Conversions already
+in flight finish under the old limit, so total concurrency can briefly exceed
+the new value.
+
 ```toml
 # atlas.toml
 listen_addr = "127.0.0.1:3000"
@@ -33,6 +60,7 @@ data_dir = "/var/lib/atlas"
 
 id_length = 18
 variant_widths = [320, 640, 960, 1280]
+rendition_formats = ["jpeg", "png", "webp", "avif", "jxl"]
 
 max_image_bytes = 20971520
 max_document_bytes = 52428800
@@ -72,6 +100,7 @@ Environment variables override the file, which is useful for per-host values:
 | `ATLAS_MAX_IMAGE_PIXELS` | 40,000,000 | Decoded image pixel limit |
 | `ATLAS_MAX_IMAGE_DIMENSION` | 12,000 | Maximum image width or height |
 | `ATLAS_VARIANT_WIDTHS` | `320,640,960,1280` | Fixed maximum-width profiles |
+| `ATLAS_RENDITION_FORMATS` | `jpeg,png,webp,avif,jxl` | Subset of `jpeg`, `png`, `webp`, `avif`, `jxl` to generate; an empty list is an error |
 | `ATLAS_MAGICK_BIN` | `magick` | ImageMagick executable |
 | `ATLAS_MAGICK_TIMEOUT_SECS` | 45 | Per ImageMagick invocation limit |
 | `ATLAS_IMAGE_PROCESSING_TIMEOUT_SECS` | 120 | Total processing limit per image |
@@ -96,6 +125,20 @@ Atlas applies any pending schema migrations, runs `PRAGMA integrity_check` and
 `PRAGMA foreign_key_check` (refusing to start if either reports a problem),
 removes incomplete staging data, and returns any interrupted delete or restore
 to the state its row records.
+
+`ATLAS_RENDITION_FORMATS` selects the formats each upload and re-render
+generates. The default is every format Atlas can write, so an existing
+deployment is unchanged. Names are case-insensitive and duplicates collapse.
+An empty list or an unknown name is a startup error. Startup also refuses a
+configured format its ImageMagick cannot write, but it only requires *read*
+support for the other accepted image upload formats: a WebP-only instance may
+accept a JPEG XL or HEIC source without having their writers. A transparent
+upload cannot be written as JPEG, so the configured set must include at least
+one of `png`, `webp`, `avif` or `jxl`; a JPEG-only instance refuses a
+transparent source with a clear error rather than flattening it. Narrowing the
+set does not delete existing renditions: `POST /api/v1/images/{id}/renditions`
+adds the configured formats an asset is missing, and a re-render writes the
+configured set as a new generation.
 
 Schema changes live in `migrations/` and run through `sqlx::migrate!`. See
 [`migrations/README.md`](../migrations/README.md) for the SQLite `ALTER TABLE`

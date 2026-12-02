@@ -7,6 +7,7 @@ mod filename;
 mod ident;
 mod media;
 mod model;
+mod settings;
 mod store;
 
 use std::{
@@ -14,12 +15,13 @@ use std::{
     error::Error,
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock, Weak,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use arc_swap::{ArcSwap, ArcSwapOption};
 use axum::{
     Router,
     extract::{Request, State},
@@ -72,20 +74,27 @@ const PURGE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// promotion against each other, not against restore, backup, or lifecycle.
 #[derive(Clone)]
 pub struct AppState {
-    pub(crate) config: Arc<Config>,
+    /// Swapped whole when the settings API applies a change, so a request
+    /// reads one consistent configuration instead of a field-by-field mix.
+    config: Arc<ArcSwap<Config>>,
     pub(crate) store: Store,
-    pub(crate) image_processor: ImageProcessor,
+    /// Rebuilt when image limits, timeouts, or the executable change.
+    image_processor: Arc<ArcSwap<ImageProcessor>>,
     pub(crate) upload_slots: Arc<Semaphore>,
-    pub(crate) conversion_slots: Arc<Semaphore>,
+    /// Replaced when `conversion_concurrency` changes. In-flight conversions
+    /// keep the semaphore they acquired from; only new work sees the new one.
+    conversion_slots: Arc<ArcSwap<Arc<Semaphore>>>,
     /// How many async uploads may convert or wait for a conversion permit at
     /// once: as many as there are permits. The rest of the backlog waits
     /// here, so a synchronous upload or a re-render queues behind at most
     /// one conversion per permit, not behind every accepted upload.
-    pub(crate) upload_job_slots: Arc<Semaphore>,
+    upload_job_slots: Arc<ArcSwap<Arc<Semaphore>>>,
     asset_conversion_locks: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
     /// Serializes async upload acceptance and promotion. See the locking note
     /// on [`AppState`].
     pub(crate) upload_jobs_lock: Arc<Mutex<()>>,
+    /// Serializes settings-file writes and the live swap they cause.
+    pub(crate) settings_lock: Arc<Mutex<()>>,
     /// How many accepted async uploads may wait to convert at once.
     pub(crate) max_pending_uploads: usize,
     /// Cancelled when the process begins shutting down, so background work
@@ -109,8 +118,9 @@ pub struct AppState {
     /// See the locking note on [`AppState`].
     pub(crate) lifecycle_lock: Arc<tokio::sync::RwLock<()>>,
     /// The OpenAPI document, built once in `app()` from the same handlers the
-    /// router serves. Empty until then, which is why the handler expects it.
-    pub(crate) openapi: Arc<OnceLock<utoipa::openapi::OpenApi>>,
+    /// router serves and refreshed when live settings change. Empty until
+    /// then, which is why the handler expects it.
+    pub(crate) openapi: Arc<ArcSwapOption<utoipa::openapi::OpenApi>>,
 }
 
 impl AppState {
@@ -141,19 +151,26 @@ impl AppState {
             config.max_image_dimension,
             config.magick_timeout,
         );
-        image_processor.verify_formats().await?;
+        image_processor
+            .verify_formats(&config.rendition_formats)
+            .await?;
         image_processor.verify_colour_management().await?;
 
         let conversion_concurrency = config.conversion_concurrency;
         let state = Self {
-            config: Arc::new(config),
+            config: Arc::new(ArcSwap::from_pointee(config)),
             store,
-            image_processor,
+            image_processor: Arc::new(ArcSwap::from_pointee(image_processor)),
             upload_slots: Arc::new(Semaphore::new(2)),
-            conversion_slots: Arc::new(Semaphore::new(conversion_concurrency)),
-            upload_job_slots: Arc::new(Semaphore::new(conversion_concurrency)),
+            conversion_slots: Arc::new(ArcSwap::from_pointee(Arc::new(Semaphore::new(
+                conversion_concurrency,
+            )))),
+            upload_job_slots: Arc::new(ArcSwap::from_pointee(Arc::new(Semaphore::new(
+                conversion_concurrency,
+            )))),
             asset_conversion_locks: Arc::new(Mutex::new(HashMap::new())),
             upload_jobs_lock: Arc::new(Mutex::new(())),
+            settings_lock: Arc::new(Mutex::new(())),
             max_pending_uploads: api::MAX_PENDING_UPLOADS,
             shutdown: tokio_util::sync::CancellationToken::new(),
             last_purge: Arc::new(Mutex::new(None)),
@@ -162,7 +179,7 @@ impl AppState {
             restore_pending: Arc::new(AtomicBool::new(false)),
             restore_epoch: Arc::new(AtomicU64::new(0)),
             lifecycle_lock: Arc::new(tokio::sync::RwLock::new(())),
-            openapi: Arc::new(OnceLock::new()),
+            openapi: Arc::new(ArcSwapOption::empty()),
         };
 
         backup::spawn_restore_cleanup(state.clone());
@@ -177,11 +194,11 @@ impl AppState {
         // operator purge: warning is the whole response here. Writes refuse
         // themselves when they see the floor, which is the one place refusing
         // is safe.
-        match disk::space(&state.config.data_dir) {
-            Ok(space) if space.free_bytes < state.config.min_free_bytes => {
+        match disk::space(&state.config().data_dir) {
+            Ok(space) if space.free_bytes < state.config().min_free_bytes => {
                 tracing::warn!(
                     free_bytes = space.free_bytes,
-                    min_free_bytes = state.config.min_free_bytes,
+                    min_free_bytes = state.config().min_free_bytes,
                     "data directory is below the configured free-space floor; uploads and re-renders will be refused"
                 );
             }
@@ -206,33 +223,49 @@ impl AppState {
         self.shutdown.cancel();
     }
 
+    pub(crate) fn config(&self) -> Arc<Config> {
+        self.config.load_full()
+    }
+
+    pub(crate) fn image_processor(&self) -> Arc<ImageProcessor> {
+        self.image_processor.load_full()
+    }
+
+    pub(crate) fn conversion_slots(&self) -> Arc<Semaphore> {
+        (*self.conversion_slots.load_full()).clone()
+    }
+
+    pub(crate) fn upload_job_slots(&self) -> Arc<Semaphore> {
+        (*self.upload_job_slots.load_full()).clone()
+    }
+
     pub(crate) fn asset_dir(&self, id: &AssetId) -> PathBuf {
-        self.config.data_dir.join("assets").join(id.as_str())
+        self.config().data_dir.join("assets").join(id.as_str())
     }
 
     pub(crate) fn staging_dir(&self, id: &AssetId) -> PathBuf {
-        self.config.data_dir.join("staging").join(id.as_str())
+        self.config().data_dir.join("staging").join(id.as_str())
     }
 
     /// Where an accepted async upload keeps its original until the job is
     /// terminal. Outside `staging/`, which startup empties, so a crash
     /// mid-conversion converts the same bytes again.
     pub(crate) fn upload_job_dir(&self, job_id: &str) -> PathBuf {
-        self.config.data_dir.join("uploads").join(job_id)
+        self.config().data_dir.join("uploads").join(job_id)
     }
 
     pub(crate) fn trash_dir(&self, id: &AssetId) -> PathBuf {
-        self.config.data_dir.join("trash").join(id.as_str())
+        self.config().data_dir.join("trash").join(id.as_str())
     }
 
     pub(crate) fn backups_dir(&self) -> PathBuf {
-        self.config.data_dir.join("backups")
+        self.config().data_dir.join("backups")
     }
 
     /// Where an unfinished bundle is written before it is renamed into
     /// `backups/`: an incomplete backup is just another staging artifact.
     pub(crate) fn backup_staging_dir(&self) -> PathBuf {
-        self.config.data_dir.join("staging").join("backups")
+        self.config().data_dir.join("staging").join("backups")
     }
 
     pub(crate) fn backup_path(&self, id: &str) -> PathBuf {
@@ -242,7 +275,7 @@ impl AppState {
     /// A restore upload and its extracted tree, under staging so startup
     /// discards an upload that was never applied.
     pub(crate) fn restore_staging_dir(&self, upload_id: &str) -> PathBuf {
-        self.config
+        self.config()
             .data_dir
             .join("staging")
             .join("restores")
@@ -284,7 +317,7 @@ impl AppState {
         let _backup_guard = self.backup_lock.lock().await;
 
         let now = unix_now()?;
-        let retention = i64::from(self.config.trash_retention_days).saturating_mul(24 * 60 * 60);
+        let retention = i64::from(self.config().trash_retention_days).saturating_mul(24 * 60 * 60);
         let candidates = self.store.purge_candidates(now - retention).await?;
         let mut purged = 0;
         for candidate in candidates {
@@ -533,6 +566,11 @@ pub fn app(state: AppState) -> Router {
         .routes(routes!(api::assets_by_hash))
         .routes(routes!(api::summary))
         .routes(routes!(api::list_formats))
+        .routes(routes!(
+            settings::get_settings,
+            settings::update_settings,
+            settings::delete_settings
+        ))
         .routes(routes!(api::list_trash))
         .routes(routes!(api::get_original))
         .routes(routes!(api::get_rendition))
@@ -543,8 +581,8 @@ pub fn app(state: AppState) -> Router {
         .split_for_parts();
     add_live_examples(&mut document, &state);
     // The handlers read it back from the state, so a second `app()` on a clone
-    // of the same state keeps the first document.
-    state.openapi.set(document).ok();
+    // of the same state replaces the first document.
+    state.openapi.store(Some(Arc::new(document)));
     let router = router.with_state(state.clone());
     // Everything holds a read guard; the apply route itself bypasses this and
     // takes the write guard, so no request reads or writes the store while a
@@ -600,16 +638,16 @@ fn restore_in_progress() -> Response {
 /// The schemas stay static and per-build; only the examples are per-instance,
 /// so a generator sees the values this deployment actually uses without the
 /// contract becoming a description of one host.
-fn add_live_examples(document: &mut utoipa::openapi::OpenApi, state: &AppState) {
-    let widths = state.config.variant_widths.clone();
-    let formats: Vec<&'static str> = model::RenditionFormat::ALL
+pub(crate) fn add_live_examples(document: &mut utoipa::openapi::OpenApi, state: &AppState) {
+    let config = state.config();
+    let widths = config.variant_widths.clone();
+    let formats: Vec<&'static str> = config
+        .rendition_formats
         .iter()
         .map(|format| format.key())
         .collect();
-    let (free_bytes, writable) = api::ready_disk(
-        disk::space(&state.config.data_dir),
-        state.config.min_free_bytes,
-    );
+    let (free_bytes, writable) =
+        api::ready_disk(disk::space(&config.data_dir), config.min_free_bytes);
     let Some(item) = document.paths.paths.get_mut("/readyz") else {
         return;
     };
@@ -630,6 +668,31 @@ fn add_live_examples(document: &mut utoipa::openapi::OpenApi, state: &AppState) 
             "writable": writable,
             "free_bytes": free_bytes,
         }));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_env {
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    /// Environment variables are process-global, so tests that set them must
+    /// not run concurrently with each other or with a settings reload.
+    pub(crate) fn lock() -> MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// SAFETY: callers hold [`lock`], so no other test reads or writes these
+    /// variables concurrently.
+    pub(crate) fn set_var(name: &str, value: &str) {
+        unsafe { std::env::set_var(name, value) };
+    }
+
+    /// SAFETY: see [`set_var`].
+    pub(crate) fn remove_var(name: &str) {
+        unsafe { std::env::remove_var(name) };
     }
 }
 

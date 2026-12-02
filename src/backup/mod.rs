@@ -306,14 +306,16 @@ mod tests {
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
     use super::{
-        MAX_ARCHIVE_MEMBERS,
+        InstanceFacts, MAX_ARCHIVE_MEMBERS,
         apply::{journal_path, write_journal},
         bundles::add_member,
         civil_from_days,
-        restore::{cleanup_expired_restores, extract_bundle, safe_member_path},
+        restore::{
+            cleanup_expired_restores, configuration_differences, extract_bundle, safe_member_path,
+        },
         utc_stamp, verify_directories,
     };
-    use crate::{AppState, Config, app, store::Store};
+    use crate::{AppState, Config, app, model::SourceFormat, store::Store};
 
     #[test]
     fn utc_stamps_are_the_download_name_shape() {
@@ -325,6 +327,37 @@ mod tests {
     fn civil_dates_handle_the_epoch_and_a_leap_day() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+    }
+
+    /// A bundle from before a width change reports the difference but leaves
+    /// the target instance's live settings alone.
+    #[tokio::test]
+    async fn restore_reports_an_instance_width_change_without_applying_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        let instance = InstanceFacts {
+            id_length: state.config().id_length as u32,
+            rendition_widths: vec![320],
+            accepted_formats: SourceFormat::ALL
+                .iter()
+                .map(|format| format.mime_type().to_owned())
+                .collect(),
+        };
+
+        let differences = configuration_differences(&instance, &state);
+        assert!(
+            differences
+                .iter()
+                .any(|difference| difference.starts_with("rendition_widths:")),
+            "{differences:?}"
+        );
+        assert_eq!(
+            state.config().variant_widths,
+            vec![320, 640],
+            "reporting a difference must not rewrite the live settings"
+        );
     }
 
     #[test]
@@ -357,6 +390,7 @@ mod tests {
             max_image_pixels: 40_000_000,
             max_image_dimension: 12_000,
             variant_widths: vec![320, 640],
+            rendition_formats: crate::model::RenditionFormat::ALL.to_vec(),
             magick_bin: "magick".to_owned(),
             magick_timeout: Duration::from_secs(45),
             image_processing_timeout: Duration::from_secs(120),
@@ -1013,7 +1047,7 @@ mod tests {
         let state = AppState::new(test_config(directory.path().join("atlas")))
             .await
             .unwrap();
-        let root = state.config.data_dir.join("staging/restores");
+        let root = state.config().data_dir.join("staging/restores");
         let old = root.join("aaaaaaaaaaaaaaaa");
         let fresh = root.join("bbbbbbbbbbbbbbbb");
         std::fs::create_dir_all(&old).unwrap();

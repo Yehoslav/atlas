@@ -22,14 +22,15 @@ media files and media metadata only.
 - No browser-facing Atlas UI or direct browser uploads in the prototype. A
   future UI must keep the permanent token server-side and can use its backend
   to relay uploads or request short-lived upload grants.
-- Preserve originals. Accept only web-ready image formats for processing, and
-  those are exactly the formats Atlas itself produces, so a rendition can be
-  uploaded again; reject camera RAW and other unconfigured formats even if
-  ImageMagick can read them. Accept PDF, legacy Word, DOCX, MP4 and WebM as
-  unconverted originals. Video is container-checked only — no decoder, no
-  duration or codec inspection, no transcoding — and served inline with byte
-  ranges. `GET /api/v1/formats` reports the list from the same table the
-  upload path validates against, so it cannot drift from it.
+- Preserve originals. Accept only web-ready image formats for processing; those
+  are exactly the formats Atlas can produce, so a rendition can be uploaded
+  again. An instance may generate only a configured subset of them, but every
+  format it can generate remains accepted. Reject camera RAW and other
+  unconfigured formats even if ImageMagick can read them. Accept PDF, legacy
+  Word, DOCX, MP4 and WebM as unconverted originals. Video is container-checked
+  only — no decoder, no duration or codec inspection, no transcoding — and
+  served inline with byte ranges. `GET /api/v1/formats` reports the list from
+  the same table the upload path validates against, so it cannot drift from it.
 - Generate fixed maximum-width renditions, defaulting to 320, 640, 960, and
   1280 pixels. Preserve aspect ratio, never upscale, and report actual output
   dimensions. The consuming site decides the image's role and supplies its own
@@ -46,13 +47,21 @@ media files and media metadata only.
   from the requested profile.
 - Each rendition records the name of the file that holds its bytes, because the
   file is named after the actual output width rather than the profile.
-- At each width, generate JXL, AVIF, WebP, and one conventional fallback
-  (JPEG for JPEG or opaque WebP sources; PNG for PNG or transparent WebP
-  sources). Width profiles larger than the source do not upscale; duplicate
-  actual widths are generated only once, and the skipped profiles resolve to the
+- At each width, generate the configured rendition formats. The default is
+  JXL, WebP, AVIF, JPEG and PNG; a deployment may select a subset, and the
+  instance reports the subset it actually generates. JXL is written first so
+  no quality from a later encoder reaches libjxl. A transparent source is
+  written only in the configured formats that can carry alpha; a JPEG-only
+  configuration refuses it rather than flattening the image onto a colour.
+  Width profiles larger than the source do not upscale; duplicate actual
+  widths are generated only once, and the skipped profiles resolve to the
   stored rendition on read. Public rendition URLs negotiate among
   pre-generated representations from `Accept`; they do not perform image work
-  on reads and send `Vary: Accept`.
+  on reads and send `Vary: Accept`. A configured instance always has an
+  answer: a named format wins by quality, a wildcard or no header uses the
+  conventional fallback (JPEG, then PNG, then the first configured format),
+  while a header naming only unconfigured formats, or excluding every stored
+  representation with `q=0`, is a `406`.
 - The width says how wide, the format says which representation, and a caller
   may name the format in the URL: `/media/{id}/w800?format=webp`. The
   parameter wins over `Accept`, and the response then carries no `Vary:
@@ -61,10 +70,11 @@ media files and media metadata only.
   image for a marketplace needs a format the marketplace accepts, and that
   list does not always include the newest one Atlas has. Nothing is created,
   upscaled or stored: the parameter chooses among the representations that
-  were already generated. A format the asset does not have is a `404` rather
-  than a fallback to the negotiation, because a caller that names a format
-  and gets a different one has been handed a picture it cannot use in a
-  response that says it succeeded.
+  were already generated, including a format later removed from the configured
+  set. Automatic negotiation only considers configured formats. A format the
+  asset does not have is a `404` rather than a fallback to the negotiation,
+  because a caller that names a format and gets a different one has been
+  handed a picture it cannot use in a response that says it succeeded.
 - The JPEG XL rendition is written before any quality setting is in force, so
   libjxl chooses the distance. ImageMagick's JPEG XL coder does not take a
   quality: it turns one into a libjxl *distance*, where a larger distance
@@ -75,15 +85,16 @@ media files and media metadata only.
   is honoured by some builds and ignored by others, and a build that ignores
   it lands further from the default than the default is. Omitting the quality
   is the only instruction both builds obey.
-- The rendition widths are a property of the instance, and the instance's
-  configuration is supposed to be right before the first upload. It is
-  otherwise invisible, and a deployment that gets it wrong produces assets
-  that can never gain the widths its site needs: uploads are content-addressed,
-  so the same bytes return the same asset, and uploading again under a new id
-  leaves every reference a consumer holds pointing at a tombstone. So the
-  widths are reported (`GET /api/v1/summary`), the `srcset` endpoint defaults
-  to them rather than to a hardcoded list, and an authenticated operation
-  generates the ones an asset is missing.
+- The rendition widths and formats are properties of the instance, and the
+  instance's configuration is supposed to be right before the first upload. It
+  is otherwise invisible, and a deployment that gets it wrong produces assets
+  that can never gain the widths or formats its site needs: uploads are
+  content-addressed, so the same bytes return the same asset, and uploading
+  again under a new id leaves every reference a consumer holds pointing at a
+  tombstone. So the widths are reported (`GET /api/v1/summary`) and both are
+  reported at `/readyz`, the `srcset` endpoint defaults to the configured
+  widths rather than to a hardcoded list, and an authenticated operation
+  generates the widths and formats an asset is missing.
 - That operation *adds* renditions and never replaces one. A public URL that
   changes its bytes is a lie to every cache that holds it, and the pages that
   reference it would keep the old copy for as long as their cache policy
@@ -227,8 +238,8 @@ offer, not in how they are stored:
   asks for a rendition is asking for an image by construction, and the server
   *enforces* the classification instead of trusting a header.
 - **Format** is the stored bytes. It decides byte limits, magic-byte
-  validation, whether ImageMagick may decode the file at all, and which
-  conventional fallback a rendition uses.
+  validation, whether ImageMagick may decode the file at all, and whether it
+  can be generated as a rendition.
 
 The two are orthogonal: `documents` accepts `image/*` for the case where an
 image should be stored and served untouched — no conversion, no renditions, an
@@ -288,6 +299,21 @@ deployment shape and is safe to commit and share across sites; environment
 variables override it for per-host differences. `ATLAS_API_TOKEN` is
 deliberately excluded from the file schema so a committed config can never
 carry a secret — unknown keys are rejected outright, which also surfaces typos.
+The rendition widths and formats are deployment shape: a site that only serves
+WebP configures that in the file, and the instance reports what it generates.
+A private `settings.toml` in the data directory is a managed layer between the
+operator file and the environment. `GET`/`PATCH /api/v1/settings` expose the
+mutable subset, write that file atomically, and apply the result immediately;
+the operator's `atlas.toml` is never rewritten. Environment variables still
+win, and a PATCH naming an overridden field is refused rather than silently
+ignored. `listen_addr`, `data_dir`, `id_length`, `magick_bin`, secrets, and
+configuration paths stay startup-only and are preserved from the running
+process during a settings reload, even if the operator edits them in
+`atlas.toml`. The settings API is an operator-equivalent capability: the same
+token can lower the free-space floor, decompression guards, byte limits,
+timeouts, and conversion concurrency. A corrupt managed file fails startup and
+makes reads and patches return `500`; `DELETE` removes it and revalidates the
+operator configuration.
 
 ## Implemented prototype API
 
@@ -298,9 +324,9 @@ collections.
 
 - `GET /healthz` — process health.
 - `GET /readyz` — unauthenticated readiness and the compatibility contract:
-  `version`, `api`, rendition widths and formats, `writable` and `free_bytes`
-  on `200`; `version`, `api` and a `reason` on `503` when the metadata
-  database does not answer. `/healthz` stays liveness-only.
+  `version`, `api`, the configured rendition widths and formats, `writable` and
+  `free_bytes` on `200`; `version`, `api` and a `reason` on `503` when the
+  metadata database does not answer. `/healthz` stays liveness-only.
 - `GET /api/v1/openapi.json` — unauthenticated OpenAPI 3.1 document, generated
   from the same handlers the router serves so a route cannot ship
   undocumented. `docs/api.md` stays the prose reference.
@@ -333,7 +359,13 @@ collections.
 - `GET /api/v1/formats` — authenticated accepted media types per collection,
   the `mime` groups they answer to, and whether renditions are generated.
   One media type per format in `formats`, every accepted spelling in
-  `media_types`.
+  `media_types`; the list does not depend on the configured rendition formats.
+- `GET /api/v1/settings` / `PATCH /api/v1/settings` — authenticated live
+  settings and partial updates. The managed file is private, atomically
+  replaced, loaded at startup, and applied in the running process; environment
+  overrides are reported and cannot be patched through the API. `DELETE`
+  removes the file, attempts to apply the operator configuration, and restores
+  the file if that configuration is invalid.
 - `POST /api/v1/assets/state` — authenticated batch state for up to 500 ids the
   caller supplies, across collections. Not a listing, and Atlas learns nothing
   from the ids.
@@ -411,9 +443,10 @@ collections.
   `converting`, `ready` with the asset, or `failed` with the error.
 - `GET /media/{id}/original` — public, unmodified original.
 - `GET /media/{id}/w{max_width}` — public rendition with format selected from
-  `Accept`; JXL, AVIF, WebP, then an acceptable JPEG/PNG fallback. A `format`
-  parameter names the representation instead, and then the header is not
-  consulted. A `g` parameter names the generation; without one, the current
+  `Accept`: an explicitly accepted configured format by quality, then the
+  conventional fallback (JPEG, then PNG, then the first configured format). A
+  `format` parameter names the representation instead, and then the header is
+  not consulted. A `g` parameter names the generation; without one, the current
   generation is served.
 
 Public files support `ETag`, conditional requests, single byte ranges, a
@@ -490,11 +523,12 @@ configured.
   their rows record, and leaves the trash otherwise untouched.
 
 HTTP errors use a small JSON envelope. Relevant statuses include `401`
-unauthorized, `409` when a purged asset cannot be restored, `413` upload too
+unauthorized, `406` when the `Accept` header excludes every stored
+representation, `409` when a purged asset cannot be restored, `413` upload too
 large, `415` unsupported/mismatched media type, `422` invalid or
-unprocessable media, `507 insufficient_storage` when the data volume is below
-its configured free-space floor, and `406` when no stored format matches the
-request's `Accept` header. Two `404` codes separate "no such asset"
+unprocessable media, and `507 insufficient_storage` when the data volume is
+below its configured free-space floor. A missing `Accept` header or a wildcard
+still uses the conventional fallback. Two `404` codes separate "no such asset"
 (`asset_not_found`) from "that asset holds no rendition this narrow"
 (`rendition_not_found`, which lists the stored widths); a third
 (`job_not_found`) covers an unknown re-render or upload job id, and `503
@@ -554,20 +588,29 @@ do with media, and only a consumer with its own content database can answer.
   rendition fetched from Atlas can be uploaded again, and every media type
   `GET /api/v1/formats` advertises is accepted by the endpoint that validates
   it — both the canonical one and every alternative spelling.
-- Every format ImageMagick writes a rendition in is also readable at startup,
-  so a build missing a delegate refuses to start rather than failing on
-  somebody's first upload. The codec listing is read the same way in both of
-  the shapes ImageMagick prints it, with and without loadable modules.
+- Every configured rendition format is writable at startup, and every accepted
+  source image format is readable, so a build missing a writer refuses to
+  start rather than failing on somebody's first upload while a WebP-only
+  instance does not need a JPEG XL writer. The codec listing is read the same
+  way in both of the shapes ImageMagick prints it, with and without loadable
+  modules.
 - ImageMagick failures/timeouts and database failures do not publish partial
   assets; startup cleanup handles unindexed directories left by a crash.
 - Auto-format negotiation honors `Accept` quality values, emits `Vary: Accept`,
-  and uses a conventional fallback when appropriate.
+  uses the conventional fallback for a missing header or an accepted wildcard,
+  and answers `406` when the header excludes every stored representation,
+  including an explicit `q=0`.
 - Public resolution rejects non-base36 or wrong-length IDs with `404` and cannot
   traverse outside the media root; validators and byte ranges refer to the
   selected stored representation.
-- Config precedence is defaults < TOML file < environment; a config file
-  containing a secret-like key is rejected; the API token is never read from a
-  file.
+- Config precedence is defaults < TOML file < managed settings < environment; a
+  config file containing a secret-like key is rejected; the API token is never
+  read from a file.
+- Live settings updates validate and verify the image processor before any
+  swap, persist atomically, refuse fields an environment variable overrides,
+  preserve startup-only process shape, and leave the running configuration
+  unchanged when validation or the operator configuration fails. A corrupt
+  managed file is recoverable by deleting it.
 - Deleting stops public delivery before the files move; a trashed asset serves
   the placeholder; restore returns the bytes to the same URLs; purge keeps a
   tombstone and skips pinned assets.
