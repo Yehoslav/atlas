@@ -242,8 +242,12 @@ class Checks:
             return error.code, decode(error.read(), raw)
 
 
-def png_bytes(width: int = 1400, height: int = 900) -> bytes:
-    """A real PNG, generated so the test needs no fixture files."""
+def png_bytes(width: int = 1400, height: int = 900, alpha: bool = False) -> bytes:
+    """A real PNG, generated so the test needs no fixture files.
+
+    With `alpha`, every pixel is transparent. Atlas omits JPEG for such a
+    source, which is what the format-not-stored check needs.
+    """
 
     def chunk(kind: bytes, payload: bytes) -> bytes:
         body = kind + payload
@@ -253,13 +257,18 @@ def png_bytes(width: int = 1400, height: int = 900) -> bytes:
             + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
         )
 
-    rows = b"".join(
-        b"\x00" + bytes([(x * 7 + y * 3) % 256 for x in range(width * 3)])
-        for y in range(height)
-    )
+    if alpha:
+        rows = b"".join(b"\x00" + bytes([255, 0, 0, 0]) * width for _ in range(height))
+        color_type = 6
+    else:
+        rows = b"".join(
+            b"\x00" + bytes([(x * 7 + y * 3) % 256 for x in range(width * 3)])
+            for y in range(height)
+        )
+        color_type = 2
     return (
         b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0))
         + chunk(b"IDAT", zlib.compress(rows))
         + chunk(b"IEND", b"")
     )
@@ -654,7 +663,9 @@ def check_api(checks: Checks) -> None:
         {"ids": [expectation, {"id": "0" * ASSET_ID_LENGTH}]},
     )
     checks.ok("an unknown id is a per-item failure", status, 200)
-    checks.ok("  naming the code", batch["failures"][0]["error"]["code"], "asset_not_found")
+    checks.ok(
+        "  naming the code", batch["failures"][0]["error"]["code"], "asset_not_found"
+    )
     checks.ok(
         "  beside the skipped one",
         batch["skipped"],
@@ -994,9 +1005,22 @@ def check_api(checks: Checks) -> None:
         checks.request("GET", f"/media/{image_id}/w320?format=tiff", token=None)[0],
         400,
     )
+    # A transparent source is written only in the alpha-capable formats, so
+    # this asset really lacks JPEG. Asking for it must be a 404 rather than a
+    # fallback: a caller that named a format and got a different one has been
+    # handed a picture it cannot use in a response that says it succeeded.
+    status, transparent = checks.request(
+        "POST",
+        "/api/v1/images",
+        png_bytes(width=120, height=90, alpha=True),
+        {"Content-Type": "image/png", "X-Original-Filename": "transparent.png"},
+    )
+    checks.ok("transparent image upload", status, 201)
     checks.ok(
         "a format the asset does not have is a 404",
-        checks.request("GET", f"/media/{image_id}/w320?format=jpeg", token=None)[0],
+        checks.request(
+            "GET", f"/media/{transparent['id']}/w320?format=jpeg", token=None
+        )[0],
         404,
     )
 
