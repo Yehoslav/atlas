@@ -1,6 +1,6 @@
 [package]
 name = "atlas"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 edition = "2024"
 # Let-chains, used in the code, need 1.88; 1.90 is the toolchain the container
 # image and the flake both use, so it is the oldest compiler CI actually proves.

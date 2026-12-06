@@ -112,6 +112,7 @@ Everything else lives in `docs/`, for a reader who goes looking for it:
   a host needs, the reverse proxy, upgrades, and backup and restore.
 - **[Configuration](docs/configuration.md)** — every setting, its default, and
   the precedence between the TOML file, `.env` and the environment.
+- **[Changelog](CHANGELOG.md)** — notable changes, grouped by release.
 
 The official zero-runtime-dependency JavaScript HTTP client is published on JSR
 as [`@atlas-media/client`](https://jsr.io/@atlas-media/client) and lives in

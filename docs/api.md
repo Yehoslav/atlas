@@ -780,7 +780,7 @@ leave this on the loopback.
 ```json
 {
   "ok": true,
-  "version": "0.1.0-alpha.4",
+  "version": "0.1.0-alpha.5",
   "api": 2,
   "rendition_widths": [320, 640, 960, 1280],
   "formats": ["jpeg", "png", "webp", "avif", "jxl"],
@@ -807,7 +807,7 @@ When the database does not answer, the status is `503` and the body keeps the
 contract, so "down" and "too old" are distinguishable:
 
 ```json
-{"ok":false,"version":"0.1.0-alpha.4","api":2,"reason":"metadata_database_unreachable"}
+{"ok":false,"version":"0.1.0-alpha.5","api":2,"reason":"metadata_database_unreachable"}
 ```
 
 `api` is the compatibility marker. It starts at 1 and is incremented when a
