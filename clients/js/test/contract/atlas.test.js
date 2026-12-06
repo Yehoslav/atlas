@@ -231,6 +231,30 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
   await atlas.delete("document", document.id);
   await atlas.restore("document", document.id);
 
+  const settings = await atlas.settings();
+  assert.ok(Array.isArray(settings.settings.variant_widths));
+  assert.deepEqual((await atlas.updateSettings({})).settings, settings.settings);
+  assert.ok(Array.isArray((await atlas.deleteSettings()).managed));
+
+  const createdToken = await atlas.createToken({
+    name: "contract",
+    expiresInDays: 1,
+  });
+  assert.ok(createdToken.token.length > 0);
+  assert.ok(createdToken.expires_at !== null);
+  const tokens = await atlas.listTokens();
+  assert.ok(
+    tokens.tokens.some(
+      (entry) => entry.id === createdToken.id && entry.active,
+    ),
+  );
+  await atlas.revokeToken(createdToken.id);
+  const revoked = await atlas.listTokens();
+  assert.equal(
+    revoked.tokens.find((entry) => entry.id === createdToken.id)?.active,
+    false,
+  );
+
   const openapi = await atlas.request("/api/v1/openapi.json", {
     authenticated: false,
   });
@@ -261,6 +285,12 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
     ["/api/v1/{kind}/{id}/filename", "put"],
     ["/api/v1/{kind}/{id}/data", "put"],
     ["/api/v1/trash", "get"],
+    ["/api/v1/settings", "get"],
+    ["/api/v1/settings", "patch"],
+    ["/api/v1/settings", "delete"],
+    ["/api/v1/tokens", "post"],
+    ["/api/v1/tokens", "get"],
+    ["/api/v1/tokens/{id}", "delete"],
   ]) {
     assert.ok(paths[route]?.[method], `OpenAPI is missing ${method.toUpperCase()} ${route}`);
   }

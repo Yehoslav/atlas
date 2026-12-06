@@ -14,4 +14,4 @@ export function assertCompatible(ready: {
     minAtlasVersion?: string;
 }): true;
 export const ATLAS_API: 2;
-export const MIN_ATLAS_VERSION: "0.1.0-alpha.4";
+export const MIN_ATLAS_VERSION: "0.1.0-alpha.5";

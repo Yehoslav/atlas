@@ -22,8 +22,8 @@ npx jsr add @atlas-media/client
 
 Both commands make the bare `@atlas-media/client` and
 `@atlas-media/client/media` specifiers available. Without adding it to a
-project, import directly from `jsr:@atlas-media/client@0.1` and
-`jsr:@atlas-media/client@0.1/media`.
+project, import directly from `jsr:@atlas-media/client@0.2` and
+`jsr:@atlas-media/client@0.2/media`.
 
 ## Authenticated API client
 
@@ -95,6 +95,19 @@ with `?async=true`; it can return an asset immediately or an `UploadAccepted`
 job handle. `reRender()` and `reRenderAsync()` are separate methods for the
 synchronous page and detached-job forms.
 
+Live deployment settings are available through `settings()`,
+`updateSettings(patch)`, and `deleteSettings()`. They require an
+operator-equivalent token: a caller can lower safety limits and change
+`variant_widths` or `rendition_formats` while the instance runs. Startup-only
+fields are rejected, and a field an environment variable overrides is refused
+with `environment_override`.
+
+Token rotation is available through `createToken()`, `listTokens()`, and
+`revokeToken(id)`. `createToken({ name, expiresInDays })` returns the secret
+once as `created.token`; create the replacement, switch the consumer, then
+revoke the old id. Listing never includes secrets or hashes, and the last
+active token cannot be revoked.
+
 The wrappers cover the current API contract. `request(path, options)` is
 available for an endpoint not wrapped yet; its path must be relative to this
 Atlas base URL, and authenticated requests use the configured token.
@@ -132,7 +145,7 @@ its `mediaBaseUrl`.
 
 | Client | Atlas `api` | Minimum Atlas |
 | --- | ---: | --- |
-| `0.2.x` | `2` | `0.1.0-alpha.4` |
+| `0.2.x` | `2` | `0.1.0-alpha.5` |
 | `0.1.x` | `1` | `0.1.0-alpha.4` |
 
 The client exports `ATLAS_API`, `MIN_ATLAS_VERSION`, and `assertCompatible()`.
