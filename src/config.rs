@@ -177,16 +177,15 @@ pub(crate) fn environment_overrides() -> Vec<&'static str> {
 pub struct Config {
     pub listen_addr: String,
     pub data_dir: PathBuf,
-    /// The bootstrap token from `ATLAS_API_TOKEN`.
+    /// The token from `ATLAS_API_TOKEN`.
     ///
-    /// It is not the live credential store: on startup it seeds a hash in the
-    /// database when no token is active, and from then on tokens are managed
-    /// through the API. It stays optional so a local deployment can start
-    /// without any environment file and create its first token from the API.
+    /// It is required on a fresh instance and seeds the first hashed token
+    /// row. After that the stored tokens are the live credential set, so a
+    /// later start may omit the environment value; it is only used again as a
+    /// recovery seed when no stored token is active.
     pub api_token: Option<String>,
     /// Explicit acknowledgement that the API may be reached from another
-    /// host. Local-only is the default; when this is true a bootstrap token
-    /// is required at startup.
+    /// host. Local-only is the default.
     pub api_exposed: bool,
     pub id_length: usize,
     pub max_image_bytes: u64,
@@ -249,8 +248,8 @@ impl Config {
     fn from_env_with(fallback_api_token: Option<&str>) -> Result<Self, String> {
         // The API token is deliberately excluded from the TOML file: secrets
         // stay in the environment and never live in a file that could be
-        // committed. It is optional because a local instance can start with no
-        // environment at all and create its first token through the API.
+        // committed. A fresh instance requires it; once a token is stored the
+        // environment value may be omitted.
         let api_token = match env::var("ATLAS_API_TOKEN") {
             Ok(value) if value.trim().is_empty() => None,
             Ok(value) => Some(value.trim().to_owned()),
@@ -267,18 +266,14 @@ impl Config {
         };
 
         let api_exposed = setting(&file.api_exposed, "ATLAS_API_EXPOSED", false, parse_bool)?;
-        if api_exposed {
-            let token = api_token.as_deref().ok_or_else(|| {
-                "ATLAS_API_EXPOSED=true requires ATLAS_API_TOKEN in the environment or .env file; \
-                 an exposed API may not rely on first-run bootstrap"
-                    .to_owned()
-            })?;
-            if token.len() < 32 {
-                return Err(
-                    "ATLAS_API_TOKEN must be at least 32 characters when ATLAS_API_EXPOSED=true"
-                        .to_owned(),
-                );
-            }
+        if api_exposed
+            && let Some(token) = api_token.as_deref()
+            && token.len() < 32
+        {
+            return Err(
+                "ATLAS_API_TOKEN must be at least 32 characters when ATLAS_API_EXPOSED=true"
+                    .to_owned(),
+            );
         }
 
         let data_dir = setting(
@@ -793,20 +788,22 @@ mod tests {
     }
 
     #[test]
-    fn token_is_optional_but_required_when_the_api_is_exposed() {
+    fn token_parsing_is_optional_but_exposed_tokens_must_be_long() {
         let _guard = env_lock();
         base_env();
         remove_var("ATLAS_API_TOKEN");
         let config = Config::from_env().unwrap();
         assert!(
             config.api_token.is_none(),
-            "a local instance may start with no environment file"
+            "Config parsing does not know whether the database was bootstrapped"
         );
         assert!(!config.api_exposed);
 
         set_var("ATLAS_API_EXPOSED", "true");
-        let error = Config::from_env().unwrap_err();
-        assert!(error.contains("ATLAS_API_TOKEN"), "{error}");
+        assert!(
+            Config::from_env().unwrap().api_token.is_none(),
+            "the first-start requirement is enforced once the database is open"
+        );
 
         set_var("ATLAS_API_TOKEN", "too-short");
         let error = Config::from_env().unwrap_err();

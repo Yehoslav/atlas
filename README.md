@@ -35,15 +35,12 @@ One Atlas instance per site, on the same host as the site, with its data
 directory on local persistent storage. The API needs a bearer token, which
 stays on the server or in a CLI and never reaches browser code; the media URLs
 under `/media/` are public and served by a reverse proxy in front of both
-processes. Tokens are hashed in SQLite and managed through the API, so a fresh
-instance can start with no environment file and create its first token from a
-local request. Until the first token has ever been stored, bootstrap is
-unauthenticated and the first caller wins. The local-only guard is best-effort,
-and a published Docker port can make an outside caller look like the bridge
-gateway; do not publish the API port until a token exists. A deployment whose
-API is reachable from another host must say so explicitly with
-`ATLAS_API_EXPOSED=true` and keep `ATLAS_API_TOKEN` in its environment. Metadata
-lives in SQLite next to the files, because the two are useless separately.
+processes. Tokens are hashed in SQLite and managed through the API. The first
+start requires `ATLAS_API_TOKEN`, which seeds the first stored token; after
+that the environment value can be removed because the database is the live
+credential set. A deployment whose API is reachable from another host must say
+so explicitly with `ATLAS_API_EXPOSED=true`. Metadata lives in SQLite next to
+the files, because the two are useless separately.
 
 ## What it deliberately does not do, and why
 
@@ -64,24 +61,13 @@ lives in SQLite next to the files, because the two are useless separately.
 
 ```sh
 nix develop
-cargo run
-```
-
-A fresh instance has no token. Create the first one from a local request; the
-secret is returned once and stored only as a hash:
-
-```sh
-TOKEN=$(curl -sS -X POST http://127.0.0.1:3000/api/v1/tokens/bootstrap \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
-```
-
-Or set `ATLAS_API_TOKEN` before the first start. It seeds the stored token set
-once, becomes an ordinary token, and can be rotated away later:
-
-```sh
 export ATLAS_API_TOKEN='a-long-random-secret'
 cargo run
 ```
+
+`ATLAS_API_TOKEN` is required for the first start. It seeds the first stored
+token, becomes an ordinary hashed row, and can be rotated away later. Once the
+database contains a token, later starts may omit the environment value.
 
 Other settings can go in a file, so they do not have to be exported every time:
 
@@ -95,7 +81,7 @@ In another shell:
 
 ```sh
 curl -X POST \
-  -H "Authorization: Bearer $TOKEN" \
+  -H "Authorization: Bearer $ATLAS_API_TOKEN" \
   -H 'Content-Type: image/png' \
   --data-binary @photo.png \
   http://127.0.0.1:3000/api/v1/images

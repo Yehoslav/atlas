@@ -138,15 +138,6 @@ can be stored whole and served untouched instead of being re-encoded.
   the operator file and environment are authoritative again. The file is
   removed and the operator configuration is applied; if applying it fails, the
   file is restored and the request fails.
-- `POST /api/v1/tokens/bootstrap` — unauthenticated only while the instance
-  has never stored a token, and never when `ATLAS_API_EXPOSED=true`. Creates
-  the first token and returns its secret once. A deployment with no environment
-  file starts here; a second call is `409 bootstrap_closed`. The first token
-  cannot expire: it is the permanent anchor that keeps the instance from
-  eventually reaching zero active credentials. The first caller wins, and the
-  token is operator-equivalent, so do not expose this route to an untrusted
-  network before a token exists. Expected sources are loopback and, inside a
-  container, the container's private network.
 - `POST /api/v1/tokens` — authenticated creation of a replacement token. Body
   `{"name": "consumer", "expires_in_days": 90}`; both fields are optional. The
   new token is active immediately, so a consumer can switch credentials before
@@ -549,30 +540,18 @@ Every authenticated route takes `Authorization: Bearer <token>`. Keep the token
 in the consuming server or CLI, never in browser code. Public media reads do not
 need a token.
 
-Tokens live in SQLite as SHA-256 hashes. A fresh instance has none, so the first
-token is created locally:
+Tokens live in SQLite as SHA-256 hashes. A fresh database has none, so the
+first start requires `ATLAS_API_TOKEN`; it seeds the first stored token:
 
 ```sh
-curl -sS -X POST http://127.0.0.1:3000/api/v1/tokens/bootstrap
-# {"id":"…","token":"atlas_…","name":null,"created_at":…,"expires_at":null}
+ATLAS_API_TOKEN='a-long-random-secret' atlas
 ```
 
-The `token` is shown once; only its hash is stored. Bootstrap works only before
-the first token has ever been stored, and only from the local trust boundary:
-loopback, or the container's private network. When `ATLAS_API_EXPOSED=true`,
-startup requires `ATLAS_API_TOKEN` and bootstrap is disabled, because a remotely
-reachable instance must not let a first caller claim it.
-
-The bootstrap window is unauthenticated on purpose. The first caller becomes
-the operator: it can mint more tokens, upload and delete media, download
-backups and change settings. The intended consumer then fails, which is a
-useful alarm but not prevention. The local-only guard is best-effort, not a
-network boundary: a published Docker port or userland proxy can make an outside
-caller appear as the bridge gateway on the container's subnet. Set
-`ATLAS_API_TOKEN` before exposing the service, or let the consumer container
-bootstrap over the private Docker network before publishing the API port. Atlas
-logs the new token id and source address when bootstrap succeeds; treat an
-unexpected creation as a compromise.
+After that, the database is the live credential set and later starts may omit
+the environment value. There is no unauthenticated bootstrap route: every
+token route, including creating the first replacement, requires a bearer
+token. `ATLAS_API_EXPOSED=true` does not change the first-start requirement; it
+only acknowledges that another host may reach the API.
 
 Rotate without downtime by creating the replacement first, updating the
 consumer, and then revoking the old id. When the token being replaced is the
@@ -580,7 +559,7 @@ permanent first token, the replacement must also be permanent; create an
 expiring token only after a non-expiring anchor is in place:
 
 ```sh
-# Create a non-expiring replacement for the bootstrap token.
+# Create a non-expiring replacement for the first token.
 curl -sS -X POST http://127.0.0.1:3000/api/v1/tokens \
   -H "Authorization: Bearer $ATLAS_API_TOKEN" \
   -H 'Content-Type: application/json' \
@@ -605,12 +584,11 @@ The token set always keeps at least one active credential. The first token has
 no expiry, and the API refuses to create an expiring token when no active
 non-expiring token would remain. The last active token is `409 last_token`, and
 the last non-expiring token is `409 last_permanent_token` when other active
-tokens all expire. Bootstrap does not reopen just because an expiry emptied the
-active set: it works only while the instance has never stored a token.
-`ATLAS_API_TOKEN` is a bootstrap credential, not a permanent shadow token: it
-seeds a row only when no token is active and that exact secret has never been
-stored, so rotating it away through the API works and a restart cannot revive a
-revoked or expired environment token. Recovery is a new environment value. An
+tokens all expire. A fresh database still requires `ATLAS_API_TOKEN` on its
+first start. After a token is stored, the environment value may be removed; it
+can seed a recovery row only when no token is active and that exact secret has
+never been stored, so a restart cannot revive a revoked or expired environment
+token. Recovery is a new environment value. An
 optional `expires_in_days` is between 1 and 3650; expired tokens stop
 authenticating but remain listed for audit. A backup restore preserves the
 running instance's token rows rather than the bundle's, so an old snapshot does

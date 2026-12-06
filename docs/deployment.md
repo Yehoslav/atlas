@@ -11,10 +11,11 @@ private directory of its own.
 
 There are two ways to deploy it: a systemd unit on a host, or a container
 image. Both need the same three things — the binary, an ImageMagick with the
-codecs, and a private data directory. The token is no longer required before
-the first start: it is hashed in SQLite and can be created through the API.
-An environment file is still the right place for a bootstrap token and for the
-explicit exposure decision when another host reaches the API.
+codecs, and a private data directory. The first start also requires
+`ATLAS_API_TOKEN`; it seeds the first hashed token, and later starts can omit
+the environment value. A `.env` file is the right place for that first-start
+token and for the explicit exposure decision when another host reaches the
+API.
 
 ### What a host needs
 
@@ -48,9 +49,9 @@ explicit exposure decision when another host reaches the API.
 
 ### The environment file
 
-The environment file is optional on a local deployment. Put the bootstrap token
-in a file rather than in a unit file or on a command line where it would show
-up in `ps`; `contrib/atlas.env.example` is a starting point:
+The first start needs an `ATLAS_API_TOKEN`; put it in a file rather than in a
+unit file or on a command line where it would show up in `ps`.
+`contrib/atlas.env.example` is a starting point:
 
 ```sh
 useradd --system --user-group --home-dir /var/lib/atlas \
@@ -67,47 +68,27 @@ ATLAS_DATA_DIR=/var/lib/atlas
 ATLAS_VARIANT_WIDTHS=320,640,960,1280
 ```
 
-`ATLAS_API_TOKEN` is a bootstrap credential. On first start it seeds a normal
-hashed token; the token then lives in SQLite and is managed at
-`/api/v1/tokens`. Changing the variable later does not add a permanent shadow
-credential while another token is active. The same secret is only seeded once:
-if it was revoked or expired, restarting does not revive it; recover with a new
-environment value. To start with no token at all on a
-host install or a host-networked container, omit the variable and create the
-first one from loopback:
+On first start `ATLAS_API_TOKEN` seeds a normal hashed token; the token then
+lives in SQLite and is managed at `/api/v1/tokens`. Later starts may omit the
+environment value. Changing it does not add a permanent shadow credential
+while another token is active. The same secret is only seeded once: if it was
+revoked or expired, restarting does not revive it; recover with a new
+environment value. There is no unauthenticated bootstrap route; every API
+request requires a bearer token.
 
-```sh
-curl -sS -X POST http://127.0.0.1:3000/api/v1/tokens/bootstrap
-```
-
-The secret in the response is shown once. Store it in the consumer's own
+The secret in the rotate response is shown once. Store it in the consumer's own
 environment, then rotate it through the API when needed. The token authorises
 every write and every metadata read, and it never reaches a browser: the
 consuming application keeps it on its own server.
 
-> **Bootstrap is an unauthenticated window.** Until the first token has ever
-> been stored, the first caller that reaches `/api/v1/tokens/bootstrap`
-> receives an operator-equivalent token: it can create more tokens, upload,
-> delete, download backups and change settings. The intended consumer then
-> fails, which is a useful alarm but not a prevention.
->
-> The local-only guard is best-effort, not a boundary. Bootstrap is allowed
-> from loopback and, inside a container, from the container's own subnet. A
-> published Docker port or a userland proxy can make an outside caller appear
-> as the bridge gateway on that subnet. **Do not publish the API port, even to
-> a loopback-looking host interface, until a token exists.** Set
-> `ATLAS_API_TOKEN` first, or let the intended consumer container bootstrap at
-> `http://atlas:3000` on the private Docker network before publishing anything.
-> Atlas logs the new token id and source address when bootstrap succeeds, so an
-> unexpected creation is visible in the service log.
-
 `ATLAS_API_EXPOSED` defaults to `false`. In that mode a host install accepts API
 requests only from loopback, and a container also accepts its private container
 network so a port published on the same host works. If the API is reachable
-from another machine, set `ATLAS_API_EXPOSED=true` and a token of at least 32
-characters. Startup refuses the flag without a token, and unauthenticated
-bootstrap is disabled. The flag documents a larger trust boundary; it does not
-replace TLS, a firewall or a token.
+from another machine, set `ATLAS_API_EXPOSED=true`; a token supplied with that
+flag must be at least 32 characters. The first start still needs a token, but
+after it is stored a later exposed start may omit the environment value. The
+flag documents a larger trust boundary; it does not replace TLS, a firewall or
+a token.
 
 The widths belong in this file *before the first upload* — an asset keeps the
 widths it was uploaded with, and
@@ -116,7 +97,7 @@ wrong setting is repairable but not free.
 
 The other settings are described under [Configuration](configuration.md). A
 TOML file is the better place for the non-secret shape of a deployment; the
-environment file is the better place for the bootstrap token and the exposure
+environment file is the better place for the first-start token and the exposure
 decision.
 
 ### The systemd unit
@@ -178,43 +159,31 @@ docker save ghcr.io/yehoslav/atlas:0.1.0-alpha.4 | gzip > atlas-0.1.0-alpha.4.ta
 gunzip -c atlas-0.1.0-alpha.4.tar.gz | docker load
 ```
 
-A fresh container needs no environment file. Start it **without publishing the
-API port**, so bootstrap cannot be reached from outside its network:
+A fresh container needs an environment file for its first start. Copy
+`contrib/atlas.container.env.example` to
+`/etc/atlas/atlas.container.env`, set the token, make the file readable only by
+root, and start the container with that file and the port published to the
+host's loopback:
 
 ```sh
+sudo install -o root -g root -m 0600 contrib/atlas.container.env.example /etc/atlas/atlas.container.env
+sudoedit /etc/atlas/atlas.container.env
+
 sudo docker run --detach --name atlas \
+    --publish 127.0.0.1:3000:3000 \
+    --env-file /etc/atlas/atlas.container.env \
     --volume atlas-data:/var/lib/atlas \
     ghcr.io/yehoslav/atlas:0.1.0-alpha.4
 ```
 
-When Atlas and the consumer share a user-defined Docker network, add
-`--network <network>` to the run command; the consumer can then create the
-first token at the container name:
+The token seeds the first stored credential at startup. After that, the data
+volume contains the live token set: later container starts may omit
+`--env-file`, and the API port can stay on host loopback or be left
+unpublished behind a proxy container on the same network.
 
-```sh
-curl -sS -X POST http://atlas:3000/api/v1/tokens/bootstrap
-```
-
-Otherwise run the request inside the container, where the source is true
-loopback:
-
-```sh
-docker exec atlas wget -qO- --post-data='{}' \
-  http://127.0.0.1:3000/api/v1/tokens/bootstrap
-```
-
-After the token exists, recreate the container with the port published to host
-loopback (`--publish 127.0.0.1:3000:3000`), or leave the API unpublished and
-point a proxy container at `atlas:3000`. The data volume carries the token
-across the recreate.
-
-Keep the returned secret in the consumer. If you prefer to supply a bootstrap
-token instead, copy `contrib/atlas.container.env.example` to
-`/etc/atlas/atlas.container.env`, set the token, make the file readable only by
-root, and add `--env-file /etc/atlas/atlas.container.env` to the run command.
 The same file is where `ATLAS_API_EXPOSED=true` belongs when another host must
-reach the API; the container's own private subnet is otherwise treated as local,
-which is how a sibling consumer container reaches Atlas.
+reach the API; the container's own private subnet is otherwise treated as
+local, which is how a sibling consumer container reaches Atlas.
 
 Two details worth knowing. A **named volume** inherits its ownership from the
 image, so the service account can write to it; a **bind mount** takes the host
@@ -259,9 +228,9 @@ container port is published beyond loopback. Its local-only guard is a
 best-effort default, not a substitute for the deployment's own boundary. When
 the consumer and Atlas are on different machines:
 
-- Set `ATLAS_API_EXPOSED=true` and keep `ATLAS_API_TOKEN` (at least 32
-  characters; `openssl rand -hex 32` is the shape) in a private environment
-  file. Startup refuses the flag without it, and bootstrap is disabled.
+- Set `ATLAS_API_EXPOSED=true`; a token supplied on the first start must be at
+  least 32 characters (`openssl rand -hex 32` is the shape). After that token
+  is stored, a later exposed start may omit the environment value.
 - Terminate TLS at a proxy with a valid certificate and do not send the token
   over plain HTTP, even on a private network. Prefer a firewall allowlist for
   the consumer's address, and mTLS or a private overlay network if the two
@@ -341,8 +310,9 @@ sudo docker run --detach --name atlas \
 sudo docker logs atlas
 ```
 
-Add `--env-file /etc/atlas/atlas.container.env` only if that file holds the
-bootstrap token or `ATLAS_API_EXPOSED=true` for this deployment.
+Add `--env-file /etc/atlas/atlas.container.env` for the first start or when
+supplying a recovery token. A container whose data volume already holds a
+token may omit it.
 
 For a systemd deployment:
 

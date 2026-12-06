@@ -178,7 +178,7 @@ async fn apply_inner(state: &AppState, upload_id: &str) -> Result<Json<AppliedRe
     }
 
     // Credentials are instance-local. Replace the bundle's snapshot with the
-    // rows this process had, then let the environment bootstrap apply if the
+    // rows this process had, then let the environment token apply if the
     // instance had no token at all.
     if let Err(error) = state.store.replace_api_tokens(&current_tokens).await {
         tracing::error!(%error, "could not preserve API tokens across restore; rolling back");

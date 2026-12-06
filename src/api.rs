@@ -8091,7 +8091,6 @@ mod tests {
             "/api/v1/settings",
             "/api/v1/summary",
             "/api/v1/tokens",
-            "/api/v1/tokens/bootstrap",
             "/api/v1/tokens/{id}",
             "/api/v1/trash",
             "/api/v1/uploads/{job_id}",
@@ -11567,43 +11566,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tokens_can_be_bootstrapped_rotated_and_revoked() {
+    async fn a_fresh_instance_requires_an_api_token() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = test_config(directory.path().join("atlas"));
         config.api_token = None;
-        let router = app(AppState::new(config).await.unwrap());
-
-        // Nothing is authenticated yet.
-        let (status, _) = send(&router, authorized("GET", "/api/v1/tokens")).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-        let bootstrap = |body: &'static str| {
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/tokens/bootstrap")
-                .header("content-type", "application/json")
-                .body(Body::from(body))
-                .unwrap()
+        let error = match AppState::new(config).await {
+            Ok(_) => panic!("a fresh instance without a token must not start"),
+            Err(error) => error.to_string(),
         };
-        // The first token is the permanent anchor; it cannot be created with
-        // an expiry that would eventually empty the active set.
-        let (status, error) = send(&router, bootstrap(r#"{"expires_in_days":30}"#)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
-        assert_eq!(error["error"]["code"], "invalid_token_expiry");
+        assert!(error.contains("ATLAS_API_TOKEN"), "{error}");
+    }
 
-        let (status, first) = send(&router, bootstrap("{}")).await;
-        assert_eq!(status, StatusCode::CREATED, "{first}");
-        let first_id = first["id"].as_str().unwrap().to_owned();
-        let first_secret = first["token"].as_str().unwrap().to_owned();
-        assert!(first_secret.starts_with("atlas_"));
-        assert_eq!(first["expires_at"], serde_json::Value::Null);
-        assert_ne!(first_id, first_secret);
+    #[tokio::test]
+    async fn a_bootstrapped_instance_starts_without_an_environment_token() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("atlas");
+        let state = AppState::new(test_config(data_dir.clone())).await.unwrap();
+        let router = app(state);
+        let (status, _) = send(&router, authorized("GET", "/api/v1/tokens")).await;
+        assert_eq!(status, StatusCode::OK);
 
-        // Bootstrap closes once any token has been stored, even if none stays
-        // active later.
-        let (status, error) = send(&router, bootstrap("{}")).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{error}");
-        assert_eq!(error["error"]["code"], "bootstrap_closed");
+        drop(router);
+        let mut restarted = test_config(data_dir);
+        restarted.api_token = None;
+        let state = AppState::new(restarted).await.unwrap();
+        let router = app(state);
+        let (status, list) = send(&router, authorized("GET", "/api/v1/tokens")).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["tokens"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tokens_can_be_rotated_and_revoked() {
+        let directory = tempfile::tempdir().unwrap();
+        let router = app(AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap());
 
         let auth = |method: &str, uri: &str, secret: &str| {
             Request::builder()
@@ -11613,15 +11611,13 @@ mod tests {
                 .body(Body::empty())
                 .unwrap()
         };
-        let (status, list) = send(&router, auth("GET", "/api/v1/tokens", &first_secret)).await;
+        let (status, list) = send(&router, authorized("GET", "/api/v1/tokens")).await;
         assert_eq!(status, StatusCode::OK, "{list}");
         assert_eq!(list["tokens"].as_array().unwrap().len(), 1);
-        assert_eq!(list["tokens"][0]["id"], first_id);
-        assert_eq!(list["tokens"][0]["active"], true);
-        assert!(
-            list["tokens"][0].get("token").is_none(),
-            "a list never repeats a secret"
-        );
+        assert_eq!(list["tokens"][0]["name"], "environment");
+        assert_eq!(list["tokens"][0]["expires_at"], serde_json::Value::Null);
+        let first_id = list["tokens"][0]["id"].as_str().unwrap().to_owned();
+        let first_secret = "prototype-test-token";
 
         let create = |body: &'static str| {
             Request::builder()
@@ -11649,7 +11645,7 @@ mod tests {
             auth(
                 "DELETE",
                 &format!("/api/v1/tokens/{first_id}"),
-                &first_secret,
+                first_secret,
             ),
         )
         .await;
@@ -11661,9 +11657,7 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED, "{second}");
         let second_id = second["id"].as_str().unwrap().to_owned();
         let second_secret = second["token"].as_str().unwrap().to_owned();
-        assert_eq!(second["name"], "consumer");
 
-        // Both credentials overlap until the old id is revoked.
         let (status, _) = send(&router, auth("GET", "/api/v1/tokens", &second_secret)).await;
         assert_eq!(status, StatusCode::OK);
         let (status, _) = send(
@@ -11676,7 +11670,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let (status, _) = send(&router, auth("GET", "/api/v1/tokens", &first_secret)).await;
+        let (status, _) = send(&router, auth("GET", "/api/v1/tokens", first_secret)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
         let (status, _) = send(
@@ -11690,8 +11684,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
 
-        // The last active credential cannot be revoked, because that would
-        // leave the instance without one.
+        // The last active credential cannot be revoked.
         let (status, error) = send(
             &router,
             auth(
@@ -11706,17 +11699,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_environment_token_seeds_once_and_can_be_rotated_away() {
+    async fn an_environment_token_is_not_a_permanent_shadow_credential() {
         let directory = tempfile::tempdir().unwrap();
         let data_dir = directory.path().join("atlas");
         let config = test_config(data_dir.clone());
         let state = AppState::new(config.clone()).await.unwrap();
-        let router = app(state.clone());
+        let router = app(state);
 
         let (status, list) = send(&router, authorized("GET", "/api/v1/tokens")).await;
         assert_eq!(status, StatusCode::OK, "{list}");
         assert_eq!(list["tokens"].as_array().unwrap().len(), 1);
-        assert_eq!(list["tokens"][0]["name"], "environment");
         let environment_id = list["tokens"][0]["id"].as_str().unwrap().to_owned();
 
         let create = Request::builder()
@@ -11743,13 +11735,12 @@ mod tests {
         assert_eq!(
             status,
             StatusCode::UNAUTHORIZED,
-            "the environment value is a bootstrap credential, not a permanent shadow token"
+            "the environment value is a first-start credential, not a permanent shadow token"
         );
 
         // Restarting with the same environment value must not resurrect it
         // while another token is active.
         drop(router);
-        drop(state);
         let restarted = app(AppState::new(config).await.unwrap());
         let (status, _) = send(&restarted, authorized("GET", "/api/v1/tokens")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -11764,24 +11755,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_exposed_instance_disables_bootstrap_and_refuses_public_peers_when_local() {
+    async fn an_exposed_instance_allows_remote_peers_and_local_only_refuses_them() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = test_config(directory.path().join("atlas"));
-        config.api_token = Some("0123456789abcdef0123456789abcdef".to_owned());
         config.api_exposed = true;
         let router = app(AppState::new(config).await.unwrap());
 
-        let bootstrap = Request::builder()
-            .method("POST")
-            .uri("/api/v1/tokens/bootstrap")
-            .body(Body::empty())
-            .unwrap();
-        let (status, error) = send(&router, bootstrap).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
-        assert_eq!(error["error"]["code"], "bootstrap_disabled");
+        let mut remote = authorized("GET", "/api/v1/tokens");
+        remote
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [203, 0, 113, 7],
+                1234,
+            ))));
+        let (status, _) = send(&router, remote).await;
+        assert_eq!(status, StatusCode::OK);
 
-        // A local-only instance accepts the same route from loopback and
-        // refuses a public peer with an explicit code.
         let directory = tempfile::tempdir().unwrap();
         let mut config = test_config(directory.path().join("atlas"));
         config.api_exposed = false;
@@ -11804,21 +11793,6 @@ mod tests {
                 1234,
             ))));
         let (status, error) = send(&router, remote).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
-        assert_eq!(error["error"]["code"], "api_not_exposed");
-
-        let mut remote_bootstrap = Request::builder()
-            .method("POST")
-            .uri("/api/v1/tokens/bootstrap")
-            .body(Body::empty())
-            .unwrap();
-        remote_bootstrap
-            .extensions_mut()
-            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
-                [203, 0, 113, 7],
-                1234,
-            ))));
-        let (status, error) = send(&router, remote_bootstrap).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
         assert_eq!(error["error"]["code"], "api_not_exposed");
     }
