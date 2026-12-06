@@ -28,35 +28,23 @@ file, both of which are gitignored — never in the TOML, which is why
 will be refused.
 
 The API token is stored hashed in SQLite, not read from the environment on
-every request. `ATLAS_API_TOKEN` is a *bootstrap* credential: on startup it
-seeds a normal token row when no token is active, and a deployment can instead
-start with no token at all and create the first one with `POST
-/api/v1/tokens/bootstrap` from loopback or the container's private network.
-After that, rotate credentials through the token API; changing the environment
-variable has no effect while a stored token is active. The same environment
-secret is stored only once: if it was later revoked or expired, restarting with
-that value does not reactivate it. Recovery is a new environment value, not a
-restart of the old one. This makes a bare container or a fresh data directory
-deployable without an environment file.
-
-Until the first token has ever been stored, bootstrap is unauthenticated from
-loopback and, in a container, from its private network. The first caller
-receives an operator-equivalent token. The local-only guard is best-effort: a
-published
-Docker port or userland proxy can make an outside caller appear as the bridge
-gateway on that subnet. Do not publish the API port until a token exists. Set
-`ATLAS_API_TOKEN` first, or let the intended consumer container bootstrap
-before publishing anything. Atlas logs the token id and source address when
-bootstrap succeeds.
+every request. A fresh database requires `ATLAS_API_TOKEN` on its first start:
+the value seeds the first hashed token row. After that, the database is the
+live credential set and later starts may omit the environment value. Rotate
+credentials through the token API; changing the environment variable has no
+effect while a stored token is active. The same environment secret is stored
+only once: if it was later revoked or expired, restarting with that value does
+not reactivate it. Recovery is a new environment value, not a restart of the
+old one.
 
 The default posture is `ATLAS_API_EXPOSED=false`: API requests from a public
 peer are refused, and a host install accepts only loopback. A container also
 treats its own private container subnet as local, because a sibling consumer
 container arrives from that network rather than from loopback. Set
-`ATLAS_API_EXPOSED=true` when another host must reach the API; startup then
-requires `ATLAS_API_TOKEN` of at least 32 characters and disables unauthenticated
-bootstrap. That flag is an explicit acknowledgement of the larger trust
-boundary, not an authentication mechanism by itself.
+`ATLAS_API_EXPOSED=true` when another host must reach the API. A token supplied
+with that flag must be at least 32 characters. The flag is an explicit
+acknowledgement of the larger trust boundary, not an authentication mechanism
+by itself.
 
 `PATCH /api/v1/settings` manages the mutable subset of that shape without
 touching the operator's file. It writes the private, atomically replaced
@@ -93,11 +81,10 @@ An expiring token is created only while a non-expiring active token remains,
 and the last non-expiring token cannot be revoked while every other active
 token expires. To rotate the anchor, create another token without
 `expires_in_days` first and revoke the old one after the consumer switches.
-This keeps the active set from silently reaching zero. Bootstrap also works
-only before the first token has ever been stored, so an expiry does not reopen
-it. A backup restore deliberately preserves the running instance's
-token rows instead of the bundle's, so a restore cannot resurrect a credential
-that was revoked after the backup was written.
+This keeps the active set from silently reaching zero. A backup restore
+deliberately preserves the running instance's token rows instead of the
+bundle's, so a restore cannot resurrect a credential that was revoked after the
+backup was written.
 
 Changing `conversion_concurrency` replaces the semaphore. Conversions already
 in flight finish under the old limit, so total concurrency can briefly exceed
@@ -139,8 +126,8 @@ Environment variables override the file, which is useful for per-host values:
 | --- | --- | --- |
 | `ATLAS_CONFIG` | unset | Path to a TOML configuration file |
 | `ATLAS_ENV_FILE` | unset | Path to a `.env` file; defaults to `.env` in the working directory |
-| `ATLAS_API_TOKEN` | unset | Bootstrap bearer token; seeds a stored token when none is active, and required when `ATLAS_API_EXPOSED=true` |
-| `ATLAS_API_EXPOSED` | `false` | Accept API requests from another host; requires `ATLAS_API_TOKEN` and disables bootstrap |
+| `ATLAS_API_TOKEN` | unset | Required on a fresh database to seed the first stored token; may be omitted after that |
+| `ATLAS_API_EXPOSED` | `false` | Accept API requests from another host; a supplied first-start token must be at least 32 characters |
 | `ATLAS_LISTEN_ADDR` | `127.0.0.1:3000` | Bind address |
 | `ATLAS_DATA_DIR` | `./data` | Private persistent state directory; keep it outside the public web root |
 | `ATLAS_ID_LENGTH` | `18` | Asset ID length, 12–24 characters |

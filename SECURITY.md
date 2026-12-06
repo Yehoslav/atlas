@@ -76,16 +76,14 @@ upgrading is a matter of replacing a binary and letting the migrations run.
   bearer token: whoever holds it can upload, delete and change every asset.
   Rotate it through `/api/v1/tokens` by creating the replacement before
   revoking the old id, and store secrets in the consumer, not in Atlas.
-- Bootstrap is unauthenticated until the first token has ever been stored, and
-  the first caller wins. Never publish the API port or attach Atlas to an
-  untrusted network before a token exists. The local-only guard is best-effort:
-  a published Docker port or userland proxy can make an outside caller appear
-  as the bridge gateway on the container's subnet. Set `ATLAS_API_TOKEN` first,
-  or let the intended consumer bootstrap over the private container network
-  before publishing anything. The first token cannot expire, so bootstrap does
-  not reopen when later tokens age out. An unexpected
-  `POST /api/v1/tokens/bootstrap` is a compromise: the new token is
-  operator-equivalent, and Atlas logs its id and source address.
+- A fresh database requires `ATLAS_API_TOKEN` on the first start. Supply it in
+  a private environment file, not on the command line. After the first token is
+  stored, later starts may omit it. There is no unauthenticated bootstrap
+  endpoint; every API request requires a bearer token. The first token cannot
+  expire, so the stored credential set cannot age itself into an unusable
+  state. The local-only guard is best-effort: a published Docker port or
+  userland proxy can make an outside caller appear as the bridge gateway on the
+  container's subnet.
 - Back up the database and the media directory together, and drill the
   restore. The API's backup routes and the manual runbook in
   [`docs/deployment.md`](docs/deployment.md) have the details; a backup that

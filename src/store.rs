@@ -575,12 +575,12 @@ impl Store {
         Ok(())
     }
 
-    /// Seed the environment bootstrap token when no stored token is active.
+    /// Seed the environment token when no stored token is active.
     ///
-    /// `ATLAS_API_TOKEN` is a bootstrap credential, not a permanent shadow
-    /// token: once a token is active, editing the environment variable has no
-    /// effect. A value is inserted only if no token is active and that exact
-    /// secret has never been stored before. A revoked or expired environment
+    /// `ATLAS_API_TOKEN` initializes a fresh database and is not a permanent
+    /// shadow token: once a token is active, editing the environment variable
+    /// has no effect. A value is inserted only if no token is active and that
+    /// exact secret has never been stored before. A revoked or expired environment
     /// token therefore stays dead across restarts instead of having its
     /// revocation or lifetime cleared. Recovery from a fully expired token set
     /// is a new environment value, not a restart of the old one.
@@ -623,38 +623,6 @@ impl Store {
         .bind(token_hash)
         .bind(name)
         .bind(now)
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        Ok(true)
-    }
-
-    /// Create the first token only if the instance has never stored one, in
-    /// the same immediate transaction that reads the count. Two simultaneous
-    /// bootstrap requests therefore cannot both mint a token, and an expiry
-    /// cannot reopen bootstrap once the table has been populated.
-    pub async fn create_first_token(
-        &self,
-        id: &str,
-        token_hash: &str,
-        name: Option<&str>,
-        created_at: i64,
-    ) -> Result<bool, StoreError> {
-        let mut transaction = self.pool.load().begin_with("BEGIN IMMEDIATE").await?;
-        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens")
-            .fetch_one(&mut *transaction)
-            .await?;
-        if stored > 0 {
-            return Ok(false);
-        }
-        sqlx::query(
-            "INSERT INTO api_tokens (id, token_hash, name, created_at)
-             VALUES (?, ?, ?, ?)",
-        )
-        .bind(id)
-        .bind(token_hash)
-        .bind(name)
-        .bind(created_at)
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;
@@ -751,6 +719,12 @@ impl Store {
         .execute(&**self.pool.load())
         .await?;
         Ok(())
+    }
+
+    pub async fn token_count(&self) -> Result<i64, StoreError> {
+        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens")
+            .fetch_one(&**self.pool.load())
+            .await?)
     }
 
     pub async fn active_token_count(&self, now: i64) -> Result<i64, StoreError> {
@@ -2562,8 +2536,8 @@ mod tests {
             .unwrap()
     }
 
-    /// The environment secret is a one-time bootstrap credential, not a
-    /// recovery switch that a restart can use to bypass an expiry.
+    /// The environment secret is a first-start credential, not a recovery
+    /// switch that a restart can use to bypass an expiry.
     #[tokio::test]
     async fn an_expired_environment_token_is_not_revived_on_restart() {
         let directory = tempfile::tempdir().unwrap();
@@ -2681,38 +2655,6 @@ mod tests {
         assert_eq!(store.active_token_count(now).await.unwrap(), 1);
     }
 
-    /// Bootstrap is a one-time operation: an expiry cannot empty the active
-    /// set and let the next restart mint a new first token.
-    #[tokio::test]
-    async fn bootstrap_does_not_reopen_after_every_token_expires() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = token_store(directory.path()).await;
-        let now = 1_700_000_000;
-        let id = token_id(6);
-        let hash = token_hash(6);
-
-        assert!(
-            store
-                .create_first_token(&id, &hash, Some("first"), now)
-                .await
-                .unwrap()
-        );
-        sqlx::query("UPDATE api_tokens SET expires_at = ? WHERE id = ?")
-            .bind(now - 1)
-            .bind(&id)
-            .execute(&**store.pool.load())
-            .await
-            .unwrap();
-        assert_eq!(store.active_token_count(now).await.unwrap(), 0);
-        assert!(
-            !store
-                .create_first_token(&token_id(7), &token_hash(7), Some("second"), now)
-                .await
-                .unwrap(),
-            "a stored token row keeps bootstrap closed"
-        );
-    }
-
     /// An expiring token cannot be created when no permanent token remains.
     #[tokio::test]
     async fn an_expiring_token_requires_a_permanent_anchor() {
@@ -2774,11 +2716,19 @@ mod tests {
         let permanent_id = token_id(11);
         let expiring_id = token_id(12);
 
-        assert!(
+        assert_eq!(
             store
-                .create_first_token(&permanent_id, &token_hash(11), Some("permanent"), now)
+                .insert_api_token(
+                    &permanent_id,
+                    &token_hash(11),
+                    Some("permanent"),
+                    now,
+                    None,
+                    10
+                )
                 .await
-                .unwrap()
+                .unwrap(),
+            InsertApiToken::Created
         );
         assert_eq!(
             store

@@ -21,15 +21,14 @@ media files and media metadata only.
   CLI. Public original and rendition reads are unauthenticated. Tokens are
   stored as SHA-256 hashes in SQLite, returned in plaintext only when created,
   and rotated through the API by creating a replacement before revoking the
-  old id. `ATLAS_API_TOKEN` is a bootstrap credential, not a permanent shadow
-  token, so a fresh local instance can start with no environment file and mint
-  its first token from a local request.
+  old id. A fresh database requires `ATLAS_API_TOKEN` on the first start; it
+  seeds the first hashed row and can be removed afterwards. Later starts use
+  the stored token set and need no environment value.
 - Local-only is the default: API requests from outside the local trust
   boundary are refused. A host install accepts only loopback; a container also
   accepts its own private bridge subnet, so a port published on the same host
   works. The explicit `ATLAS_API_EXPOSED=true` acknowledgement is required to
-  accept another host's connection, and it in turn requires `ATLAS_API_TOKEN`
-  and disables unauthenticated bootstrap. No browser-facing Atlas UI or direct
+  accept another host's connection. No browser-facing Atlas UI or direct
   browser uploads in the prototype. A future UI must keep a token server-side
   and can use its backend to relay uploads or request short-lived upload
   grants.
@@ -310,13 +309,13 @@ deployment shape and is safe to commit and share across sites; environment
 variables override it for per-host differences. `ATLAS_API_TOKEN` is
 deliberately excluded from the file schema so a committed config can never
 carry a secret — unknown keys are rejected outright, which also surfaces typos.
-The token is a bootstrap credential: startup seeds it into the hashed token
-table only when no token is active and that exact secret was never stored
-before, and from then on `/api/v1/tokens` is the credential lifecycle.
-Restarting cannot revive a revoked or expired environment token; recovery is a
-new environment value. `ATLAS_API_EXPOSED` is deployment shape but a startup
-security decision: it is accepted in the TOML file and overridden by the
-environment, and it requires a bootstrap token of at least 32 characters. The
+A fresh token table requires `ATLAS_API_TOKEN` at startup; it seeds the first
+hashed row, and from then on `/api/v1/tokens` is the credential lifecycle.
+Later starts may omit the environment value. If no token is active, a new
+environment value can seed a recovery row, but restarting never revives a
+revoked or expired secret. `ATLAS_API_EXPOSED` is deployment shape but a
+startup security decision: it is accepted in the TOML file and overridden by
+the environment, and a token supplied with it must be at least 32 characters. The
 rendition widths and formats are deployment shape: a site that only serves
 WebP configures that in the file, and the instance reports what it generates.
 A private `settings.toml` in the data directory is a managed layer between the
@@ -384,13 +383,6 @@ collections.
   overrides are reported and cannot be patched through the API. `DELETE`
   removes the file, attempts to apply the operator configuration, and restores
   the file if that configuration is invalid.
-- `POST /api/v1/tokens/bootstrap` — the first token, unauthenticated only while
-  the instance has never stored a token and never when the API is declared
-  exposed. Returns the secret once; a second call is `409 bootstrap_closed`.
-  The first token cannot expire, so it is the permanent anchor. The first
-  caller wins, and the resulting token is operator-equivalent. The endpoint is
-  intended for loopback and a container's private network only; the service
-  logs the token id and source address on success.
 - `POST /api/v1/tokens` — authenticated creation of a replacement token with an
   optional name and lifetime, returning the secret once. The old token stays
   valid until revoked, which is what makes rotation an overlap rather than an
@@ -594,15 +586,14 @@ do with media, and only a consumer with its own content database can answer.
   `flake.lock`.
 - Production: bind Atlas to loopback behind the site's HTTPS reverse proxy;
   expose `/media/` publicly and keep token-authenticated API calls server-side.
-  If another host must reach the API, set `ATLAS_API_EXPOSED=true` explicitly
-  and keep `ATLAS_API_TOKEN` in the environment; the flag alone is not
-  authentication.
-- A deployment is a unit or an image. A local deployment may start with no
-  environment file and create its first token through the API; when a token is
-  supplied it belongs in an environment file rather than on a command line.
-  The unit creates the data directory with its owner and its mode, because
-  Atlas refuses to start against a directory other users can reach, and a unit
-  that does not create it privately is a unit that does not start.
+  If another host must reach the API, set `ATLAS_API_EXPOSED=true` explicitly;
+  the flag alone is not authentication.
+- A deployment is a unit or an image. The first start requires
+  `ATLAS_API_TOKEN`, which belongs in an environment file rather than on a
+  command line; later starts may omit it once the token is stored. The unit
+  creates the data directory with its owner and its mode, because Atlas
+  refuses to start against a directory other users can reach, and a unit that
+  does not create it privately is a unit that does not start.
 - The container image is built where there are cores and memory, and the
   server pulls it. Building the Rust dependency tree and installing the
   ImageMagick runtime on a one-core service host is unnecessary deployment
@@ -642,24 +633,21 @@ do with media, and only a consumer with its own content database can answer.
   traverse outside the media root; validators and byte ranges refer to the
   selected stored representation.
 - Config precedence is defaults < TOML file < managed settings < environment; a
-  config file containing a secret-like key is rejected; the bootstrap token is
-  never read from a file, and `ATLAS_API_EXPOSED=true` without a sufficiently
-  long environment token refuses to start.
-- Tokens are stored only as hashes and shown once; bootstrap works only before
-  the first token is stored and only from loopback or a container's private
-  network; the first token cannot expire; an expiring token requires a
-  non-expiring active anchor; the last active token, or the last non-expiring
-  token beside expiring ones, cannot be revoked; a revoked, expired or replaced
-  environment token cannot authenticate again and a restart cannot revive it;
-  token names are capped and control characters refused. The active-token limit
-  is enforced in one immediate transaction.
+  config file containing a secret-like key is rejected; the token is never read
+  from a file. A fresh database without `ATLAS_API_TOKEN` refuses to start, and
+  an exposed instance rejects a supplied token shorter than 32 characters.
+- Tokens are stored only as hashes and shown once; the first start requires an
+  environment token; the first token cannot expire; an expiring token requires
+  a non-expiring active anchor; the last active token, or the last
+  non-expiring token beside expiring ones, cannot be revoked; a revoked,
+  expired or replaced environment token cannot authenticate again and a
+  restart cannot revive it; token names are capped and control characters
+  refused. The active-token limit is enforced in one immediate transaction.
 - A local-only instance refuses API requests from outside its trust boundary;
   a host install trusts loopback only and a container trusts its own private
   subnet. That guard is best-effort: a published Docker port or userland proxy
-  can present an outside caller as the bridge gateway, so publishing the API
-  port before a token exists can expose bootstrap. An exposed instance disables
-  bootstrap; bootstrap logs its source address; a backup apply preserves the
-  running token rows instead of the snapshot's.
+  can present an outside caller as the bridge gateway. A backup apply preserves
+  the running token rows instead of the snapshot's.
 - Live settings updates validate and verify the image processor before any
   swap, persist atomically, refuse fields an environment variable overrides,
   preserve startup-only process shape, and leave the running configuration

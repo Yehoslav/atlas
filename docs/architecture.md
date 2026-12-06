@@ -29,9 +29,10 @@ design record — the decisions and the reasoning behind them — is
 - **Tokens are stored credentials, and the only coupling.** Public media reads
   need no token; every write needs one. Secrets are returned once and kept only
   as hashes in SQLite, so rotation is an ordinary create-then-revoke through the
-  API and a fresh local instance can create its first token without an
-  environment file. A deployment that accepts another host's connection says so
-  with `ATLAS_API_EXPOSED=true`, which also requires a bootstrap token.
+  API. A fresh database requires `ATLAS_API_TOKEN` on its first start to seed
+  the first row, but later starts use the stored token set and may omit the
+  environment value. A deployment that accepts another host's connection says
+  so with `ATLAS_API_EXPOSED=true`.
 - **Backup is one consistent pair.** `POST /api/v1/backups` writes a tar that
   pairs a `VACUUM INTO` database snapshot with the `assets/` and `trash/`
   bytes, then verifies that every live asset the snapshot names is present.

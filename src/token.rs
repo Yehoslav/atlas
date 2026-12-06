@@ -3,20 +3,20 @@
 //! A token secret is shown once and never stored: only its SHA-256 hash is
 //! written to SQLite. Rotation is an ordinary create-then-revoke pair, so a
 //! consumer can overlap the two credentials while it updates its environment.
-//! The first token is bootstrapped from a local request when no token is
-//! active, unless the operator has explicitly declared the API exposed.
+//! The first token is seeded from `ATLAS_API_TOKEN` on a fresh instance. Once
+//! a token is stored, credentials are managed through these routes.
 
 use axum::{
     Json,
     body::Bytes,
-    extract::{Extension, Path, State},
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    AppState, RequestPeer, api,
+    AppState, api,
     error::{ApiError, ErrorResponse},
     ident::IdentError,
     store::{ApiTokenRow, InsertApiToken, RevokeApiToken},
@@ -169,81 +169,6 @@ pub(crate) struct TokenListResponse {
     tokens: Vec<TokenInfoResponse>,
 }
 
-/// Create the first token when the instance has none.
-///
-/// This is deliberately unauthenticated only while there is no active token,
-/// and only from loopback or the container network, and only when the operator
-/// has not declared the API exposed. It is the local-first deployment path: a
-/// fresh instance can be brought up with no environment file, and the consumer
-/// exchanges the returned secret for whatever it keeps in its own
-/// configuration.
-///
-/// The first caller wins. The local-only guard is best-effort, not a network
-/// boundary: a published Docker port or userland proxy can make an outside
-/// caller look like the bridge gateway. Do not publish the API port while no
-/// token exists, or that caller can claim the instance and become its operator.
-#[utoipa::path(
-    post,
-    path = "/api/v1/tokens/bootstrap",
-    security(()),
-    request_body = CreateTokenRequest,
-    responses((status = 201, description = "The first token; its secret is shown once.", body = CreatedTokenResponse),
-        (status = 400, description = "Invalid token request; the first token may not expire.", body = ErrorResponse),
-        (status = 403, description = "The API is declared exposed; bootstrap is disabled.", body = ErrorResponse),
-        (status = 409, description = "An API token has already been stored.", body = ErrorResponse))
-)]
-pub(crate) async fn bootstrap_token(
-    State(state): State<AppState>,
-    Extension(peer): Extension<RequestPeer>,
-    body: Bytes,
-) -> Result<(StatusCode, Json<CreatedTokenResponse>), ApiError> {
-    if state.config().api_exposed {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "bootstrap_disabled",
-            "This Atlas instance declares its API exposed; set ATLAS_API_TOKEN and use it to create tokens.",
-        ));
-    }
-    let request: CreateTokenRequest = api::optional_json(&body)?;
-    let (name, expiry) = request.validate()?;
-    if expiry.is_some() {
-        return Err(ApiError::bad_request(
-            "invalid_token_expiry",
-            "The first token cannot expire; create a replacement with an expiry after bootstrap.",
-        ));
-    }
-    let now = now()?;
-
-    let token = TokenSecret::generate().map_err(ApiError::internal)?;
-    let created = state
-        .store
-        .create_first_token(&token.id, &token.hash, name.as_deref(), now)
-        .await
-        .map_err(ApiError::internal)?;
-    if !created {
-        return Err(ApiError::conflict(
-            "bootstrap_closed",
-            "This instance has already stored an API token; authenticate or set a new ATLAS_API_TOKEN.",
-        ));
-    }
-
-    tracing::info!(
-        token = %token.id,
-        peer = ?peer.0,
-        "created the bootstrap API token"
-    );
-    Ok((
-        StatusCode::CREATED,
-        Json(CreatedTokenResponse {
-            id: token.id,
-            token: token.secret,
-            name,
-            created_at: now,
-            expires_at: None,
-        }),
-    ))
-}
-
 /// Create a replacement token with the current credential.
 ///
 /// The new token is active immediately and the old one is not revoked. That
@@ -345,8 +270,8 @@ pub(crate) async fn list_tokens(
 /// Revoke one token by its public id.
 ///
 /// The last active token cannot be revoked: without a stored credential the
-/// instance falls back to local bootstrap, and allowing that through the API
-/// would turn an accidental rotation into a weaker authentication mode.
+/// API has no usable credential, and a mistake would require environment or
+/// database recovery.
 #[utoipa::path(
     delete,
     path = "/api/v1/tokens/{id}",

@@ -10,20 +10,15 @@
 #
 #     docker build -t atlas .
 #     docker run --rm \
+#         --env-file /etc/atlas/atlas.container.env \
 #         -v atlas-data:/var/lib/atlas \
 #         atlas
 #
 # The volume holds the database and the media files, and nothing else does.
-# No environment file is needed for a local deployment: the consumer container
-# can create the first API token over the private Docker network with
-# POST /api/v1/tokens/bootstrap. Bootstrap is unauthenticated until the first
-# token has ever been stored. The local-only guard is best-effort; a published
-# port can make an outside caller look like the bridge gateway, so do not
-# publish the API port or attach the network to an untrusted host before that.
-# Start with ATLAS_API_TOKEN in a private environment file when the port must
-# be published immediately, or add the port after the token exists. Set
-# ATLAS_API_EXPOSED=true in that file only when another host must reach the
-# API.
+# The first start requires ATLAS_API_TOKEN in a private environment file; it
+# seeds the first stored credential. After the data volume contains a token,
+# later starts may omit --env-file. Set ATLAS_API_EXPOSED=true in that file
+# only when another host must reach the API.
 
 # --- the service ------------------------------------------------------------
 

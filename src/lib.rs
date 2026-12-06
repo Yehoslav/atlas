@@ -185,11 +185,16 @@ impl AppState {
 
         backup::spawn_restore_cleanup(state.clone());
 
+        if state.store.token_count().await? == 0 && state.config().api_token.is_none() {
+            return Err(Box::new(std::io::Error::other(
+                "ATLAS_API_TOKEN must be set for the first start; it seeds the first stored token and may be removed afterwards",
+            )));
+        }
         state.seed_environment_token().await?;
         let now = unix_now()?;
         if state.store.active_token_count(now).await? == 0 {
             tracing::warn!(
-                "no API token is active; bootstrap is open to loopback and the container network until the first token is created. Set ATLAS_API_TOKEN before exposing the API."
+                "no API token is active; set ATLAS_API_TOKEN or restore a stored token before expecting authenticated requests"
             );
         } else if state.store.active_permanent_token_count().await? == 0 {
             tracing::warn!(
@@ -240,11 +245,11 @@ impl AppState {
         self.config.load_full()
     }
 
-    /// Apply `ATLAS_API_TOKEN` as a bootstrap credential when no stored token
-    /// is active. It becomes an ordinary hashed row, so it can be rotated away
-    /// through the API. A secret that was already stored and then revoked or
-    /// expired is not revived by a restart; recovery needs a new environment
-    /// value.
+    /// Apply `ATLAS_API_TOKEN` as the first-start or recovery credential when
+    /// no stored token is active. It becomes an ordinary hashed row, so it can
+    /// be rotated away through the API. A secret that was already stored and
+    /// then revoked or expired is not revived by a restart; recovery needs a
+    /// new environment value.
     pub(crate) async fn seed_environment_token(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
         let config = self.config();
         let Some(token) = config.api_token.as_deref() else {
@@ -617,7 +622,6 @@ pub fn app(state: AppState) -> Router {
             settings::delete_settings
         ))
         .routes(routes!(token::create_token, token::list_tokens))
-        .routes(routes!(token::bootstrap_token))
         .routes(routes!(token::revoke_token))
         .routes(routes!(api::list_trash))
         .routes(routes!(api::get_original))
@@ -645,12 +649,6 @@ pub fn app(state: AppState) -> Router {
         ))
 }
 
-/// The peer address observed by the access guard, carried to handlers that
-/// want it for a log line. The extension is always present after this layer,
-/// with `None` when the router is driven in process without connection info.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RequestPeer(pub(crate) Option<std::net::SocketAddr>);
-
 /// Keep a local-only instance from accepting API requests from another host.
 ///
 /// Atlas cannot see the host's port mapping or the reverse proxy's route
@@ -659,16 +657,11 @@ pub(crate) struct RequestPeer(pub(crate) Option<std::net::SocketAddr>);
 /// is how a port published on the same host reaches Atlas. This is best-effort:
 /// a published port or userland proxy can make an outside caller appear as the
 /// bridge gateway. Any other peer is refused until the operator sets
-/// `ATLAS_API_EXPOSED=true`. When that flag is set, startup also requires a
-/// bootstrap token, so the decision cannot be made by accident.
+/// `ATLAS_API_EXPOSED=true`.
 ///
 /// Public media, `/healthz` and `/readyz` are not part of this guard. Every
-/// `/api/v1/` path, including the OpenAPI document and token bootstrap, is.
-async fn guard_api_access(
-    State(state): State<AppState>,
-    mut request: Request,
-    next: Next,
-) -> Response {
+/// `/api/v1/` path, including the OpenAPI document, is.
+async fn guard_api_access(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let guarded = {
         let path = request.uri().path();
         path == "/api/v1" || path.starts_with("/api/v1/")
@@ -677,7 +670,6 @@ async fn guard_api_access(
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|axum::extract::ConnectInfo(address)| *address);
-    request.extensions_mut().insert(RequestPeer(peer));
 
     if !guarded || state.config().api_exposed {
         return next.run(request).await;
