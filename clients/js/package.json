@@ -9,6 +9,7 @@
   },
   "files": [
     "src/",
+    "CHANGELOG.md",
     "README.md",
     "LICENSE",
     "jsr.json"

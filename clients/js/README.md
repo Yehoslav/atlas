@@ -157,7 +157,8 @@ independent of the Atlas crate:
 - Minor: additive client methods or wrapped routes.
 - Major: breaking client API changes or a new Atlas API compatibility marker.
 
-An added Atlas route does not by itself require a client release.
+An added Atlas route does not by itself require a client release. See
+[CHANGELOG.md](./CHANGELOG.md) for the release history.
 
 ## Package targets and license
 
