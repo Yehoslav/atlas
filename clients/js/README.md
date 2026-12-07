@@ -160,6 +160,24 @@ independent of the Atlas crate:
 An added Atlas route does not by itself require a client release. See
 [CHANGELOG.md](./CHANGELOG.md) for the release history.
 
+## Releasing
+
+The package is linked to the Atlas repository in its JSR settings, so a release
+is a tag. Bump `version` in both `package.json` and `jsr.json`, update
+[CHANGELOG.md](./CHANGELOG.md), and tag the merged commit with that version,
+for example `js-v0.2.1`:
+
+```sh
+jj git fetch --remote origin
+jj tag set js-v0.2.1 -r master@origin
+jj git push --tag js-v0.2.1
+```
+
+The `JSR` workflow publishes with `deno publish` using the workflow's GitHub
+OIDC token. No publish secret is stored, and JSR records a provenance statement
+for the version. Manual `deno publish` from a workstation still works, but it
+authenticates through the browser and does not produce provenance.
+
 ## Package targets and license
 
 The package supports Node.js 22 or newer and JSR-compatible runtimes, including

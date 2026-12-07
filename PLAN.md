@@ -509,9 +509,11 @@ GPL-3.0-only license. Client contract tests use the built service and its
 served OpenAPI document to catch drift.
 
 Node.js 22 and Deno are development tools in the pinned Nix shell only. The
-service image and runtime do not include JavaScript tooling. Client release and
-server-image release automation are deferred until package publication is
-configured.
+service image and runtime do not include JavaScript tooling. The `JSR` workflow
+publishes the client from a `js-v<version>` tag with GitHub OIDC, so a release
+carries provenance and needs no stored registry token; the `Image` workflow
+publishes the server image from a SemVer tag. npm registry publication is not
+available, so Node.js consumers use JSR's npm compatibility.
 
 ## Upload validation and processing limits
 

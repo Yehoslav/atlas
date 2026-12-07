@@ -1,6 +1,7 @@
 {
   "name": "@atlas-media/client",
-  "version": "0.2.0",
+  "version": "0.2.1",
+  "license": "MIT",
   "exports": {
     ".": "./src/index.js",
     "./media": "./src/media.js"

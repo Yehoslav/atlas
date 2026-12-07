@@ -1,0 +1,58 @@
+name: JSR
+
+# Publish @atlas-media/client to jsr.io when a client release is tagged.
+#
+# Publishing is authenticated with the workflow's GitHub OIDC token instead of
+# a stored secret. That is also what makes JSR record a provenance statement
+# for the version, which improves the package's score. Two things have to hold
+# outside this file: the package must be linked to this repository in its
+# Settings tab on jsr.io, and the workflow must keep `id-token: write`.
+#
+# The tag is the release decision. It must name the version in both client
+# manifests, and JSR refuses to overwrite a version that is already published.
+
+on:
+  push:
+    tags: ["js-v*"]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: jsr-${{ github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    # Match CI: the flake's pinned Node.js and Deno, not whatever the runner
+    # happens to ship.
+    shell: nix develop --command bash -eo pipefail {0}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v31
+
+      - name: Check the tag matches the package version
+        # A tag that names one version while the manifests name another would
+        # publish the wrong thing, or nothing at all. Check both manifests so
+        # npm and JSR consumers cannot be handed different versions.
+        run: |
+          version="$(node -p "require('./clients/js/jsr.json').version")"
+          package_version="$(node -p "require('./clients/js/package.json').version")"
+          if [[ "$version" != "$package_version" ]]; then
+            echo "jsr.json version ($version) must match package.json version ($package_version)." >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_NAME" != "js-v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME must match js-v$version from clients/js/jsr.json." >&2
+            exit 1
+          fi
+
+      - name: Publish to JSR
+        run: |
+          cd clients/js
+          deno publish

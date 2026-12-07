@@ -251,6 +251,7 @@ Worth keeping because each shipped green and each was found by hand:
 - [x] **Keep packaging and licenses separate.** The package is MIT licensed;
       Atlas remains GPL-3.0-only. Node.js and Deno are development-only and
       excluded from the service image and runtime.
-- [ ] **Automate publication.** Add package release and server-image
-      compatibility workflows once npm/JSR publication and credentials are
-      configured.
+- [x] **Automate publication.** Publish the client to JSR from a
+      `js-v<version>` tag with GitHub OIDC, which records provenance without a
+      stored token, and publish the server image from a SemVer tag. npm
+      registry publication is not available yet.

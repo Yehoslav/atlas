@@ -6,6 +6,15 @@ Notable changes to `@atlas-media/client` are recorded here. The format follows
 versioned independently of the Atlas service and its releases are tagged
 `js-v<version>`.
 
+## [0.2.1] - 2026-12-07
+
+### Changed
+
+- Declare the MIT license in `jsr.json` instead of relying on the schema
+  default.
+- Publish from GitHub Actions with an OIDC token, so this and later versions
+  carry a provenance statement. There are no API or runtime changes.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added
@@ -51,6 +60,7 @@ versioned independently of the Atlas service and its releases are tagged
 - Typed Atlas error envelope, caller-supplied abort signals, generated
   TypeScript declarations, and readiness compatibility checks.
 
+[0.2.1]: https://github.com/yehoslav/atlas/releases/tag/js-v0.2.1
 [0.2.0]: https://github.com/yehoslav/atlas/releases/tag/js-v0.2.0
 [0.1.1]: https://github.com/yehoslav/atlas/releases/tag/js-v0.1.1
 [0.1.0]: https://github.com/yehoslav/atlas/releases/tag/js-v0.1.0

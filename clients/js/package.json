@@ -1,6 +1,6 @@
 {
   "name": "@atlas-media/client",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A zero-dependency JavaScript client for the Atlas media API",
   "license": "MIT",
   "type": "module",
