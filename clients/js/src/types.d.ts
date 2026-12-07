@@ -89,6 +89,66 @@ export type SummaryResponse = {
         stale_after_secs: number;
     };
 };
+export type SettingsValues = {
+    max_image_bytes: number;
+    max_document_bytes: number;
+    max_video_bytes: number;
+    max_consumer_data_bytes: number;
+    backup_upload_max_bytes: number;
+    min_free_bytes: number;
+    max_image_pixels: number;
+    max_image_dimension: number;
+    variant_widths: number[];
+    rendition_formats: RenditionFormat[];
+    magick_timeout_secs: number;
+    image_processing_timeout_secs: number;
+    conversion_concurrency: number;
+    trash_retention_days: number;
+};
+export type SettingsResponse = {
+    settings: SettingsValues;
+    managed: string[];
+    environment_overrides: string[];
+};
+export type SettingsPatch = {
+    max_image_bytes?: number | undefined;
+    max_document_bytes?: number | undefined;
+    max_video_bytes?: number | undefined;
+    max_consumer_data_bytes?: number | undefined;
+    backup_upload_max_bytes?: number | undefined;
+    min_free_bytes?: number | undefined;
+    max_image_pixels?: number | undefined;
+    max_image_dimension?: number | undefined;
+    variant_widths?: number[] | undefined;
+    rendition_formats?: RenditionFormat[] | undefined;
+    magick_timeout_secs?: number | undefined;
+    image_processing_timeout_secs?: number | undefined;
+    conversion_concurrency?: number | undefined;
+    trash_retention_days?: number | undefined;
+};
+export type CreateTokenOptions = {
+    name?: string | undefined;
+    expiresInDays?: number | undefined;
+};
+export type CreatedToken = {
+    id: string;
+    token: string;
+    name: string | null;
+    created_at: number;
+    expires_at: number | null;
+};
+export type TokenInfo = {
+    id: string;
+    name: string | null;
+    created_at: number;
+    last_used_at: number | null;
+    expires_at: number | null;
+    revoked_at: number | null;
+    active: boolean;
+};
+export type TokenListResponse = {
+    tokens: TokenInfo[];
+};
 export type AssetState = {
     id: string;
     state: AssetStateName;

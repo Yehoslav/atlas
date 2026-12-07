@@ -17,6 +17,8 @@ export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.
  * @typedef {import("./types.js").AssetState} AssetState
  * @typedef {import("./types.js").ByHashResponse} ByHashResponse
  * @typedef {import("./types.js").BulkAction} BulkAction
+ * @typedef {import("./types.js").CreateTokenOptions} CreateTokenOptions
+ * @typedef {import("./types.js").CreatedToken} CreatedToken
  * @typedef {import("./types.js").ErrorDetail} ErrorDetail
  * @typedef {import("./types.js").ErrorEnvelope} ErrorEnvelope
  * @typedef {import("./types.js").FormatsResponse} FormatsResponse
@@ -37,11 +39,16 @@ export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.
  * @typedef {import("./types.js").ReRenderOptions} ReRenderOptions
  * @typedef {import("./types.js").ReRenderResult} ReRenderResult
  * @typedef {import("./types.js").RequestOptions} RequestOptions
+ * @typedef {import("./types.js").SettingsPatch} SettingsPatch
+ * @typedef {import("./types.js").SettingsResponse} SettingsResponse
+ * @typedef {import("./types.js").SettingsValues} SettingsValues
  * @typedef {import("./types.js").StateResponse} StateResponse
  * @typedef {import("./types.js").Srcset} Srcset
  * @typedef {import("./types.js").SrcsetEntry} SrcsetEntry
  * @typedef {import("./types.js").SummaryCollection} SummaryCollection
  * @typedef {import("./types.js").SummaryResponse} SummaryResponse
+ * @typedef {import("./types.js").TokenInfo} TokenInfo
+ * @typedef {import("./types.js").TokenListResponse} TokenListResponse
  * @typedef {import("./types.js").TransportErrorCode} TransportErrorCode
  * @typedef {import("./types.js").TrashEntry} TrashEntry
  * @typedef {import("./types.js").TrashResponse} TrashResponse

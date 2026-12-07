@@ -24,7 +24,8 @@ before this file was added are described by their git tags.
 - `ATLAS_RENDITION_FORMATS` to generate only the encodings a site serves, from
   `jpeg`, `png`, `webp`, `avif`, and `jxl`.
 - An official zero-dependency JavaScript client in `clients/js/`, version
-  0.2.0, targeting compatibility marker 2.
+  0.2.0, targeting compatibility marker 2 and wrapping live settings and token
+  management.
 
 ### Changed
 

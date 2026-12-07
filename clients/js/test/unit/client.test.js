@@ -368,18 +368,101 @@ test("low-level requests reject paths that could escape the configured origin", 
   );
 });
 
-test("assertCompatible requires API 2 and an alpha.4-or-later server", () => {
-  assert.equal(assertCompatible({ api: 2, version: "0.1.0-alpha.4" }), true);
+test("settings wrappers use GET, PATCH and DELETE on the settings route", async () => {
+  /** @type {{url: URL, init: RequestInit, headers: Headers}[]} */
+  const requests = [];
+  const body = {
+    settings: { rendition_formats: ["webp"] },
+    managed: [],
+    environment_overrides: [],
+  };
+  const atlas = client((url, init) => {
+    requests.push({ url, init, headers: new Headers(init.headers) });
+    return Response.json(body);
+  });
+
+  await atlas.settings();
+  await atlas.updateSettings({ rendition_formats: ["webp"] });
+  await atlas.deleteSettings();
+
+  assert.deepEqual(
+    requests.map((request) => [
+      request.init.method ?? "GET",
+      request.url.pathname,
+    ]),
+    [
+      ["GET", "/api/v1/settings"],
+      ["PATCH", "/api/v1/settings"],
+      ["DELETE", "/api/v1/settings"],
+    ],
+  );
+  assert.equal(
+    requests[1]?.init.body,
+    JSON.stringify({ rendition_formats: ["webp"] }),
+  );
+  assert.equal(requests[1]?.headers.get("content-type"), "application/json");
+  assert.equal(requests[1]?.headers.get("authorization"), "Bearer secret");
+});
+
+test("token wrappers map creation options and revoke by public id", async () => {
+  /** @type {{url: URL, init: RequestInit, headers: Headers}[]} */
+  const requests = [];
+  const atlas = client((url, init) => {
+    requests.push({ url, init, headers: new Headers(init.headers) });
+    if (init.method === "POST") {
+      return Response.json(
+        {
+          id: "token-id",
+          token: "new-secret",
+          name: "deploy",
+          created_at: 1,
+          expires_at: null,
+        },
+        { status: 201 },
+      );
+    }
+    if (init.method === "DELETE") return new Response(null, { status: 204 });
+    return Response.json({ tokens: [] });
+  });
+
+  const created = await atlas.createToken({
+    name: "deploy",
+    expiresInDays: 30,
+  });
+  assert.equal(created.token, "new-secret");
+  assert.deepEqual(await atlas.listTokens(), { tokens: [] });
+  await atlas.revokeToken("token-id");
+
+  assert.deepEqual(
+    requests.map((request) => [
+      request.init.method ?? "GET",
+      request.url.pathname,
+    ]),
+    [
+      ["POST", "/api/v1/tokens"],
+      ["GET", "/api/v1/tokens"],
+      ["DELETE", "/api/v1/tokens/token-id"],
+    ],
+  );
+  assert.equal(
+    requests[0]?.init.body,
+    JSON.stringify({ name: "deploy", expires_in_days: 30 }),
+  );
+  assert.equal(requests[2]?.headers.get("authorization"), "Bearer secret");
+});
+
+test("assertCompatible requires API 2 and an alpha.5-or-later server", () => {
+  assert.equal(assertCompatible({ api: 2, version: "0.1.0-alpha.5" }), true);
   assert.equal(
     assertCompatible({ api: 2, version: "0.1.0-alpha.10" }),
     true,
   );
   assert.throws(
-    () => assertCompatible({ api: 1, version: "0.1.0-alpha.4" }),
+    () => assertCompatible({ api: 1, version: "0.1.0-alpha.5" }),
     /expected api 2/,
   );
   assert.throws(
-    () => assertCompatible({ api: 2, version: "0.1.0-alpha.3" }),
+    () => assertCompatible({ api: 2, version: "0.1.0-alpha.4" }),
     /older than the minimum/,
   );
 });

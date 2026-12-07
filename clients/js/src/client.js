@@ -377,6 +377,87 @@ export class AtlasClient {
   }
 
   /**
+   * Read the effective deployment settings and the fields the API manages.
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").SettingsResponse>}
+   */
+  async settings({ signal } = {}) {
+    return /** @type {Promise<import("./types.js").SettingsResponse>} */ (
+      this.#getJson("/api/v1/settings", signal)
+    );
+  }
+
+  /**
+   * Apply a partial settings update. Startup-only fields are not accepted.
+   * @param {import("./types.js").SettingsPatch} patch
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").SettingsResponse>}
+   */
+  async updateSettings(patch, { signal } = {}) {
+    return /** @type {Promise<import("./types.js").SettingsResponse>} */ (
+      this.#patchJson("/api/v1/settings", patch, signal)
+    );
+  }
+
+  /**
+   * Drop API-managed settings so the operator file and environment win again.
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").SettingsResponse>}
+   */
+  async deleteSettings({ signal } = {}) {
+    return /** @type {Promise<import("./types.js").SettingsResponse>} */ (
+      this.#deleteJson("/api/v1/settings", signal)
+    );
+  }
+
+  /**
+   * Create a replacement token. The secret is returned once and cannot be read
+   * again; create the replacement before revoking the old id.
+   * @param {import("./types.js").CreateTokenOptions & {signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").CreatedToken>}
+   */
+  async createToken(options = {}) {
+    const { name, expiresInDays, signal } = options;
+    return /** @type {Promise<import("./types.js").CreatedToken>} */ (
+      this.#postJson(
+        "/api/v1/tokens",
+        {
+          ...(name === undefined ? {} : { name }),
+          ...(expiresInDays === undefined
+            ? {}
+            : { expires_in_days: expiresInDays }),
+        },
+        signal,
+      )
+    );
+  }
+
+  /**
+   * List token metadata, including revoked and expired tokens. Secrets and
+   * hashes are never returned.
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").TokenListResponse>}
+   */
+  async listTokens({ signal } = {}) {
+    return /** @type {Promise<import("./types.js").TokenListResponse>} */ (
+      this.#getJson("/api/v1/tokens", signal)
+    );
+  }
+
+  /**
+   * Revoke one token by its public id.
+   * @param {string} id
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<void>}
+   */
+  async revokeToken(id, { signal } = {}) {
+    await this.#send(`/api/v1/tokens/${encodePathPart(id)}`, {
+      method: "DELETE",
+      signal,
+    });
+  }
+
+  /**
    * Public original URL for one asset, using this client's media base.
    * @param {string} id
    * @returns {string}
@@ -449,6 +530,23 @@ export class AtlasClient {
         signal,
       }),
     );
+  }
+
+  /** @param {string} path @param {unknown} value @param {AbortSignal | undefined} signal */
+  async #patchJson(path, value, signal) {
+    return readJson(
+      await this.#send(path, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(value),
+        signal,
+      }),
+    );
+  }
+
+  /** @param {string} path @param {AbortSignal | undefined} signal */
+  async #deleteJson(path, signal) {
+    return readJson(await this.#send(path, { method: "DELETE", signal }));
   }
 }
 

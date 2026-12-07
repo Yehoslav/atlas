@@ -87,6 +87,66 @@
  * @property {number} min_free_bytes
  * @property {{converting: number, stale: number, stale_after_secs: number}} upload_jobs
  *
+ * @typedef {Object} SettingsValues
+ * @property {number} max_image_bytes
+ * @property {number} max_document_bytes
+ * @property {number} max_video_bytes
+ * @property {number} max_consumer_data_bytes
+ * @property {number} backup_upload_max_bytes
+ * @property {number} min_free_bytes
+ * @property {number} max_image_pixels
+ * @property {number} max_image_dimension
+ * @property {number[]} variant_widths
+ * @property {RenditionFormat[]} rendition_formats
+ * @property {number} magick_timeout_secs
+ * @property {number} image_processing_timeout_secs
+ * @property {number} conversion_concurrency
+ * @property {number} trash_retention_days
+ *
+ * @typedef {Object} SettingsResponse
+ * @property {SettingsValues} settings
+ * @property {string[]} managed
+ * @property {string[]} environment_overrides
+ *
+ * @typedef {Object} SettingsPatch
+ * @property {number} [max_image_bytes]
+ * @property {number} [max_document_bytes]
+ * @property {number} [max_video_bytes]
+ * @property {number} [max_consumer_data_bytes]
+ * @property {number} [backup_upload_max_bytes]
+ * @property {number} [min_free_bytes]
+ * @property {number} [max_image_pixels]
+ * @property {number} [max_image_dimension]
+ * @property {number[]} [variant_widths]
+ * @property {RenditionFormat[]} [rendition_formats]
+ * @property {number} [magick_timeout_secs]
+ * @property {number} [image_processing_timeout_secs]
+ * @property {number} [conversion_concurrency]
+ * @property {number} [trash_retention_days]
+ *
+ * @typedef {Object} CreateTokenOptions
+ * @property {string} [name]
+ * @property {number} [expiresInDays]
+ *
+ * @typedef {Object} CreatedToken
+ * @property {string} id
+ * @property {string} token
+ * @property {string | null} name
+ * @property {number} created_at
+ * @property {number | null} expires_at
+ *
+ * @typedef {Object} TokenInfo
+ * @property {string} id
+ * @property {string | null} name
+ * @property {number} created_at
+ * @property {number | null} last_used_at
+ * @property {number | null} expires_at
+ * @property {number | null} revoked_at
+ * @property {boolean} active
+ *
+ * @typedef {Object} TokenListResponse
+ * @property {TokenInfo[]} tokens
+ *
  * @typedef {Object} AssetState
  * @property {string} id
  * @property {AssetStateName} state

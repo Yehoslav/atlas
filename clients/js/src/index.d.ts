@@ -186,6 +186,58 @@ export class AtlasClient {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").TrashResponse>;
     /**
+     * Read the effective deployment settings and the fields the API manages.
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").SettingsResponse>}
+     */
+    settings({ signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").SettingsResponse>;
+    /**
+     * Apply a partial settings update. Startup-only fields are not accepted.
+     * @param {import("./types.d.ts").SettingsPatch} patch
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").SettingsResponse>}
+     */
+    updateSettings(patch: import("./types.d.ts").SettingsPatch, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").SettingsResponse>;
+    /**
+     * Drop API-managed settings so the operator file and environment win again.
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").SettingsResponse>}
+     */
+    deleteSettings({ signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").SettingsResponse>;
+    /**
+     * Create a replacement token. The secret is returned once and cannot be read
+     * again; create the replacement before revoking the old id.
+     * @param {import("./types.d.ts").CreateTokenOptions & {signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").CreatedToken>}
+     */
+    createToken(options?: import("./types.d.ts").CreateTokenOptions & {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").CreatedToken>;
+    /**
+     * List token metadata, including revoked and expired tokens. Secrets and
+     * hashes are never returned.
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").TokenListResponse>}
+     */
+    listTokens({ signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").TokenListResponse>;
+    /**
+     * Revoke one token by its public id.
+     * @param {string} id
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<void>}
+     */
+    revokeToken(id: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<void>;
+    /**
      * Public original URL for one asset, using this client's media base.
      * @param {string} id
      * @returns {string}
@@ -255,4 +307,4 @@ export function assertCompatible(ready: {
     minAtlasVersion?: string;
 }): true;
 export const ATLAS_API: 2;
-export const MIN_ATLAS_VERSION: "0.1.0-alpha.4";
+export const MIN_ATLAS_VERSION: "0.1.0-alpha.5";
