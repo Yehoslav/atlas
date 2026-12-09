@@ -77,7 +77,32 @@ pub struct ImageProcessor {
 pub struct ImageDimensions {
     pub width: u32,
     pub height: u32,
+    /// For an animation, whether its *first frame* is opaque: that frame is
+    /// the poster, and the poster's format follows it.
     pub opaque: bool,
+    /// Set when the source is an animation. Its renditions are then
+    /// animations too, plus a poster.
+    pub animation: Option<SourceAnimation>,
+}
+
+/// What an animated source holds, as its conversion needs it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SourceAnimation {
+    /// From ImageMagick's per-frame report. Every animated rendition must
+    /// hold exactly this many frames.
+    pub frames: u32,
+    /// How many times the animation plays, in ImageMagick's terms: `0` is
+    /// forever. `None` when the container has no field for it, which
+    /// ImageMagick reads as forever as well.
+    pub loop_count: Option<u32>,
+}
+
+impl SourceAnimation {
+    /// Whether the animation stops after a fixed number of plays. Only a
+    /// rendition format that keeps that number may carry it.
+    fn plays_a_fixed_number_of_times(self) -> bool {
+        self.loop_count.is_some_and(|plays| plays > 0)
+    }
 }
 
 /// The caps an animation has on top of the per-frame limits every image
@@ -556,6 +581,115 @@ impl ImageProcessor {
         }
         Ok(())
     }
+
+    /// Inspect an animated original: its canvas, its first frame's opacity,
+    /// and its frames, as ImageMagick decodes them.
+    ///
+    /// The container is checked against the caps first, so a file that lies
+    /// about being small is refused before it is decoded. The frames are
+    /// coalesced before they are reported, because a GIF frame may cover
+    /// only part of the canvas, and what a rendition shows is the canvas.
+    pub async fn inspect_animation(
+        &self,
+        input_path: &Path,
+        input_format: SourceFormat,
+        staging_dir: &Path,
+    ) -> Result<ImageDimensions, MediaError> {
+        let magick_format = input_format.animation_magick_name().ok_or_else(|| {
+            MediaError::Invalid("The file is not an animation format.".to_owned())
+        })?;
+        let declared =
+            self.declared_animation(input_format, &tokio::fs::read(input_path).await?)?;
+        let output = self
+            .run_for(
+                [
+                    format!("{magick_format}:{}", input_path.display()),
+                    "-coalesce".to_owned(),
+                    "-auto-orient".to_owned(),
+                    "-format".to_owned(),
+                    "%w %h %[opaque] %T\n".to_owned(),
+                    "info:".to_owned(),
+                ],
+                staging_dir,
+                self.animation_limits.timeout,
+            )
+            .await?;
+        let report = parse_animation_report(&output.stdout)?;
+        if report.frames < 2 {
+            return Err(MediaError::NotAnimated(
+                "ImageMagick reads a single frame. Upload a still to the images collection."
+                    .to_owned(),
+            ));
+        }
+        self.check_animation(report.frames, report.width, report.height)?;
+        Ok(ImageDimensions {
+            width: report.width,
+            height: report.height,
+            opaque: report.first_opaque,
+            animation: Some(SourceAnimation {
+                frames: report.frames,
+                loop_count: declared.loop_count,
+            }),
+        })
+    }
+}
+
+/// ImageMagick's report on a coalesced animation.
+#[derive(Debug, Eq, PartialEq)]
+struct AnimationReport {
+    frames: u32,
+    width: u32,
+    height: u32,
+    first_opaque: bool,
+}
+
+/// Read `-coalesce -format "%w %h %[opaque] %T\n" info:`, one line a frame.
+///
+/// Coalesced frames all have the canvas size; a frame that does not is a
+/// decoder this code does not understand, and is refused rather than
+/// guessed at.
+fn parse_animation_report(bytes: &[u8]) -> Result<AnimationReport, MediaError> {
+    let unreadable = || MediaError::Invalid("The animation's frames could not be read.".to_owned());
+    let output = std::str::from_utf8(bytes).map_err(|_| unreadable())?;
+    let mut report: Option<AnimationReport> = None;
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        let mut parts = line.split_whitespace();
+        let width: u32 = parts
+            .next()
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(unreadable)?;
+        let height: u32 = parts
+            .next()
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(unreadable)?;
+        let opaque = match parts.next() {
+            Some(value) if value.eq_ignore_ascii_case("true") => true,
+            Some(value) if value.eq_ignore_ascii_case("false") => false,
+            _ => return Err(unreadable()),
+        };
+        if width == 0 || height == 0 {
+            return Err(MediaError::Invalid(
+                "The animation has invalid dimensions.".to_owned(),
+            ));
+        }
+        match &mut report {
+            None => {
+                report = Some(AnimationReport {
+                    frames: 1,
+                    width,
+                    height,
+                    first_opaque: opaque,
+                });
+            }
+            Some(report) => {
+                if (width, height) != (report.width, report.height) {
+                    return Err(unreadable());
+                }
+                report.frames = report.frames.saturating_add(1);
+            }
+        }
+    }
+    report.ok_or_else(unreadable)
 }
 
 /// The formats ImageMagick can read, from `magick -list format`.
@@ -1362,6 +1496,7 @@ fn parse_dimensions(bytes: &[u8]) -> Result<ImageDimensions, MediaError> {
             width,
             height,
             opaque,
+            animation: None,
         });
     }
     if frames > 1 {
@@ -1384,9 +1519,9 @@ fn has_delegate(configure: &str, wanted: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        AnimationLimits, ContainerAnimation, ImageProcessor, MediaError, SRGB_PROFILE,
-        detect_multiframe, has_delegate, parse_dimensions, read_formats, read_write_formats,
-        scan_animation, validate_signature,
+        AnimationLimits, AnimationReport, ContainerAnimation, ImageProcessor, MediaError,
+        SRGB_PROFILE, detect_multiframe, has_delegate, parse_animation_report, parse_dimensions,
+        read_formats, read_write_formats, scan_animation, validate_signature,
     };
     use crate::model::{RenditionFormat, RenditionRecord, SourceFormat};
     use std::path::Path;
@@ -2582,5 +2717,21 @@ pub(crate) mod tests {
             }
             other => panic!("expected a pixel budget refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_animation_report_reads_frames_canvas_and_first_opacity() {
+        assert_eq!(
+            parse_animation_report(b"64 48 False 10\n64 48 True 10\n64 48 True 20\n").unwrap(),
+            AnimationReport {
+                frames: 3,
+                width: 64,
+                height: 48,
+                first_opaque: false,
+            }
+        );
+        // Coalesced frames share the canvas; one that does not is refused.
+        assert!(parse_animation_report(b"64 48 True 10\n32 48 True 10\n").is_err());
+        assert!(parse_animation_report(b"").is_err());
     }
 }
