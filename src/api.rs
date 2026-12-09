@@ -251,7 +251,28 @@ pub(super) struct AssetResponse {
     /// Which encoding of the original the rendition URLs name.
     generation: u32,
     original: OriginalResponse,
+    /// For an animation, its animated renditions; the poster is listed
+    /// under `animation`.
     renditions: Vec<RenditionResponse>,
+    /// Present for an animation, and only for one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    animation: Option<AnimationResponse>,
+}
+
+/// What an animation is, beyond its renditions.
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct AnimationResponse {
+    /// How many frames the animated renditions hold. Null only while the
+    /// asset has no renditions, as after a shallow restore.
+    frame_count: Option<u32>,
+    /// How long one play lasts: the sum of the frame delays. Null when
+    /// `frame_count` is.
+    duration_ms: Option<u64>,
+    /// The first frame as a still, at each width: JPEG for an opaque frame,
+    /// PNG for a transparent one. What a product card shows until it
+    /// animates, a link preview shows instead, and a reader who prefers
+    /// reduced motion gets.
+    posters: Vec<RenditionResponse>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -450,39 +471,60 @@ impl AssetResponse {
     }
 }
 
+/// One entry per profile, each with the formats stored for it.
+fn rendition_entries<'a>(
+    renditions: impl IntoIterator<Item = &'a RenditionRecord>,
+    url: impl Fn(u32) -> String,
+) -> Vec<RenditionResponse> {
+    let mut grouped = BTreeMap::<u32, (u32, u32, BTreeMap<&'static str, u64>)>::new();
+    for rendition in renditions {
+        grouped
+            .entry(rendition.max_width)
+            .or_insert_with(|| (rendition.width, rendition.height, BTreeMap::new()))
+            .2
+            .insert(rendition.format.key(), rendition.bytes);
+    }
+    grouped
+        .into_iter()
+        .map(|(max_width, (width, height, bytes))| {
+            let formats = bytes.keys().copied().collect();
+            RenditionResponse {
+                max_width,
+                width,
+                height,
+                url: url(max_width),
+                formats,
+                bytes,
+            }
+        })
+        .collect()
+}
+
 impl From<&StoredAsset> for AssetResponse {
     fn from(value: &StoredAsset) -> Self {
         let asset = &value.asset;
-        let mut grouped = BTreeMap::<u32, (u32, u32, BTreeMap<&'static str, u64>)>::new();
-        for rendition in &value.renditions {
-            grouped
-                .entry(rendition.max_width)
-                .or_insert_with(|| (rendition.width, rendition.height, BTreeMap::new()))
-                .2
-                .insert(rendition.format.key(), rendition.bytes);
-        }
-
-        let renditions = grouped
-            .into_iter()
-            .map(|(max_width, (width, height, bytes))| {
-                let formats = bytes.keys().copied().collect();
-                RenditionResponse {
-                    max_width,
-                    width,
-                    height,
-                    url: rendition_url(&asset.id, max_width, asset.generation),
-                    formats,
-                    bytes,
-                }
-            })
-            .collect();
+        let kind = asset_kind(value);
+        let (animated, posters) = split_poster(kind, &value.renditions);
+        let renditions = rendition_entries(animated.iter().copied(), |max_width| {
+            rendition_url(&asset.id, max_width, asset.generation)
+        });
+        let animation = (kind == Kind::Animation).then(|| {
+            let frames = animated.iter().find_map(|rendition| rendition.frames);
+            AnimationResponse {
+                frame_count: frames.map(|frames| frames.count),
+                duration_ms: frames.map(|frames| frames.duration_ms),
+                posters: rendition_entries(posters.iter().copied(), |max_width| {
+                    poster_url(&asset.id, max_width, asset.generation)
+                }),
+            }
+        });
 
         Self {
             id: asset.id.to_string(),
             deduplicated: None,
             data: None,
             created_at: asset.created_at,
-            kind: asset.kind.unwrap_or_else(|| asset.source_format.kind()),
+            kind,
             state: asset.state(),
             deleted_at: asset.deleted_at,
             purged_at: asset.purged_at,
@@ -498,8 +540,40 @@ impl From<&StoredAsset> for AssetResponse {
                 height: asset.height,
             },
             renditions,
+            animation,
         }
     }
+}
+
+/// The collection an asset lives in, for a row written before kinds were
+/// recorded as well.
+fn asset_kind(asset: &StoredAsset) -> Kind {
+    asset
+        .asset
+        .kind
+        .unwrap_or_else(|| asset.asset.source_format.kind())
+}
+
+/// Split an asset's rendition rows into the ones its rendition URL serves and
+/// its poster.
+///
+/// Only an animation has a poster: its still rows, which are JPEG or PNG and
+/// so never share a format with its animated ones. Every other asset's rows
+/// are all renditions.
+fn split_poster(
+    kind: Kind,
+    renditions: &[RenditionRecord],
+) -> (Vec<&RenditionRecord>, Vec<&RenditionRecord>) {
+    renditions
+        .iter()
+        .partition(|rendition| kind != Kind::Animation || rendition.format.is_animated())
+}
+
+/// The public URL of an animation's poster at one profile and generation.
+///
+/// Versioned and immutable like a rendition URL, for the same reason.
+fn poster_url(id: &AssetId, max_width: u32, generation: u32) -> String {
+    format!("/media/{id}/poster/w{max_width}?g={generation}")
 }
 
 /// The public URL of one rendition profile at one generation.
