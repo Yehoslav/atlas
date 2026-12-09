@@ -610,13 +610,24 @@ async fn upload_into(state: AppState, kind: Kind, request: Request) -> Result<Re
         )
     })?;
     let asynchronous = query.asynchronous.unwrap_or(false);
-    if asynchronous && !kind.generates_renditions() {
+    match (asynchronous, kind) {
+        (false, _) | (true, Kind::Image) => {}
         // A document is stored untouched: intake is the whole request, and
         // there is nothing to detach.
-        return Err(ApiError::bad_request(
-            "async_not_supported",
-            "async applies to images only; a document upload has no conversion to detach.",
-        ));
+        (true, Kind::Document) => {
+            return Err(ApiError::bad_request(
+                "async_not_supported",
+                "async applies to images only; a document upload has no conversion to detach.",
+            ));
+        }
+        // An upload job records an image's conversion; an animation converts
+        // while its request waits, under its own time limit.
+        (true, Kind::Animation) => {
+            return Err(ApiError::bad_request(
+                "async_not_supported",
+                "async applies to images only; an animation converts while the upload waits.",
+            ));
+        }
     }
     let headers = request.headers();
     let content_type = headers
