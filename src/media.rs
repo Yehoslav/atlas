@@ -392,6 +392,20 @@ impl ImageProcessor {
     where
         I: IntoIterator<Item = String>,
     {
+        self.run_for(args, staging_dir, self.timeout).await
+    }
+
+    /// One ImageMagick run, bounded by `time_limit` both inside ImageMagick
+    /// and around the process.
+    async fn run_for<I>(
+        &self,
+        args: I,
+        staging_dir: &Path,
+        time_limit: Duration,
+    ) -> Result<Output, MediaError>
+    where
+        I: IntoIterator<Item = String>,
+    {
         let mut command = Command::new(&self.executable);
         command
             .args([
@@ -415,14 +429,14 @@ impl ImageProcessor {
                 &self.max_dimension.to_string(),
                 "-limit",
                 "time",
-                &self.timeout.as_secs().to_string(),
+                &time_limit.as_secs().to_string(),
             ])
             .args(args)
             .env("MAGICK_TEMPORARY_PATH", staging_dir)
             .stderr(Stdio::null())
             .kill_on_drop(true);
 
-        let output = timeout(self.timeout, command.output())
+        let output = timeout(time_limit, command.output())
             .await
             .map_err(|_| MediaError::TimedOut)?
             .map_err(MediaError::ProcessUnavailable)?;
