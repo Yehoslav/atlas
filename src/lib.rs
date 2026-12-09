@@ -650,6 +650,7 @@ pub fn app(state: AppState) -> Router {
         .routes(routes!(api::list_trash))
         .routes(routes!(api::get_original))
         .routes(routes!(api::get_rendition))
+        .routes(routes!(api::get_poster))
         .routes(routes!(backup::create_backup, backup::list_backups))
         .routes(routes!(backup::download_backup, backup::delete_backup))
         .routes(routes!(backup::upload_restore))

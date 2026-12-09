@@ -4627,6 +4627,30 @@ pub(super) async fn get_rendition(
     serve_profile(&state, &headers, &id, &name, &query, Profile::Rendition).await
 }
 
+/// An animation's poster: its first frame, as a still.
+///
+/// Resolved like a rendition URL — the profile width, the generation, a
+/// named format — but among the poster's rows alone, so a still is never
+/// what an animated rendition URL means and the poster is never what this
+/// one does.
+#[utoipa::path(
+    get,
+    path = "/media/{id}/poster/{rendition}",
+    security(()),
+    params(("id" = String, Path), ("rendition" = String, Path, description = "The poster width, e.g. w320."), RenditionQuery),
+    responses((status = 200, description = "The poster at that width.", content_type = "application/octet-stream"),
+        (status = 404, description = "No such asset, an asset that is not an animation, or no poster at that width.", body = ErrorResponse),
+        (status = 406, description = "No stored format matches the request.", body = ErrorResponse))
+)]
+pub(super) async fn get_poster(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, name)): Path<(String, String)>,
+    Query(query): Query<RenditionQuery>,
+) -> Result<Response, ApiError> {
+    serve_profile(&state, &headers, &id, &name, &query, Profile::Poster).await
+}
+
 /// Which of an asset's rendition rows a public URL resolves among.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Profile {
@@ -8402,6 +8426,7 @@ mod tests {
             "/api/v1/{kind}/{id}/restore",
             "/healthz",
             "/media/{id}/original",
+            "/media/{id}/poster/{rendition}",
             "/media/{id}/{rendition}",
             "/readyz",
         ];
@@ -12649,5 +12674,181 @@ mod tests {
                 "{name}: {body}"
             );
         }
+    }
+
+    /// The poster is the first frame, at each width, in JPEG for an opaque
+    /// frame and PNG for a transparent one. It has its own URL; an asset
+    /// that is not an animation has none.
+    #[tokio::test]
+    async fn the_poster_is_the_first_frame_in_a_format_every_client_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let router = app(AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap());
+
+        let opaque = write_animation(
+            &directory.path().join("opaque.gif"),
+            "GIF",
+            &["red", "blue"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", opaque)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let poster = &body["animation"]["posters"][0];
+        assert_eq!(poster["formats"], json!(["jpeg"]));
+        assert_eq!(poster["width"], 64);
+        assert_eq!(poster["height"], 48);
+        let (status, headers, bytes) = fetch(&router, poster["url"].as_str().unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/jpeg");
+        assert_eq!(
+            headers["cache-control"],
+            "public, max-age=31536000, immutable"
+        );
+        let served = directory.path().join("poster.jpg");
+        std::fs::write(&served, &bytes).unwrap();
+        let pixel = Command::new("magick")
+            .arg(format!("JPEG:{}", served.display()))
+            .args([
+                "-format",
+                "%[fx:int(255*p{0,0}.r)] %[fx:int(255*p{0,0}.b)]",
+                "info:",
+            ])
+            .output()
+            .unwrap();
+        let pixel = String::from_utf8(pixel.stdout).unwrap();
+        let (red, blue) = pixel.trim().split_once(' ').unwrap();
+        assert!(
+            red.parse::<i32>().unwrap() > 200 && blue.parse::<i32>().unwrap() < 60,
+            "the poster is the first, red frame: {pixel}"
+        );
+
+        let transparent = write_animation(
+            &directory.path().join("transparent.gif"),
+            "GIF",
+            &["none", "blue"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", transparent)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let poster = &body["animation"]["posters"][0];
+        assert_eq!(poster["formats"], json!(["png"]), "{body}");
+        let (status, headers, _) = fetch(&router, poster["url"].as_str().unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/png");
+
+        let image = upload_image(
+            &router,
+            &write_test_image(&directory.path().join("still.png"), "64x48"),
+        )
+        .await;
+        let (status, error) = fetch_error(&router, &format!("/media/{image}/poster/w320")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error["error"]["code"], "poster_not_found");
+    }
+
+    /// The bare URL negotiates among the animated renditions. A client whose
+    /// `Accept` names none of them gets the poster rather than a `406`, so a
+    /// page never breaks on a client Atlas cannot classify. A named format
+    /// keeps its meaning: another representation of this animation, and a
+    /// `404` for one it does not have, the poster's included.
+    #[tokio::test]
+    async fn an_animation_url_negotiates_and_falls_back_to_the_poster() {
+        let directory = tempfile::tempdir().unwrap();
+        let router = app(AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap());
+        let gif = write_animation(
+            &directory.path().join("loop.gif"),
+            "GIF",
+            &["red", "blue"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", gif)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["id"].as_str().unwrap();
+        let url = format!("/media/{id}/w320");
+
+        for (accept, served) in [
+            (None, "image/webp"),
+            (Some("*/*"), "image/webp"),
+            (Some("image/webp,image/*;q=0.8"), "image/webp"),
+            (Some("image/png,image/jpeg"), "image/jpeg"),
+            (Some("image/gif"), "image/jpeg"),
+            (Some("text/html"), "image/jpeg"),
+        ] {
+            let (status, headers, _) = fetch_with(&router, &url, accept).await;
+            assert_eq!(status, StatusCode::OK, "Accept: {accept:?}");
+            assert_eq!(headers["content-type"], served, "Accept: {accept:?}");
+            assert_eq!(headers["vary"], "Accept", "Accept: {accept:?}");
+        }
+
+        let (status, headers, _) = fetch(&router, &format!("{url}?format=webp")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/webp");
+        for format in ["jpeg", "png", "jxl"] {
+            let (status, error) = fetch_error(&router, &format!("{url}?format={format}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{format}");
+            assert_eq!(error["error"]["code"], "rendition_format_not_found");
+        }
+    }
+
+    /// The shared routes treat an animation like any other asset of its
+    /// collection: it is listed, counted, looked up by hash, deduplicated on
+    /// `(sha256, kind)`, and invisible through the other collections' routes.
+    #[tokio::test]
+    async fn an_animation_lives_in_its_own_collection() {
+        let directory = tempfile::tempdir().unwrap();
+        let router = app(AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap());
+        let gif = write_animation(
+            &directory.path().join("own.gif"),
+            "GIF",
+            &["red", "lime"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", gif.clone())).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = body["id"].as_str().unwrap().to_owned();
+        let sha256 = body["original"]["sha256"].as_str().unwrap().to_owned();
+
+        let (status, again) = send(&router, animation_upload("image/gif", gif)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(again["id"], id.as_str());
+        assert_eq!(again["deduplicated"], true);
+
+        let (status, read) = send(&router, authorized("GET", &asset_uri("animations", &id))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read["animation"]["frame_count"], 2);
+        let (status, _) = send(&router, authorized("GET", &asset_uri("images", &id))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, page) = send(&router, authorized("GET", "/api/v1/animations")).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(ids_of(&page), vec![id.clone()]);
+        assert!(ids_of(&listing(&router, "").await).is_empty());
+
+        let (status, summary) = send(&router, authorized("GET", "/api/v1/summary")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(summary["animations"]["count"], 1);
+        assert_eq!(summary["total"]["count"], 1);
+
+        let (status, found) = send(&router, hash_request(&[&sha256], Some("animation"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(found["hashes"][0]["matches"][0]["id"], id.as_str());
+        assert_eq!(found["hashes"][0]["matches"][0]["kind"], "animation");
+
+        place_in_trash(&router, "animations", &id).await;
+        let (status, headers, _) = fetch(&router, &format!("/media/{id}/poster/w320")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers["cache-control"], "public, max-age=60",
+            "a retired animation's poster URL serves the placeholder"
+        );
     }
 }
