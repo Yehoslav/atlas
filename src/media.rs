@@ -1590,8 +1590,9 @@ fn box_range(
 pub struct ContainerAnimation {
     /// How many frames the container holds. One for a still.
     pub frames: u32,
-    /// The canvas every frame is drawn on. Zero when the container does not
-    /// state it, which leaves the canvas to ImageMagick's report.
+    /// The canvas every frame is drawn on, grown in a GIF to cover a frame
+    /// that reaches past it. Zero when the container does not state it,
+    /// which leaves the canvas to ImageMagick's report.
     pub width: u32,
     pub height: u32,
     /// The sum of the frame delays.
@@ -1633,12 +1634,17 @@ pub fn scan_animation(format: SourceFormat, bytes: &[u8]) -> Option<ContainerAni
 /// A GIF's frames: one image descriptor each, timed by the graphic control
 /// extension before it, looped by a `NETSCAPE2.0` application extension
 /// that counts the repeats after the first play.
+///
+/// The canvas is the logical screen grown to cover every frame: each image
+/// descriptor states its own position and size, and a decoder allocates the
+/// frame it states, however small a screen the header claims. A 1x1 screen
+/// holding 4000x4000 frames is measured as 4000x4000.
 fn gif_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
     if bytes.len() < 13 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
         return None;
     }
-    let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
-    let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    let mut width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let mut height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
     let mut offset = 13 + gif_color_table(bytes[10]);
     let mut frames = 0_u32;
     let mut centiseconds = 0_u64;
@@ -1652,6 +1658,14 @@ fn gif_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
             // An image descriptor: position, size and flags, then an optional
             // local colour table and the image data's sub-blocks.
             0x2c => {
+                let field = |at: usize| -> Option<u32> {
+                    Some(u32::from(u16::from_le_bytes([
+                        *bytes.get(offset + at)?,
+                        *bytes.get(offset + at + 1)?,
+                    ])))
+                };
+                width = width.max(field(1)? + field(5)?);
+                height = height.max(field(3)? + field(7)?);
                 let flags = *bytes.get(offset + 9)?;
                 let next = gif_skip_blocks(bytes, offset + 10 + gif_color_table(flags) + 1)?;
                 frames = frames.saturating_add(1);
@@ -1733,6 +1747,11 @@ fn gif_skip_blocks(bytes: &[u8], mut offset: usize) -> Option<usize> {
 
 /// A WebP's frames: `ANMF` chunks, with the canvas in `VP8X` and the play
 /// count in `ANIM`. A WebP with no `ANMF` chunk is one still frame.
+///
+/// The canvas is `VP8X`'s grown to cover every frame, as in a GIF: each
+/// `ANMF` states its own offset and size, and the `VP8 ` or `VP8L`
+/// bitstream inside it states the size the decoder allocates. A 1x1 canvas
+/// holding 4000x4000 frames is measured as 4000x4000.
 fn webp_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
     if bytes.len() < 12 || !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
         return None;
@@ -1772,8 +1791,26 @@ fn webp_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
             b"ANMF" if size >= 16 => {
                 held.frames = held.frames.saturating_add(1);
                 held.duration_ms += u64::from(u24(payload + 12)?);
+                // Offsets are stored halved, sizes minus one.
+                let x = u24(payload)? * 2;
+                let y = u24(payload + 3)? * 2;
+                let mut width = u24(payload + 6)? + 1;
+                let mut height = u24(payload + 9)? + 1;
+                if let Some((coded_width, coded_height)) = webp_coded_size(bytes, payload + 16, end)
+                {
+                    width = width.max(coded_width);
+                    height = height.max(coded_height);
+                }
+                held.width = held.width.max(x + width);
+                held.height = held.height.max(y + height);
             }
-            b"VP8 " | b"VP8L" => still = true,
+            b"VP8 " | b"VP8L" => {
+                still = true;
+                if let Some((width, height)) = webp_coded_size(bytes, offset, end) {
+                    held.width = held.width.max(width);
+                    held.height = held.height.max(height);
+                }
+            }
             _ => {}
         }
         offset = end + (size & 1);
@@ -1787,10 +1824,44 @@ fn webp_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
     Some(held)
 }
 
+/// The size a `VP8 ` or `VP8L` bitstream codes, from the first such chunk
+/// between `start` and `end`; the header a decoder reads before it
+/// allocates. `None` when there is no bitstream chunk or its header is cut
+/// short.
+fn webp_coded_size(bytes: &[u8], start: usize, end: usize) -> Option<(u32, u32)> {
+    let mut offset = start;
+    while end.saturating_sub(offset) >= 8 {
+        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().ok()?) as usize;
+        let payload = offset + 8;
+        let header = &bytes[payload..payload.saturating_add(size).min(end)];
+        match &bytes[offset..offset + 4] {
+            // A key frame's tag, the start code, then 14-bit sides.
+            b"VP8 " if header.len() >= 10 && header[3..6] == [0x9d, 0x01, 0x2a] => {
+                let width = u16::from_le_bytes([header[6], header[7]]) & 0x3fff;
+                let height = u16::from_le_bytes([header[8], header[9]]) & 0x3fff;
+                return Some((u32::from(width), u32::from(height)));
+            }
+            // The signature, then 14-bit sides minus one.
+            b"VP8L" if header.len() >= 5 && header[0] == 0x2f => {
+                let bits = u32::from_le_bytes(header[1..5].try_into().ok()?);
+                return Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1));
+            }
+            b"VP8 " | b"VP8L" => return None,
+            _ => {}
+        }
+        offset = payload.saturating_add(size).saturating_add(size & 1);
+    }
+    None
+}
+
 /// An APNG's frames: `acTL` declares the count and the plays, each frame
 /// has an `fcTL` with its delay, and `IHDR` is the canvas. A PNG without an
 /// `acTL` is one still frame, whatever `fcTL` chunks it carries, as decoders
 /// read it.
+///
+/// In an APNG the canvas is `IHDR`'s grown to cover every frame, as in a
+/// GIF: each `fcTL` states its own offset and size, and the frame's data is
+/// decoded at that size, however small a canvas `IHDR` claims.
 fn png_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
@@ -1807,6 +1878,7 @@ fn png_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
     };
     let mut declared = None;
     let mut controls = 0_u32;
+    let (mut reach_width, mut reach_height) = (0_u32, 0_u32);
     let mut offset = 8;
     while offset + 12 <= bytes.len() {
         let size = u32_at(offset)? as usize;
@@ -1826,6 +1898,10 @@ fn png_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
             }
             b"fcTL" if size >= 26 => {
                 controls = controls.saturating_add(1);
+                reach_width =
+                    reach_width.max(u32_at(payload + 12)?.saturating_add(u32_at(payload + 4)?));
+                reach_height =
+                    reach_height.max(u32_at(payload + 16)?.saturating_add(u32_at(payload + 8)?));
                 let numerator = u64::from(u16::from_be_bytes([
                     bytes[payload + 20],
                     bytes[payload + 21],
@@ -1845,7 +1921,11 @@ fn png_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
     match declared {
         // The larger of the declaration and the frames actually present: a
         // lying header is exactly what the scan is for.
-        Some(declared) => held.frames = declared.max(controls).max(1),
+        Some(declared) => {
+            held.frames = declared.max(controls).max(1);
+            held.width = held.width.max(reach_width);
+            held.height = held.height.max(reach_height);
+        }
         None => {
             held.duration_ms = 0;
             held.loop_count = None;
@@ -1855,9 +1935,14 @@ fn png_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
 }
 
 /// An AVIF sequence's frames: the samples of its picture track, timed by the
-/// track's `stts` in its `mdhd` timescale, on the canvas its `tkhd` states.
-/// An AVIF without a movie track is one still item. A sequence has no field
-/// for a play count that this reads, so `loop_count` is `None`.
+/// track's `stts` in its `mdhd` timescale. An AVIF without a movie track is
+/// one still item. A sequence has no field for a play count that this
+/// reads, so `loop_count` is `None`.
+///
+/// The canvas covers every visual track, the alpha track's too, as each
+/// track's `tkhd` and each of its sample entries state it: a decoder
+/// allocates the size the sample entry codes, however small a track header
+/// claims. The frame count is the largest any of those tracks holds.
 fn avif_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
     if !validate_signature(SourceFormat::Avif, bytes) {
         return None;
@@ -1875,17 +1960,19 @@ fn avif_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
     let u32_at = |at: usize| -> Option<u32> {
         Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
     };
+    let (mut frames, mut width, mut height) = (0_u32, 0_u32, 0_u32);
+    let mut duration_ms = None;
     let mut scan = moov.start;
     while let Some(trak) = box_range(bytes, scan, moov.end, b"trak") {
         scan = trak.end;
         let Some(mdia) = box_range(bytes, trak.start, trak.end, b"mdia") else {
             continue;
         };
-        let picture = box_range(bytes, mdia.start, mdia.end, b"hdlr").is_some_and(|hdlr| {
-            hdlr.end - hdlr.start >= 12
-                && matches!(&bytes[hdlr.start + 8..hdlr.start + 12], b"pict" | b"vide")
-        });
-        if !picture {
+        let handler = box_range(bytes, mdia.start, mdia.end, b"hdlr")
+            .filter(|hdlr| hdlr.end - hdlr.start >= 12)
+            .map(|hdlr| &bytes[hdlr.start + 8..hdlr.start + 12]);
+        let picture = matches!(handler, Some(b"pict" | b"vide"));
+        if !picture && handler != Some(b"auxv") {
             continue;
         }
         let tkhd = box_range(bytes, trak.start, trak.end, b"tkhd")?;
@@ -1894,17 +1981,25 @@ fn avif_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
         if tkhd.end - tkhd.start < 8 {
             return None;
         }
-        let width = u32_at(tkhd.end - 8)? >> 16;
-        let height = u32_at(tkhd.end - 4)? >> 16;
+        width = width.max(u32_at(tkhd.end - 8)? >> 16);
+        height = height.max(u32_at(tkhd.end - 4)? >> 16);
+        let minf = box_range(bytes, mdia.start, mdia.end, b"minf")?;
+        let stbl = box_range(bytes, minf.start, minf.end, b"stbl")?;
+        if let Some(stsd) = box_range(bytes, stbl.start, stbl.end, b"stsd") {
+            let (coded_width, coded_height) = sample_entries_size(bytes, stsd);
+            width = width.max(coded_width);
+            height = height.max(coded_height);
+        }
+        let stsz = box_range(bytes, stbl.start, stbl.end, b"stsz")?;
+        frames = frames.max(u32_at(stsz.start + 8)?);
+        if !picture || duration_ms.is_some() {
+            continue;
+        }
         let mdhd = box_range(bytes, mdia.start, mdia.end, b"mdhd")?;
         let timescale = match bytes.get(mdhd.start)? {
             0 => u32_at(mdhd.start + 12)?,
             _ => u32_at(mdhd.start + 20)?,
         };
-        let minf = box_range(bytes, mdia.start, mdia.end, b"minf")?;
-        let stbl = box_range(bytes, minf.start, minf.end, b"stbl")?;
-        let stsz = box_range(bytes, stbl.start, stbl.end, b"stsz")?;
-        let frames = u32_at(stsz.start + 8)?;
         let mut ticks = 0_u64;
         if let Some(stts) = box_range(bytes, stbl.start, stbl.end, b"stts") {
             let entries = u32_at(stts.start + 4)? as usize;
@@ -1913,23 +2008,53 @@ fn avif_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
                 if at + 8 > stts.end {
                     break;
                 }
-                ticks += u64::from(u32_at(at)?) * u64::from(u32_at(at + 4)?);
+                ticks = ticks.saturating_add(u64::from(u32_at(at)?) * u64::from(u32_at(at + 4)?));
                 at += 8;
             }
         }
-        return Some(ContainerAnimation {
-            frames: frames.max(1),
-            width,
-            height,
-            duration_ms: if timescale == 0 {
-                0
-            } else {
-                ticks * 1000 / u64::from(timescale)
-            },
-            loop_count: None,
+        duration_ms = Some(if timescale == 0 {
+            0
+        } else {
+            ticks.saturating_mul(1000) / u64::from(timescale)
         });
     }
-    Some(still)
+    let Some(duration_ms) = duration_ms else {
+        return Some(still);
+    };
+    Some(ContainerAnimation {
+        frames: frames.max(1),
+        width,
+        height,
+        duration_ms,
+        loop_count: None,
+    })
+}
+
+/// The largest size the sample entries of an `stsd` box code. A visual
+/// sample entry's width and height follow its box header and 24 bytes of
+/// fixed fields; an entry too short to hold them is skipped.
+fn sample_entries_size(bytes: &[u8], stsd: std::ops::Range<usize>) -> (u32, u32) {
+    let u16_at = |at: usize| u32::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]));
+    let (mut width, mut height) = (0, 0);
+    // The full box's version and flags, then the entry count.
+    let mut offset = stsd.start + 8;
+    while offset + 8 <= stsd.end {
+        let size = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        if size < 8 || offset + size > stsd.end {
+            break;
+        }
+        if size >= 36 {
+            width = width.max(u16_at(offset + 32));
+            height = height.max(u16_at(offset + 34));
+        }
+        offset += size;
+    }
+    (width, height)
 }
 
 pub async fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
@@ -3186,6 +3311,282 @@ pub(crate) mod tests {
         );
     }
 
+    /// An `ANMF` chunk placed at `(x, y)` with the given size, holding a
+    /// `VP8L` bitstream header that codes `coded`.
+    fn anmf_at(x: u32, y: u32, size: (u32, u32), coded: (u32, u32)) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for field in [x / 2, y / 2, size.0 - 1, size.1 - 1, 100] {
+            payload.extend_from_slice(&field.to_le_bytes()[..3]);
+        }
+        payload.push(0);
+        let bits = (coded.0 - 1) | ((coded.1 - 1) << 14);
+        let mut vp8l = vec![0x2f];
+        vp8l.extend_from_slice(&bits.to_le_bytes());
+        payload.extend(riff_chunk(b"VP8L", &vp8l));
+        riff_chunk(b"ANMF", &payload)
+    }
+
+    #[test]
+    fn a_webp_canvas_covers_every_frame_and_its_bitstream() {
+        // A 1x1 canvas.
+        let vp8x = riff_chunk(b"VP8X", &[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // A frame placed past the canvas grows it by its offset and size.
+        let held = scan_animation(
+            SourceFormat::Webp,
+            &webp_of(&[
+                vp8x.clone(),
+                anmf_at(0, 0, (1, 1), (1, 1)),
+                anmf_at(100, 50, (4000, 3000), (4000, 3000)),
+            ]),
+        )
+        .unwrap();
+        assert_eq!((held.frames, held.width, held.height), (2, 4100, 3050));
+        // A bitstream that codes more than its frame states is measured as
+        // the bitstream.
+        let held = scan_animation(
+            SourceFormat::Webp,
+            &webp_of(&[
+                vp8x,
+                anmf_at(0, 0, (1, 1), (1, 1)),
+                anmf_at(2, 0, (1, 1), (4000, 4000)),
+            ]),
+        )
+        .unwrap();
+        assert_eq!((held.width, held.height), (4002, 4000));
+        // A lossy key frame states its sides after the start code.
+        let mut vp8 = vec![0, 0, 0, 0x9d, 0x01, 0x2a];
+        vp8.extend_from_slice(&3000_u16.to_le_bytes());
+        vp8.extend_from_slice(&2000_u16.to_le_bytes());
+        let still =
+            scan_animation(SourceFormat::Webp, &webp_of(&[riff_chunk(b"VP8 ", &vp8)])).unwrap();
+        assert_eq!((still.frames, still.width, still.height), (1, 3000, 2000));
+    }
+
+    fn fctl_at(x: u32, y: u32, width: u32, height: u32) -> Vec<u8> {
+        let mut payload = 0_u32.to_be_bytes().to_vec();
+        for field in [width, height, x, y] {
+            payload.extend_from_slice(&field.to_be_bytes());
+        }
+        payload.extend_from_slice(&[0, 10, 0, 100, 0, 0]);
+        png_chunk(b"fcTL", &payload)
+    }
+
+    #[test]
+    fn an_apng_canvas_covers_every_frame() {
+        let mut ihdr = 1_u32.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&1_u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut actl = 2_u32.to_be_bytes().to_vec();
+        actl.extend_from_slice(&0_u32.to_be_bytes());
+        let png = |chunks: &[Vec<u8>]| {
+            let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+            bytes.extend(png_chunk(b"IHDR", &ihdr));
+            bytes.extend(chunks.concat());
+            bytes.extend(png_chunk(b"IEND", &[]));
+            bytes
+        };
+        let held = scan_animation(
+            SourceFormat::Png,
+            &png(&[
+                png_chunk(b"acTL", &actl),
+                fctl_at(0, 0, 1, 1),
+                fctl_at(10, 20, 4000, 3000),
+            ]),
+        )
+        .unwrap();
+        assert_eq!((held.frames, held.width, held.height), (2, 4010, 3020));
+        // A side that does not fit 32 bits is measured as the largest that
+        // does, which no cap admits.
+        let held = scan_animation(
+            SourceFormat::Png,
+            &png(&[png_chunk(b"acTL", &actl), fctl_at(u32::MAX, 0, 2, 1)]),
+        )
+        .unwrap();
+        assert_eq!(held.width, u32::MAX);
+        // A still's frame controls are not read, so they do not grow it.
+        let held = scan_animation(SourceFormat::Png, &png(&[fctl_at(0, 0, 4000, 4000)])).unwrap();
+        assert_eq!((held.frames, held.width, held.height), (1, 1, 1));
+    }
+
+    /// One track of [`avif_sequence`]: handler, declared sides, coded sides
+    /// and sample count.
+    type AvifTrack<'a> = (&'a [u8; 4], (u32, u32), (u16, u16), u32);
+
+    /// An AVIF sequence with one track per handler, each declaring `tkhd`
+    /// sides and holding one `av01` sample entry that codes `coded`, and
+    /// `samples` samples timed by `stts`.
+    fn avif_sequence(tracks: &[AvifTrack], stts: &[(u32, u32)]) -> Vec<u8> {
+        let traks: Vec<u8> = tracks
+            .iter()
+            .flat_map(|(handler, declared, coded, samples)| {
+                let mut tkhd = vec![0; 76];
+                tkhd.extend_from_slice(&(declared.0 << 16).to_be_bytes());
+                tkhd.extend_from_slice(&(declared.1 << 16).to_be_bytes());
+                let mut mdhd = vec![0; 12];
+                mdhd.extend_from_slice(&1000_u32.to_be_bytes());
+                mdhd.extend_from_slice(&[0; 8]);
+                let mut hdlr = vec![0; 8];
+                hdlr.extend_from_slice(*handler);
+                hdlr.extend_from_slice(&[0; 12]);
+                let mut entry = vec![0; 24];
+                entry.extend_from_slice(&coded.0.to_be_bytes());
+                entry.extend_from_slice(&coded.1.to_be_bytes());
+                entry.extend_from_slice(&[0; 50]);
+                let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
+                stsd.extend(iso_box(b"av01", &entry));
+                let mut table = vec![0, 0, 0, 0];
+                table.extend_from_slice(&(stts.len() as u32).to_be_bytes());
+                for (count, delta) in stts {
+                    table.extend_from_slice(&count.to_be_bytes());
+                    table.extend_from_slice(&delta.to_be_bytes());
+                }
+                let mut stsz = vec![0; 8];
+                stsz.extend_from_slice(&samples.to_be_bytes());
+                let stbl = iso_box(
+                    b"stbl",
+                    &[
+                        iso_box(b"stsd", &stsd),
+                        iso_box(b"stts", &table),
+                        iso_box(b"stsz", &stsz),
+                    ]
+                    .concat(),
+                );
+                let mdia = iso_box(
+                    b"mdia",
+                    &[
+                        iso_box(b"mdhd", &mdhd),
+                        iso_box(b"hdlr", &hdlr),
+                        iso_box(b"minf", &stbl),
+                    ]
+                    .concat(),
+                );
+                iso_box(b"trak", &[iso_box(b"tkhd", &tkhd), mdia].concat())
+            })
+            .collect();
+        let mut bytes = iso_box(b"ftyp", b"avis\0\0\0\0avismif1");
+        bytes.extend(iso_box(b"moov", &traks));
+        bytes
+    }
+
+    #[test]
+    fn an_avif_canvas_covers_every_sample_entry_and_visual_track() {
+        // A sample entry that codes more than its track header states is
+        // measured as the sample entry.
+        let held = scan_animation(
+            SourceFormat::Avif,
+            &avif_sequence(&[(b"pict", (1, 1), (4000, 3000), 2)], &[(2, 100)]),
+        )
+        .unwrap();
+        assert_eq!(
+            held,
+            ContainerAnimation {
+                frames: 2,
+                width: 4000,
+                height: 3000,
+                duration_ms: 200,
+                loop_count: None,
+            }
+        );
+        // An alpha track is decoded too, so its size and samples count.
+        let held = scan_animation(
+            SourceFormat::Avif,
+            &avif_sequence(
+                &[
+                    (b"pict", (8, 8), (8, 8), 2),
+                    (b"auxv", (5000, 10), (10, 5000), 400),
+                ],
+                &[(2, 100)],
+            ),
+        )
+        .unwrap();
+        assert_eq!((held.frames, held.width, held.height), (400, 5000, 5000));
+        assert_eq!(held.duration_ms, 200);
+        // Timing large enough to overflow is held at the largest duration.
+        let held = scan_animation(
+            SourceFormat::Avif,
+            &avif_sequence(
+                &[(b"pict", (8, 8), (8, 8), 2)],
+                &[(u32::MAX, u32::MAX), (u32::MAX, u32::MAX)],
+            ),
+        )
+        .unwrap();
+        assert_eq!(held.duration_ms, u64::MAX / 1000);
+    }
+
+    /// The container scans read untrusted bytes, so each is run over every
+    /// truncation of a well-formed file and over seeded random corruptions
+    /// of it: none may panic, and whatever it answers holds a frame.
+    #[test]
+    fn container_scans_survive_truncated_and_corrupted_files() {
+        let vp8x = riff_chunk(b"VP8X", &[0x02, 0, 0, 0, 0x7f, 0x02, 0, 0xdf, 0x01, 0]);
+        let anim = riff_chunk(b"ANIM", &[0, 0, 0, 0, 5, 0]);
+        let mut actl = 2_u32.to_be_bytes().to_vec();
+        actl.extend_from_slice(&0_u32.to_be_bytes());
+        let mut ihdr = 32_u32.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&16_u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut apng = b"\x89PNG\r\n\x1a\n".to_vec();
+        for chunk in [
+            png_chunk(b"IHDR", &ihdr),
+            png_chunk(b"acTL", &actl),
+            fctl_at(0, 0, 32, 16),
+            fctl_at(4, 4, 8, 8),
+            png_chunk(b"IEND", &[]),
+        ] {
+            apng.extend(chunk);
+        }
+        let samples = [
+            (SourceFormat::Gif, gif_with(Some(0), &[10, 20, 30])),
+            (
+                SourceFormat::Webp,
+                webp_of(&[
+                    vp8x,
+                    anim,
+                    anmf_at(0, 0, (640, 480), (640, 480)),
+                    anmf_at(2, 2, (8, 8), (8, 8)),
+                ]),
+            ),
+            (SourceFormat::Png, apng),
+            (
+                SourceFormat::Avif,
+                avif_sequence(
+                    &[(b"pict", (8, 8), (8, 8), 2), (b"auxv", (8, 8), (8, 8), 2)],
+                    &[(2, 100)],
+                ),
+            ),
+        ];
+        // xorshift64: a fixed seed keeps a failure reproducible.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let check = |format: SourceFormat, bytes: &[u8]| {
+            if let Some(held) = scan_animation(format, bytes) {
+                assert!(held.frames >= 1, "{format:?} answered no frames");
+            }
+        };
+        for (format, bytes) in samples {
+            for length in 0..=bytes.len() {
+                check(format, &bytes[..length]);
+            }
+            for _ in 0..20_000 {
+                let mut corrupted = bytes.clone();
+                for _ in 0..=next() % 8 {
+                    let at = (next() as usize) % corrupted.len();
+                    corrupted[at] = match next() % 3 {
+                        0 => 0,
+                        1 => 0xff,
+                        _ => next() as u8,
+                    };
+                }
+                check(format, &corrupted);
+            }
+        }
+    }
+
     /// Every cap is checked from the container, before a pixel is decoded,
     /// and a still is refused the same way.
     #[test]
@@ -3228,6 +3629,24 @@ pub(crate) mod tests {
             }
             other => panic!("expected a pixel budget refusal, got {other:?}"),
         }
+        // A frame larger than the screen the header claims is measured as
+        // the frame: a 1x1 screen does not shrink the budget.
+        let mut shrunk = gif_with(Some(0), &[10, 10, 10]);
+        shrunk[6..10].copy_from_slice(&[1, 0, 1, 0]);
+        let held = scan_animation(SourceFormat::Gif, &shrunk).unwrap();
+        assert_eq!((held.width, held.height), (4, 2));
+        match tight.declared_animation(SourceFormat::Gif, &shrunk) {
+            Err(MediaError::AnimationLimit(message)) => {
+                assert!(message.contains("24 pixels"), "{message}")
+            }
+            other => panic!("expected a pixel budget refusal, got {other:?}"),
+        }
+        // A frame placed past the screen's edge grows the canvas too.
+        let mut offset = gif_with(Some(0), &[10]);
+        let descriptor = offset.iter().position(|byte| *byte == 0x2c).unwrap();
+        offset[descriptor + 1..descriptor + 5].copy_from_slice(&[6, 0, 3, 0]);
+        let held = scan_animation(SourceFormat::Gif, &offset).unwrap();
+        assert_eq!((held.width, held.height), (10, 5));
     }
 
     /// An animation with a fixed play count is written only in formats that

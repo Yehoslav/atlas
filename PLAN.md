@@ -336,7 +336,11 @@ carrying the frames — and the rows gain `frame_count` and `duration_ms`.
 - **Bounds.** Frame counts and canvases are read from the containers — GIF
   image descriptors, WebP `ANMF` chunks, APNG `acTL`, AVIF sample tables —
   before anything decodes, and ImageMagick's coalesced report is the second
-  check. Caps: 300 frames, a 24-megapixel decoded budget across all frames
+  check. The canvas is grown to cover every frame the container states: GIF
+  image descriptors, WebP `ANMF` rectangles and their bitstream headers,
+  APNG `fcTL` rectangles, and the `tkhd` and sample entries of every AVIF
+  visual track, alpha included, so a small declared canvas carrying large
+  frames is measured as the frames. Caps: 300 frames, a 24-megapixel decoded budget across all frames
   (the image pixel and dimension caps still apply per frame), and 120 seconds
   per animation, all configurable. The budget is sized to the ImageMagick
   resource limits, which stay as they are: coalescing holds two copies of

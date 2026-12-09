@@ -78,8 +78,9 @@ can be stored whole and served untouched instead of being re-encoded.
   it; `GET /api/v1/formats` lists the ones on offer, and any other is a `415`.
   `image/jxl` and `image/heic` are never accepted here. The bytes must hold
   at least two frames: a still is `422 not_animated`. The frame count, the
-  canvas and a decoded-pixel budget across every frame are checked from the
-  container before anything decodes, and past a cap the answer is
+  canvas (grown to cover every frame the container places on it) and a
+  decoded-pixel budget across every frame are checked from the container
+  before anything decodes, and past a cap the answer is
   `422 animation_limit_exceeded`, naming which cap (see
   [Configuration](configuration.md)). Each width gets animated WebP and AVIF
   renditions and a still poster of the first frame, in JPEG when it is opaque
