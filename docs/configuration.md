@@ -113,6 +113,9 @@ max_image_dimension = 12000
 magick_bin = "magick"
 magick_timeout_secs = 45
 image_processing_timeout_secs = 120
+max_animation_frames = 300
+max_animation_pixels = 24000000
+animation_processing_timeout_secs = 120
 conversion_concurrency = 1
 
 trash_retention_days = 30
@@ -144,8 +147,17 @@ Environment variables override the file, which is useful for per-host values:
 | `ATLAS_MAGICK_BIN` | `magick` | ImageMagick executable |
 | `ATLAS_MAGICK_TIMEOUT_SECS` | 45 | Per ImageMagick invocation limit |
 | `ATLAS_IMAGE_PROCESSING_TIMEOUT_SECS` | 120 | Total processing limit per image |
+| `ATLAS_MAX_ANIMATION_FRAMES` | 300 | Most frames an animation may hold; `0` is refused |
+| `ATLAS_MAX_ANIMATION_PIXELS` | 24,000,000 | Decoded pixels across all of an animation's frames; `0` is refused |
+| `ATLAS_ANIMATION_PROCESSING_TIMEOUT_SECS` | 120 | Total processing limit per animation |
 | `ATLAS_CONVERSION_CONCURRENCY` | `1` | Concurrent image conversions (1–8) |
 | `ATLAS_TRASH_RETENTION_DAYS` | 30 | Days a trashed asset and a finished re-render job are kept before purge |
+
+An animation is also held to `ATLAS_MAX_IMAGE_PIXELS` and
+`ATLAS_MAX_IMAGE_DIMENSION` frame by frame, and to the image byte limit. The
+pixel budget is sized to ImageMagick's resource limits, which coalescing
+fills twice over: raising it past about 25 megapixels makes large animations
+fail inside ImageMagick instead of being refused up front.
 
 Uploads are streamed to staging files; at most two uploads and the configured
 number of conversions run concurrently. ImageMagick receives explicit

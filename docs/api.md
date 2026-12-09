@@ -57,8 +57,9 @@ can be stored whole and served untouched instead of being re-encoded.
   APNG, animated AVIF and HEIC sequences are refused with
   `422 multi_frame_unsupported` instead of being silently flattened to their
   first frame, and the refusal names the evidence (`ANMF` chunk, `acTL` frame
-  count, movie-track sample count, sequence brand). GIF is not an accepted
-  format at all. An asset whose original is animated and which was stored
+  count, movie-track sample count, sequence brand) and points to
+  `/api/v1/animations`. GIF is accepted by `animations` alone, and is a `415`
+  here and in `documents`. An asset whose original is animated and which was stored
   before this rule fails re-encode with the same code rather than quietly
   regenerating flattened renditions.
 - `POST /api/v1/documents` — the same upload for `documents`. `Content-Type` may
@@ -71,6 +72,22 @@ can be stored whole and served untouched instead of being re-encoded.
   `avis` or `heic` brands; Matroska is refused because its `DocType` is not
   `webm`. Video is served inline with byte ranges, because `<video>` seeking
   needs them.
+- `POST /api/v1/animations` — the same upload for `animations`. `Content-Type`
+  may be `image/gif`, `image/webp` or `image/avif`, and `image/png` for APNG,
+  each only when the startup probe proved this ImageMagick build round-trips
+  it; `GET /api/v1/formats` lists the ones on offer, and any other is a `415`.
+  `image/jxl` and `image/heic` are never accepted here. The bytes must hold
+  at least two frames: a still is `422 not_animated`. The frame count, the
+  canvas and a decoded-pixel budget across every frame are checked from the
+  container before anything decodes, and past a cap the answer is
+  `422 animation_limit_exceeded`, naming which cap (see
+  [Configuration](configuration.md)). Each width gets animated WebP and AVIF
+  renditions and a still poster of the first frame, in JPEG when it is opaque
+  and PNG when it is not. An animation that plays a fixed number of times is
+  written only in formats that keep the number, which today means WebP. The
+  answer carries an `animation` object with `frame_count`, `duration_ms` and
+  `posters`, listed like `renditions`. `?async=true` is a
+  `400 async_not_supported`.
 - `GET /api/v1/{kind}` — authenticated listing of that collection, paged with
   `limit` (default 50, max 200) and `offset`, and returning `total`. Also
   accepts `state=active|deleted|purged|all` (default `active`), a `q` substring
@@ -91,7 +108,8 @@ can be stored whole and served untouched instead of being re-encoded.
   /api/v1/formats` says which types are on offer.
 - `GET /api/v1/{kind}/{id}` — authenticated metadata lookup, including the
   asset's `kind`, `state` (`active`, `deleted`, or `purged`), `pinned` flag,
-  and the rendition `generation` its URLs name.
+  and the rendition `generation` its URLs name. An animation also carries its
+  `animation` object: `frame_count`, `duration_ms` and the `posters`.
 - `POST /api/v1/{kind}/actions` — authenticated bulk action for ids the caller
   already has, such as `pin`, `unpin`, `delete`, or `restore`. Body
   `{"action": "pin", "ids": ["…"]}`, max 500 ids. Validation is all-or-nothing:
@@ -127,6 +145,8 @@ can be stored whole and served untouched instead of being re-encoded.
   which is more than one for a format with alternative names. A consumer
   offering a filter should offer one option per format, from `formats`; a
   consumer validating a type somebody else declared should read `media_types`.
+  The `animations` entry reports what the startup probe proved, so it can
+  differ between two builds of ImageMagick.
 - `GET /api/v1/settings` — authenticated live settings: the values currently
   in force, the fields the API owns in the managed file, and the fields the
   environment overrides.
@@ -249,6 +269,11 @@ can be stored whole and served untouched instead of being re-encoded.
   and the response carries no `Vary: Accept`, because the URL already says
   which representation it is. An unknown format name is a `400
   invalid_format`; a format the asset does not have at that width is a `404`.
+  For an animation the URL serves its animated renditions; see
+  [Animations and their poster](#animations-and-their-poster).
+- `GET /media/{id}/poster/w{width}` — an animation's poster, resolved like a
+  rendition URL (`g`, `format`, the same cache rules) among the poster's own
+  files. Any other asset is a `404 poster_not_found`.
 
   Public file responses support `ETag`, conditional requests, and a single
   byte range. A request naming multiple ranges is ignored as a whole and gets
@@ -269,6 +294,9 @@ can be stored whole and served untouched instead of being re-encoded.
   an unknown asset (`404`), a non-image, or a width Atlas does not have. Its
   URLs name the current generation, which the response also reports as
   `generation`.
+- `GET /api/v1/animations/{id}/srcset` — the same for an animation, over its
+  animated renditions, with a `poster` object holding the poster's `src`,
+  `srcset` and `entries`, for a reader who asked for less motion.
 - `POST /api/v1/images/{id}/renditions` — authenticated generation of the
   renditions an asset is missing. The widths and formats an asset has are fixed
   when it is uploaded, so a deployment that configures the wrong widths or a
@@ -291,6 +319,10 @@ can be stored whole and served untouched instead of being re-encoded.
   consumer that stores a srcset learns the new URLs in the same call. This is
   the way out of an encoding that turned out to be bad. A trashed image is a
   `409`, and an unknown option in the body is a `400`.
+- `POST /api/v1/animations/{id}/renditions` — the same two operations for an
+  animation; a missing poster width is repaired with the rendition width, and
+  a re-encode writes the poster again in the new generation too. The bulk
+  `re-render` below stays images-only.
 - `POST /api/v1/images/re-render` — authenticated re-encode of selected images
   or a page of every live image. For a retry-safe targeted batch, send
   `{"ids":[{"id":"…","expect_generation":2}]}` (max 100 unique IDs).
@@ -407,6 +439,24 @@ given, and answers `406 not_acceptable`. A WebP-only instance therefore serves
 WebP to `Accept: */*`, but refuses `Accept: image/avif` and
 `Accept: image/webp;q=0`. Renderings stored before a configuration change are
 still served when they are all the asset has at that width.
+
+### Animations and their poster
+
+An animation's `/media/{id}/w{width}` negotiates among its animated renditions
+— WebP and AVIF — by the same rules. A client whose `Accept` names neither gets the
+poster at that width instead of a `406`, with
+`Vary: Accept`: an old browser or a crawler still gets a picture, and a page
+never breaks on a client Atlas cannot classify. A named format is never
+answered with the poster: `?format=jpeg` on an animation URL is a `404`,
+because the poster is a separate object, not another representation of the
+animation. It has its own URL:
+
+```html
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="/media/4f2k9xq7m1b8w3z0pd/poster/w640?g=1">
+  <img src="/media/4f2k9xq7m1b8w3z0pd/w640?g=1" alt="…">
+</picture>
+```
 
 ### Asking for a format by name
 
