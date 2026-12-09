@@ -812,14 +812,24 @@ async fn create_asset(
         ));
     }
 
-    // Multi-frame input is refused on the bytes, before anything decodes
-    // them: the scan reads frame counts out of the container, so a
-    // thousand-frame animation is told no without spending any of the
-    // conversion budget. ImageMagick's per-frame report answers the same
-    // question again inside `inspect`. Only image formats are scanned: a
-    // large video must never be read into memory for a check that cannot
-    // apply to it.
-    if source_format.is_image() {
+    // An animation is checked on the bytes the same way, in the other
+    // direction: the container must declare more than one frame, and its
+    // frame count and canvas must fit the animation caps, before anything
+    // decodes it. `inspect_animation` asks ImageMagick again.
+    if kind == Kind::Animation {
+        let stored = fs::read(&upload_path).await.map_err(ApiError::internal)?;
+        state
+            .image_processor()
+            .declared_animation(source_format, &stored)
+            .map_err(map_media_error)?;
+    } else if source_format.is_image() {
+        // Multi-frame input is refused on the bytes, before anything decodes
+        // them: the scan reads frame counts out of the container, so a
+        // thousand-frame animation is told no without spending any of the
+        // conversion budget. ImageMagick's per-frame report answers the same
+        // question again inside `inspect`. Only image formats are scanned: a
+        // large video must never be read into memory for a check that cannot
+        // apply to it.
         let stored = fs::read(&upload_path).await.map_err(ApiError::internal)?;
         if let Some(evidence) = detect_multiframe(source_format, &stored) {
             return Err(ApiError::multi_frame(format!(
