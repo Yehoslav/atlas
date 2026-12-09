@@ -395,6 +395,9 @@ mod tests {
             magick_bin: "magick".to_owned(),
             magick_timeout: Duration::from_secs(45),
             image_processing_timeout: Duration::from_secs(120),
+            max_animation_frames: 300,
+            max_animation_pixels: 24_000_000,
+            animation_processing_timeout: Duration::from_secs(120),
             conversion_concurrency: 1,
             trash_retention_days: 30,
         }

@@ -42,6 +42,9 @@ pub(crate) struct SettingsValues {
     rendition_formats: Vec<&'static str>,
     magick_timeout_secs: u64,
     image_processing_timeout_secs: u64,
+    max_animation_frames: u32,
+    max_animation_pixels: u64,
+    animation_processing_timeout_secs: u64,
     conversion_concurrency: usize,
     trash_retention_days: u32,
 }
@@ -65,6 +68,9 @@ impl SettingsValues {
                 .collect(),
             magick_timeout_secs: config.magick_timeout.as_secs(),
             image_processing_timeout_secs: config.image_processing_timeout.as_secs(),
+            max_animation_frames: config.max_animation_frames,
+            max_animation_pixels: config.max_animation_pixels,
+            animation_processing_timeout_secs: config.animation_processing_timeout.as_secs(),
             conversion_concurrency: config.conversion_concurrency,
             trash_retention_days: config.trash_retention_days,
         }
@@ -377,6 +383,9 @@ mod tests {
             magick_bin: "magick".to_owned(),
             magick_timeout: Duration::from_secs(45),
             image_processing_timeout: Duration::from_secs(120),
+            max_animation_frames: 300,
+            max_animation_pixels: 24_000_000,
+            animation_processing_timeout: Duration::from_secs(120),
             conversion_concurrency: 1,
             trash_retention_days: 30,
         }
