@@ -2701,17 +2701,54 @@ pub(super) async fn refresh_renditions(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<RenditionRefreshResponse>, ApiError> {
-    authorize(&state, &headers).await?;
-    let request: RenditionsRequest = optional_json(&body)?;
-    let id = parse_id(&id)?;
+    refresh_kind(state, &headers, &id, &body, Kind::Image).await
+}
+
+/// Generate the renditions and poster widths an animation is missing, or
+/// re-encode them all as a new generation.
+///
+/// The same operation as an image's: existing representations never change
+/// their bytes, and a re-encode keeps the previous generation's files and
+/// rows for the URLs that name it.
+#[utoipa::path(
+    post,
+    path = "/api/v1/animations/{id}/renditions",
+    params(("id" = String, Path)),
+    request_body = RenditionsRequest,
+    responses((status = 200, description = "The renditions as they are now.", body = RenditionRefreshResponse),
+        (status = 400, description = "Invalid body.", body = ErrorResponse),
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
+        (status = 404, description = "No such animation.", body = ErrorResponse),
+        (status = 409, description = "The asset changed or is retired.", body = ErrorResponse),
+        (status = 507, description = "The data volume is below the free-space floor.", body = ErrorResponse))
+)]
+pub(super) async fn refresh_animation_renditions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<RenditionRefreshResponse>, ApiError> {
+    refresh_kind(state, &headers, &id, &body, Kind::Animation).await
+}
+
+async fn refresh_kind(
+    state: AppState,
+    headers: &HeaderMap,
+    id: &str,
+    body: &[u8],
+    kind: Kind,
+) -> Result<Json<RenditionRefreshResponse>, ApiError> {
+    authorize(&state, headers).await?;
+    let request: RenditionsRequest = optional_json(body)?;
+    let id = parse_id(id)?;
     // Reject an unknown id before waiting behind another conversion.
-    load_asset(&state, &id, Some(Kind::Image)).await?;
+    load_asset(&state, &id, Some(kind)).await?;
     // A re-render writes new rendition files, so it sits behind the same floor
     // as an upload. Checked once before the conversion starts; a disk that
     // fills mid-run still produces a clean error per file.
     ensure_free_space(&state)?;
     if request.re_encode {
-        return re_encode(&state, &id).await.map(Json);
+        return re_encode(&state, &id, kind).await.map(Json);
     }
     // Serialize work on this asset: the output paths are named after actual
     // widths, and two requests must not share a staging directory or promote
@@ -2726,7 +2763,7 @@ pub(super) async fn refresh_renditions(
 
     // Reload after waiting for the conversion slot: another re-render may
     // have added the profiles while this request was queued.
-    let asset = load_asset(&state, &id, Some(Kind::Image)).await?;
+    let asset = load_asset(&state, &id, Some(kind)).await?;
     if asset.asset.state() != AssetState::Active {
         // The bytes of a retired asset are in the trash, and a rendition is
         // something an asset has while it is alive.
@@ -2746,10 +2783,7 @@ pub(super) async fn refresh_renditions(
     // it is private temporary data, so clear it before beginning this run.
     let staging = fresh_staging_dir(&state, &id).await?;
 
-    let dimensions = match state
-        .image_processor()
-        .inspect(&original, source_format, &staging)
-        .await
+    let dimensions = match inspect_original(&state, kind, &original, source_format, &staging).await
     {
         Ok(dimensions) => dimensions,
         Err(error) => {
@@ -2764,16 +2798,18 @@ pub(super) async fn refresh_renditions(
     // representations reuse their existing files; only a representation that
     // is genuinely absent goes through ImageMagick.
     let wanted = implied_widths(&state.config().variant_widths, dimensions.width);
-    let generation_formats =
-        RenditionFormat::generation_order(&state.config().rendition_formats, dimensions.opaque);
-    if generation_formats.is_empty() {
-        let _ = fs::remove_dir_all(&staging).await;
-        return Err(map_media_error(MediaError::Invalid(
-            "The image has transparency, and the configured rendition formats cannot \
-             store it. Configure png, webp, avif or jxl."
-                .to_owned(),
-        )));
-    }
+    // An animation's formats include its poster's, so a poster width it is
+    // missing is repaired like a rendition width.
+    let generation_formats = match state
+        .image_processor()
+        .output_formats(&state.config().rendition_formats, &dimensions)
+    {
+        Ok(formats) => formats,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging).await;
+            return Err(map_media_error(error));
+        }
+    };
     let present: HashSet<(u32, RenditionFormat)> = asset
         .renditions
         .iter()
@@ -2814,7 +2850,7 @@ pub(super) async fn refresh_renditions(
             Vec::new()
         } else {
             match tokio::time::timeout(
-                state.config().image_processing_timeout,
+                processing_timeout(&state, kind),
                 state.image_processor().generate(
                     &original,
                     source_format,
@@ -2833,9 +2869,7 @@ pub(super) async fn refresh_renditions(
                 }
                 Err(_) => {
                     let _ = fs::remove_dir_all(&staging).await;
-                    return Err(ApiError::invalid(
-                        "Image processing exceeded its time limit.",
-                    ));
+                    return Err(processing_timed_out(kind));
                 }
             }
         };
@@ -2927,7 +2961,7 @@ pub(super) async fn refresh_renditions(
     // but there is no reason to leave it behind in the meantime.
     let _ = fs::remove_dir_all(&staging).await;
 
-    let asset = load_asset(&state, &id, Some(Kind::Image)).await?;
+    let asset = load_asset(&state, &id, Some(kind)).await?;
     Ok(Json(refresh_response(&state, &asset, added)))
 }
 
@@ -3008,8 +3042,12 @@ async fn name_for_generation(
 /// original today. Bounded by the conversion slot like every other
 /// conversion, and staged then promoted, so a failure leaves the current
 /// generation exactly as it was.
-async fn re_encode(state: &AppState, id: &AssetId) -> Result<RenditionRefreshResponse, ApiError> {
-    match re_encode_conditionally(state, id, None).await? {
+async fn re_encode(
+    state: &AppState,
+    id: &AssetId,
+    kind: Kind,
+) -> Result<RenditionRefreshResponse, ApiError> {
+    match re_encode_conditionally(state, id, None, kind).await? {
         ReEncodeOutcome::ReEncoded(response) => Ok(response),
         ReEncodeOutcome::Skipped(_) => unreachable!("an unconditional re-encode cannot skip"),
     }
@@ -3024,6 +3062,7 @@ async fn re_encode_conditionally(
     state: &AppState,
     id: &AssetId,
     expect_generation: Option<u32>,
+    kind: Kind,
 ) -> Result<ReEncodeOutcome, ApiError> {
     // The asset guard is held from this load through the promotion below, so
     // nothing about this asset can interleave: the generation read here
@@ -3034,7 +3073,7 @@ async fn re_encode_conditionally(
     // one long conversion at the default concurrency of one would stall an
     // entire retry batch of already-done assets behind it.
     let _asset_guard = state.lock_asset_conversion(id).await;
-    let asset = load_asset(state, id, Some(Kind::Image)).await?;
+    let asset = load_asset(state, id, Some(kind)).await?;
     if asset.asset.state() != AssetState::Active {
         return Err(ApiError::conflict(
             "asset_retired",
@@ -3060,7 +3099,7 @@ async fn re_encode_conditionally(
     let _ = fs::remove_dir_all(&staging).await;
     let added = result?;
 
-    let asset = load_asset(state, id, Some(Kind::Image)).await?;
+    let asset = load_asset(state, id, Some(kind)).await?;
     Ok(ReEncodeOutcome::ReEncoded(refresh_response(
         state, &asset, added,
     )))
@@ -3498,7 +3537,7 @@ async fn process_re_render_items(
     let concurrency = state.config().conversion_concurrency;
     let mut outcomes = futures_util::stream::iter(items)
         .map(|(id, expect_generation)| async move {
-            let result = re_encode_conditionally(state, &id, expect_generation).await;
+            let result = re_encode_conditionally(state, &id, expect_generation, Kind::Image).await;
             (id, result)
         })
         .buffer_unordered(concurrency)
@@ -3751,7 +3790,8 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                 if restore_replaced(&state, epoch) {
                     return JobItemDone::Cancelled;
                 }
-                let outcome = re_encode_conditionally(&state, &id, expect_generation).await;
+                let outcome =
+                    re_encode_conditionally(&state, &id, expect_generation, Kind::Image).await;
                 if restore_replaced(&state, epoch) {
                     return JobItemDone::Cancelled;
                 }
@@ -8477,6 +8517,7 @@ mod tests {
             "/api/v1/assets/by-hash",
             "/api/v1/assets/state",
             "/api/v1/animations",
+            "/api/v1/animations/{id}/renditions",
             "/api/v1/animations/{id}/srcset",
             "/api/v1/backups",
             "/api/v1/backups/restore",
@@ -12931,6 +12972,16 @@ mod tests {
         );
     }
 
+    fn animation_renditions_request(id: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/animations/{id}/renditions"))
+            .header("authorization", "Bearer prototype-test-token")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+
     /// An animation's srcset has the images contract, over its animated
     /// renditions alone, and describes its poster beside it.
     #[tokio::test]
@@ -12999,5 +13050,126 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(srcset.get("poster").is_none(), "{srcset}");
+    }
+
+    /// A re-encode writes every animated rendition and poster width again as
+    /// the next generation from the original. The URLs that name the old
+    /// generation keep their bytes, and the new ones are still animations.
+    #[tokio::test]
+    async fn an_animation_re_encode_keeps_every_handed_out_url_byte_stable() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = test_config(directory.path().join("atlas"));
+        config.variant_widths = vec![32];
+        let router = app(AppState::new(config).await.unwrap());
+        let gif = write_animation(
+            &directory.path().join("stable.gif"),
+            "GIF",
+            &["red", "lime", "blue"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", gif)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["id"].as_str().unwrap().to_owned();
+        let before_animation = fetch(&router, &format!("/media/{id}/w32?g=1&format=webp")).await;
+        let before_poster = fetch(&router, &format!("/media/{id}/poster/w32?g=1")).await;
+        assert_eq!(before_animation.0, StatusCode::OK);
+        assert_eq!(before_poster.0, StatusCode::OK);
+
+        // The images route does not re-encode an animation.
+        let (status, _) = send(&router, re_encode_request(&id)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, refreshed) = send(
+            &router,
+            animation_renditions_request(&id, r#"{"re_encode": true}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{refreshed}");
+        assert_eq!(refreshed["generation"], 2);
+        assert_eq!(
+            refreshed["srcset"]["poster"]["srcset"],
+            format!("/media/{id}/poster/w32?g=2 32w")
+        );
+
+        for (url, before) in [
+            (
+                format!("/media/{id}/w32?g=1&format=webp"),
+                &before_animation,
+            ),
+            (format!("/media/{id}/poster/w32?g=1"), &before_poster),
+        ] {
+            let (status, headers, bytes) = fetch(&router, &url).await;
+            assert_eq!(status, StatusCode::OK, "{url}");
+            assert_eq!(bytes, before.2, "{url} changed its bytes");
+            assert_eq!(
+                headers["cache-control"],
+                "public, max-age=31536000, immutable"
+            );
+        }
+        let (status, _, bytes) = fetch(&router, &format!("/media/{id}/w32?g=2&format=webp")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(held(SourceFormat::Webp, &bytes).frames, 3);
+        let (status, headers, _) = fetch(&router, &format!("/media/{id}/poster/w32?g=2")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/jpeg");
+    }
+
+    /// A width the configuration gained is added to an animation, poster
+    /// included, by the same repair that adds one to an image.
+    #[tokio::test]
+    async fn a_missing_animation_width_is_repaired_with_its_poster() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("atlas");
+        let mut config = test_config(data_dir.clone());
+        config.variant_widths = vec![32];
+        let router = app(AppState::new(config).await.unwrap());
+        let gif = write_animation(
+            &directory.path().join("repair.gif"),
+            "GIF",
+            &["red", "blue"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", gif)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["id"].as_str().unwrap().to_owned();
+        drop(router);
+
+        let mut config = test_config(data_dir);
+        config.variant_widths = vec![32, 48];
+        let router = app(AppState::new(config).await.unwrap());
+        let (status, refreshed) = send(&router, animation_renditions_request(&id, "")).await;
+        assert_eq!(status, StatusCode::OK, "{refreshed}");
+        assert_eq!(refreshed["generation"], 1);
+        assert_eq!(refreshed["added"], json!([48]));
+
+        let (status, read) = send(&router, authorized("GET", &asset_uri("animations", &id))).await;
+        assert_eq!(status, StatusCode::OK);
+        let widths = |list: &serde_json::Value| -> Vec<u64> {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["max_width"].as_u64().unwrap())
+                .collect()
+        };
+        assert_eq!(widths(&read["renditions"]), vec![32, 48], "{read}");
+        assert_eq!(
+            widths(&read["animation"]["posters"]),
+            vec![32, 48],
+            "{read}"
+        );
+        let (status, _, bytes) = fetch(&router, &format!("/media/{id}/w48?g=1&format=webp")).await;
+        assert_eq!(status, StatusCode::OK);
+        let held = held(SourceFormat::Webp, &bytes);
+        assert_eq!((held.frames, held.width), (2, 48));
+        let (status, headers, _) = fetch(&router, &format!("/media/{id}/poster/w48?g=1")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/jpeg");
+
+        // Asked again, there is nothing left to add.
+        let (status, again) = send(&router, animation_renditions_request(&id, "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(again["added"], json!([]));
     }
 }
