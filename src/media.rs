@@ -25,6 +25,14 @@ pub enum MediaError {
     /// to its first frame while the upload was confirmed with a `201`.
     /// Refusing says so instead.
     MultiFrame(String),
+    /// Uploaded as an animation, but the file holds a single frame. The
+    /// mirror image of [`MediaError::MultiFrame`]: the bytes decide the
+    /// classification in both directions.
+    NotAnimated(String),
+    /// An animation past one of its own caps: frames, decoded pixels, or
+    /// the size of a frame. Says which, because the caps are configurable
+    /// and the operator needs to know which one to raise.
+    AnimationLimit(String),
     LimitExceeded,
     TimedOut,
     ProcessUnavailable(std::io::Error),
@@ -36,7 +44,9 @@ impl fmt::Display for MediaError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(message) => formatter.write_str(message),
-            Self::MultiFrame(detail) => formatter.write_str(detail),
+            Self::MultiFrame(detail) | Self::NotAnimated(detail) | Self::AnimationLimit(detail) => {
+                formatter.write_str(detail)
+            }
             Self::LimitExceeded => formatter.write_str("image dimensions exceed configured limits"),
             Self::TimedOut => formatter.write_str("ImageMagick exceeded the configured time limit"),
             Self::ProcessUnavailable(error) | Self::Io(error) => error.fmt(formatter),
@@ -60,6 +70,7 @@ pub struct ImageProcessor {
     max_pixels: u64,
     max_dimension: u32,
     timeout: Duration,
+    animation_limits: AnimationLimits,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +78,28 @@ pub struct ImageDimensions {
     pub width: u32,
     pub height: u32,
     pub opaque: bool,
+}
+
+/// The caps an animation has on top of the per-frame limits every image
+/// has.
+#[derive(Clone, Copy, Debug)]
+pub struct AnimationLimits {
+    pub max_frames: u32,
+    /// Frames times canvas pixels: what decoding the whole animation costs.
+    pub max_pixels: u64,
+    /// One ImageMagick run on an animation. The whole conversion is bounded
+    /// by the caller, with the same number.
+    pub timeout: Duration,
+}
+
+impl Default for AnimationLimits {
+    fn default() -> Self {
+        Self {
+            max_frames: 300,
+            max_pixels: 24_000_000,
+            timeout: Duration::from_secs(120),
+        }
+    }
 }
 
 impl ImageProcessor {
@@ -83,7 +116,13 @@ impl ImageProcessor {
             max_pixels,
             max_dimension,
             timeout,
+            animation_limits: AnimationLimits::default(),
         }
+    }
+
+    pub fn with_animation_limits(mut self, limits: AnimationLimits) -> Self {
+        self.animation_limits = limits;
+        self
     }
 
     pub async fn inspect(
@@ -451,6 +490,71 @@ impl ImageProcessor {
             return Err(MediaError::ProcessFailed);
         }
         Ok(output)
+    }
+}
+
+/// What an animated original is made of and how it is converted.
+impl ImageProcessor {
+    /// Check what an animated file's container declares against the
+    /// animation caps, before anything decodes it.
+    ///
+    /// A hostile frame count or canvas never buys decoding time: the counts
+    /// come straight out of the container. A still is refused here too, the
+    /// mirror image of the multi-frame refusal on the other collections.
+    /// [`ImageProcessor::inspect_animation`] asks ImageMagick the same
+    /// questions again, as the authoritative check.
+    pub fn declared_animation(
+        &self,
+        format: SourceFormat,
+        bytes: &[u8],
+    ) -> Result<ContainerAnimation, MediaError> {
+        let declared = scan_animation(format, bytes)
+            .filter(|declared| declared.frames > 1)
+            .ok_or_else(|| {
+                MediaError::NotAnimated(
+                    "The file holds a single frame. Upload a still to the images collection."
+                        .to_owned(),
+                )
+            })?;
+        self.check_animation(declared.frames, declared.width, declared.height)?;
+        Ok(declared)
+    }
+
+    /// The animation caps, for a frame count and a canvas.
+    ///
+    /// A canvas the container does not state is left to ImageMagick's report,
+    /// which states every frame's.
+    fn check_animation(&self, frames: u32, width: u32, height: u32) -> Result<(), MediaError> {
+        let limits = self.animation_limits;
+        if frames > limits.max_frames {
+            return Err(MediaError::AnimationLimit(format!(
+                "The animation has {frames} frames; this instance accepts at most {}.",
+                limits.max_frames
+            )));
+        }
+        if width > self.max_dimension || height > self.max_dimension {
+            return Err(MediaError::AnimationLimit(format!(
+                "The animation is {width}x{height}; this instance accepts frames at most {} \
+                 pixels on a side.",
+                self.max_dimension
+            )));
+        }
+        let frame_pixels = u64::from(width) * u64::from(height);
+        if frame_pixels > self.max_pixels {
+            return Err(MediaError::AnimationLimit(format!(
+                "Each frame is {frame_pixels} pixels; this instance accepts at most {}.",
+                self.max_pixels
+            )));
+        }
+        let total = frame_pixels.saturating_mul(u64::from(frames));
+        if total > limits.max_pixels {
+            return Err(MediaError::AnimationLimit(format!(
+                "The animation decodes to {total} pixels ({frames} frames of {width}x{height}); \
+                 this instance accepts at most {}.",
+                limits.max_pixels
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -1280,9 +1384,9 @@ fn has_delegate(configure: &str, wanted: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        ContainerAnimation, ImageProcessor, MediaError, SRGB_PROFILE, detect_multiframe,
-        has_delegate, parse_dimensions, read_formats, read_write_formats, scan_animation,
-        validate_signature,
+        AnimationLimits, ContainerAnimation, ImageProcessor, MediaError, SRGB_PROFILE,
+        detect_multiframe, has_delegate, parse_dimensions, read_formats, read_write_formats,
+        scan_animation, validate_signature,
     };
     use crate::model::{RenditionFormat, RenditionRecord, SourceFormat};
     use std::path::Path;
@@ -2434,5 +2538,49 @@ pub(crate) mod tests {
             scan_animation(SourceFormat::Avif, &still).unwrap().frames,
             1
         );
+    }
+
+    /// Every cap is checked from the container, before a pixel is decoded,
+    /// and a still is refused the same way.
+    #[test]
+    fn declared_animations_are_held_to_their_caps() {
+        let processor = ImageProcessor::new(
+            "magick".to_owned(),
+            std::path::PathBuf::from("/tmp/sRGB.icc"),
+            40_000_000,
+            12_000,
+            Duration::from_secs(45),
+        )
+        .with_animation_limits(AnimationLimits {
+            max_frames: 3,
+            max_pixels: 4 * 2 * 3,
+            timeout: Duration::from_secs(45),
+        });
+        assert!(
+            processor
+                .declared_animation(SourceFormat::Gif, &gif_with(Some(0), &[10, 10, 10]))
+                .is_ok()
+        );
+        assert!(matches!(
+            processor.declared_animation(SourceFormat::Gif, &gif_with(Some(0), &[10])),
+            Err(MediaError::NotAnimated(_))
+        ));
+        match processor.declared_animation(SourceFormat::Gif, &gif_with(Some(0), &[10; 4])) {
+            Err(MediaError::AnimationLimit(message)) => {
+                assert!(message.contains("4 frames"), "{message}")
+            }
+            other => panic!("expected a frame cap refusal, got {other:?}"),
+        }
+        let tight = processor.clone().with_animation_limits(AnimationLimits {
+            max_frames: 300,
+            max_pixels: 4 * 2 * 2,
+            timeout: Duration::from_secs(45),
+        });
+        match tight.declared_animation(SourceFormat::Gif, &gif_with(Some(0), &[10, 10, 10])) {
+            Err(MediaError::AnimationLimit(message)) => {
+                assert!(message.contains("24 pixels"), "{message}")
+            }
+            other => panic!("expected a pixel budget refusal, got {other:?}"),
+        }
     }
 }

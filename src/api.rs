@@ -4718,6 +4718,8 @@ fn map_media_error(error: MediaError) -> ApiError {
     match error {
         MediaError::Invalid(detail) => ApiError::invalid(detail),
         MediaError::MultiFrame(detail) => ApiError::multi_frame(detail),
+        MediaError::NotAnimated(detail) => ApiError::not_animated(detail),
+        MediaError::AnimationLimit(detail) => ApiError::animation_limit(detail),
         MediaError::LimitExceeded => ApiError::too_large(),
         MediaError::TimedOut => ApiError::invalid("Image processing exceeded its time limit."),
         MediaError::ProcessUnavailable(error) => {
