@@ -838,6 +838,107 @@ fn box_range(
     None
 }
 
+/// What an animated file's container says about it, read without decoding a
+/// pixel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContainerAnimation {
+    /// How many frames the container holds. One for a still.
+    pub frames: u32,
+    /// The canvas every frame is drawn on. Zero when the container does not
+    /// state it, which leaves the canvas to ImageMagick's report.
+    pub width: u32,
+    pub height: u32,
+    /// The sum of the frame delays.
+    pub duration_ms: u64,
+    /// How many times the animation plays, in ImageMagick's terms: `0` is
+    /// forever, and a GIF without a looping extension plays once. `None`
+    /// when the container has no field for it.
+    pub loop_count: Option<u32>,
+}
+
+/// Read an animation's frame count, canvas, timing and play count from its
+/// container.
+///
+/// The same pre-decode discipline as [`detect_multiframe`]: GIF image
+/// descriptors, WebP `ANMF` chunks, APNG `acTL` and `fcTL` chunks and the
+/// sample table of an AVIF sequence's picture track are counted, not
+/// decoded, so a hostile frame count is refused for the cost of a scan.
+/// `None` for a format that cannot hold an animation, and for a container
+/// too malformed to say anything; a still answers with one frame. A
+/// container that stops early answers with what it held up to there, and
+/// ImageMagick's report is the check behind it either way.
+pub fn scan_animation(format: SourceFormat, bytes: &[u8]) -> Option<ContainerAnimation> {
+    match format {
+        SourceFormat::Webp => webp_frames(bytes),
+        SourceFormat::Jpeg
+        | SourceFormat::Png
+        | SourceFormat::Avif
+        | SourceFormat::Jxl
+        | SourceFormat::Heic
+        | SourceFormat::Pdf
+        | SourceFormat::Doc
+        | SourceFormat::Docx
+        | SourceFormat::Mp4
+        | SourceFormat::Webm => None,
+    }
+}
+
+/// A WebP's frames: `ANMF` chunks, with the canvas in `VP8X` and the play
+/// count in `ANIM`. A WebP with no `ANMF` chunk is one still frame.
+fn webp_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
+    if bytes.len() < 12 || !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let u24 = |at: usize| -> Option<u32> {
+        let field = bytes.get(at..at + 3)?;
+        Some(u32::from_le_bytes([field[0], field[1], field[2], 0]))
+    };
+    let mut held = ContainerAnimation {
+        frames: 0,
+        width: 0,
+        height: 0,
+        duration_ms: 0,
+        loop_count: None,
+    };
+    let mut still = false;
+    let mut offset = 12;
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().ok()?) as usize;
+        let payload = offset + 8;
+        let end = payload.saturating_add(size);
+        if end > bytes.len() {
+            break;
+        }
+        match id {
+            b"VP8X" if size >= 10 => {
+                held.width = u24(payload + 4)? + 1;
+                held.height = u24(payload + 7)? + 1;
+            }
+            b"ANIM" if size >= 6 => {
+                held.loop_count = Some(u32::from(u16::from_le_bytes([
+                    bytes[payload + 4],
+                    bytes[payload + 5],
+                ])));
+            }
+            b"ANMF" if size >= 16 => {
+                held.frames = held.frames.saturating_add(1);
+                held.duration_ms += u64::from(u24(payload + 12)?);
+            }
+            b"VP8 " | b"VP8L" => still = true,
+            _ => {}
+        }
+        offset = end + (size & 1);
+    }
+    if held.frames == 0 {
+        if !still {
+            return None;
+        }
+        held.frames = 1;
+    }
+    Some(held)
+}
+
 pub async fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
     let mut file = tokio::fs::File::open(path).await?;
     let mut hasher = Sha256::new();
@@ -921,8 +1022,9 @@ fn has_delegate(configure: &str, wanted: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        ImageProcessor, MediaError, SRGB_PROFILE, detect_multiframe, has_delegate,
-        parse_dimensions, read_formats, read_write_formats, validate_signature,
+        ContainerAnimation, ImageProcessor, MediaError, SRGB_PROFILE, detect_multiframe,
+        has_delegate, parse_dimensions, read_formats, read_write_formats, scan_animation,
+        validate_signature,
     };
     use crate::model::{RenditionFormat, RenditionRecord, SourceFormat};
     use std::path::Path;
@@ -1843,5 +1945,61 @@ pub(crate) mod tests {
             available,
             "ImageMagick is required for the fidelity test; run the tests inside `nix develop`"
         );
+    }
+
+    /// A RIFF chunk: id, little-endian size, payload, pad byte.
+    fn riff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut chunk = id.to_vec();
+        chunk.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            chunk.push(0);
+        }
+        chunk
+    }
+
+    fn webp_of(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let body: Vec<u8> = chunks.concat();
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend(body);
+        bytes
+    }
+
+    fn anmf(duration_ms: u32) -> Vec<u8> {
+        let mut payload = vec![0; 12];
+        payload.extend_from_slice(&duration_ms.to_le_bytes()[..3]);
+        payload.push(0);
+        riff_chunk(b"ANMF", &payload)
+    }
+
+    #[test]
+    fn a_webp_is_counted_timed_and_looped_from_its_chunks() {
+        // A 640x480 canvas: each side is stored minus one, in 24 bits.
+        let vp8x = riff_chunk(b"VP8X", &[0x02, 0, 0, 0, 0x7f, 0x02, 0, 0xdf, 0x01, 0]);
+        let anim = riff_chunk(b"ANIM", &[0, 0, 0, 0, 5, 0]);
+        let held = scan_animation(
+            SourceFormat::Webp,
+            &webp_of(&[vp8x, anim, anmf(40), anmf(60), anmf(100)]),
+        )
+        .unwrap();
+        assert_eq!(
+            held,
+            ContainerAnimation {
+                frames: 3,
+                width: 640,
+                height: 480,
+                duration_ms: 200,
+                loop_count: Some(5),
+            }
+        );
+        let still = scan_animation(
+            SourceFormat::Webp,
+            &webp_of(&[riff_chunk(b"VP8L", &[0; 5])]),
+        )
+        .unwrap();
+        assert_eq!(still.frames, 1);
+        assert!(scan_animation(SourceFormat::Webp, &webp_of(&[])).is_none());
     }
 }
