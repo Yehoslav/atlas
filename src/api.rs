@@ -894,7 +894,7 @@ async fn create_asset(
 
     let (dimensions, renditions) = if kind.generates_renditions() {
         let (dimensions, renditions) =
-            convert_original(state, &original_path, source_format, staging_dir).await?;
+            convert_original(state, kind, &original_path, source_format, staging_dir).await?;
         (Some(dimensions), renditions)
     } else {
         (None, Vec::new())
@@ -989,6 +989,7 @@ async fn create_asset(
 /// of bounds.
 async fn convert_original(
     state: &AppState,
+    kind: Kind,
     original_path: &std::path::Path,
     source_format: SourceFormat,
     staging_dir: &std::path::Path,
@@ -999,11 +1000,9 @@ async fn convert_original(
         .acquire_owned()
         .await
         .map_err(ApiError::internal)?;
-    tokio::time::timeout(state.config().image_processing_timeout, async {
-        let dimensions = state
-            .image_processor()
-            .inspect(original_path, source_format, staging_dir)
-            .await?;
+    tokio::time::timeout(processing_timeout(state, kind), async {
+        let dimensions =
+            inspect_original(state, kind, original_path, source_format, staging_dir).await?;
         let renditions = state
             .image_processor()
             .generate(
@@ -1018,8 +1017,48 @@ async fn convert_original(
         Ok::<_, MediaError>((dimensions, renditions))
     })
     .await
-    .map_err(|_| ApiError::invalid("Image processing exceeded its time limit."))?
+    .map_err(|_| processing_timed_out(kind))?
     .map_err(map_media_error)
+}
+
+/// Inspect an original the way its collection reads it: a still must be one
+/// frame, an animation more than one.
+async fn inspect_original(
+    state: &AppState,
+    kind: Kind,
+    original_path: &std::path::Path,
+    source_format: SourceFormat,
+    staging_dir: &std::path::Path,
+) -> Result<ImageDimensions, MediaError> {
+    let processor = state.image_processor();
+    match kind {
+        Kind::Animation => {
+            processor
+                .inspect_animation(original_path, source_format, staging_dir)
+                .await
+        }
+        Kind::Image | Kind::Document => {
+            processor
+                .inspect(original_path, source_format, staging_dir)
+                .await
+        }
+    }
+}
+
+/// How long one asset's whole conversion may take. An animation decodes
+/// every frame at every width, so it has its own limit.
+fn processing_timeout(state: &AppState, kind: Kind) -> std::time::Duration {
+    match kind {
+        Kind::Animation => state.config().animation_processing_timeout,
+        Kind::Image | Kind::Document => state.config().image_processing_timeout,
+    }
+}
+
+fn processing_timed_out(kind: Kind) -> ApiError {
+    ApiError::invalid(match kind {
+        Kind::Animation => "Animation processing exceeded its time limit.",
+        Kind::Image | Kind::Document => "Image processing exceeded its time limit.",
+    })
 }
 
 /// Sweep expired trash in the background. There is no scheduler, so an upload is
@@ -4071,7 +4110,14 @@ async fn convert_and_promote(
         fs::hard_link(&original, &staged_original)
             .await
             .map_err(ApiError::internal)?;
-        convert_original(state, &staged_original, job.source_format, &staging_dir).await
+        convert_original(
+            state,
+            Kind::Image,
+            &staged_original,
+            job.source_format,
+            &staging_dir,
+        )
+        .await
     }
     .await;
     let (dimensions, renditions) = match staged {
