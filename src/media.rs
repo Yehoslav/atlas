@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use crate::model::{RenditionFormat, RenditionRecord, SourceFormat};
+use crate::model::{Kind, RenditionFormat, RenditionRecord, SourceFormat};
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
@@ -159,6 +159,12 @@ impl ImageProcessor {
             }
         }
         for source in SourceFormat::ALL {
+            // An animation format is accepted as far as the animation probe
+            // proves it, not required of the build: an instance whose GIF
+            // coder fails the round trip still serves every image.
+            if source.kind() == Kind::Animation {
+                continue;
+            }
             let Some(required) = source.magick_name() else {
                 continue;
             };
@@ -529,6 +535,7 @@ pub fn validate_signature(format: SourceFormat, prefix: &[u8]) -> bool {
                 "heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs",
             ],
         ),
+        SourceFormat::Gif => prefix.starts_with(b"GIF87a") || prefix.starts_with(b"GIF89a"),
         SourceFormat::Pdf => prefix
             .windows(5)
             .take(1024)
@@ -672,10 +679,14 @@ fn iso_brand(prefix: &[u8], brands: &[&str]) -> bool {
 /// authority, which covers anything this container walk cannot see. JPEG has
 /// no multi-frame serialisation in scope and JPEG XL's animation lives in a
 /// codestream rather than a container, so neither is scanned here and both
-/// lean on that report. GIF never reaches this: it is not an accepted format
-/// at all, and stays out until a kind owns frames.
+/// lean on that report. GIF belongs to the animations collection alone, which
+/// asks the opposite question through [`scan_animation`]; it is scanned here
+/// too, so a collection that refuses frames cannot be handed any.
 pub fn detect_multiframe(format: SourceFormat, bytes: &[u8]) -> Option<String> {
     match format {
+        SourceFormat::Gif => gif_frames(bytes)
+            .filter(|held| held.frames > 1)
+            .map(|held| format!("{} image descriptors make it an animated GIF", held.frames)),
         SourceFormat::Webp => webp_animation(bytes),
         SourceFormat::Png => apng_frames(bytes),
         SourceFormat::Avif | SourceFormat::Heic => isobmff_frames(bytes),
@@ -869,6 +880,7 @@ pub struct ContainerAnimation {
 /// ImageMagick's report is the check behind it either way.
 pub fn scan_animation(format: SourceFormat, bytes: &[u8]) -> Option<ContainerAnimation> {
     match format {
+        SourceFormat::Gif => gif_frames(bytes),
         SourceFormat::Webp => webp_frames(bytes),
         SourceFormat::Avif => avif_frames(bytes),
         SourceFormat::Png => png_frames(bytes),
@@ -880,6 +892,107 @@ pub fn scan_animation(format: SourceFormat, bytes: &[u8]) -> Option<ContainerAni
         | SourceFormat::Docx
         | SourceFormat::Mp4
         | SourceFormat::Webm => None,
+    }
+}
+
+/// A GIF's frames: one image descriptor each, timed by the graphic control
+/// extension before it, looped by a `NETSCAPE2.0` application extension
+/// that counts the repeats after the first play.
+fn gif_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
+    if bytes.len() < 13 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    let mut offset = 13 + gif_color_table(bytes[10]);
+    let mut frames = 0_u32;
+    let mut centiseconds = 0_u64;
+    let mut delay = 0_u64;
+    // No looping extension means one play; ImageMagick reads it the same way.
+    let mut loop_count = Some(1);
+    // Each step answers the offset after one block, or `None` when the file
+    // ends inside it; the walk then stops with what it has counted.
+    let mut step = |offset: usize| -> Option<Option<usize>> {
+        match *bytes.get(offset)? {
+            // An image descriptor: position, size and flags, then an optional
+            // local colour table and the image data's sub-blocks.
+            0x2c => {
+                let flags = *bytes.get(offset + 9)?;
+                let next = gif_skip_blocks(bytes, offset + 10 + gif_color_table(flags) + 1)?;
+                frames = frames.saturating_add(1);
+                centiseconds += delay;
+                delay = 0;
+                Some(Some(next))
+            }
+            0x21 => {
+                let label = *bytes.get(offset + 1)?;
+                let body = offset + 2;
+                match label {
+                    0xf9 if bytes.get(body).is_some_and(|size| *size >= 4) => {
+                        delay = u64::from(u16::from_le_bytes([
+                            *bytes.get(body + 2)?,
+                            *bytes.get(body + 3)?,
+                        ]));
+                    }
+                    0xff if bytes.get(body) == Some(&11)
+                        && bytes
+                            .get(body + 1..body + 12)
+                            .is_some_and(|id| id == b"NETSCAPE2.0" || id == b"ANIMEXTS1.0") =>
+                    {
+                        let data = body + 12;
+                        if bytes.get(data) == Some(&3) && bytes.get(data + 1) == Some(&1) {
+                            // The field counts repeats after the first play,
+                            // with zero for forever: ImageMagick writes a
+                            // play count of three as two, and reads it back
+                            // as three.
+                            let repeats =
+                                u16::from_le_bytes([*bytes.get(data + 2)?, *bytes.get(data + 3)?]);
+                            loop_count = Some(match repeats {
+                                0 => 0,
+                                repeats => u32::from(repeats) + 1,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                Some(Some(gif_skip_blocks(bytes, body)?))
+            }
+            // The trailer, or something that is not GIF: either way the walk
+            // ends with what it has counted.
+            _ => Some(None),
+        }
+    };
+    while let Some(Some(next)) = step(offset) {
+        offset = next;
+    }
+    (frames > 0).then_some(ContainerAnimation {
+        frames,
+        width,
+        height,
+        duration_ms: centiseconds * 10,
+        loop_count,
+    })
+}
+
+/// The size of the colour table a GIF flags byte declares.
+fn gif_color_table(flags: u8) -> usize {
+    if flags & 0x80 == 0 {
+        0
+    } else {
+        3 << ((flags & 0x07) + 1)
+    }
+}
+
+/// Skip a chain of GIF sub-blocks, each a size byte and that many bytes,
+/// ended by a zero size. `None` when the file ends inside the chain.
+fn gif_skip_blocks(bytes: &[u8], mut offset: usize) -> Option<usize> {
+    loop {
+        let size = usize::from(*bytes.get(offset)?);
+        offset += 1;
+        if size == 0 {
+            return Some(offset);
+        }
+        offset += size;
     }
 }
 
@@ -2090,6 +2203,65 @@ pub(crate) mod tests {
             available,
             "ImageMagick is required for the fidelity test; run the tests inside `nix develop`"
         );
+    }
+
+    /// A GIF built byte by byte: a 4x2 canvas without a global colour table,
+    /// an optional looping extension, then one graphic control extension and
+    /// one image descriptor per delay.
+    fn gif_with(repeats: Option<u16>, delays: &[u16]) -> Vec<u8> {
+        let mut bytes = b"GIF89a".to_vec();
+        bytes.extend_from_slice(&[4, 0, 2, 0, 0, 0, 0]);
+        if let Some(repeats) = repeats {
+            bytes.extend_from_slice(&[0x21, 0xff, 11]);
+            bytes.extend_from_slice(b"NETSCAPE2.0");
+            bytes.extend_from_slice(&[3, 1]);
+            bytes.extend_from_slice(&repeats.to_le_bytes());
+            bytes.push(0);
+        }
+        for delay in delays {
+            bytes.extend_from_slice(&[0x21, 0xf9, 4, 0]);
+            bytes.extend_from_slice(&delay.to_le_bytes());
+            bytes.extend_from_slice(&[0, 0]);
+            // A descriptor with a two-entry local colour table, then one
+            // data sub-block and the terminator.
+            bytes.extend_from_slice(&[0x2c, 0, 0, 0, 0, 4, 0, 2, 0, 0x80]);
+            bytes.extend_from_slice(&[0; 6]);
+            bytes.extend_from_slice(&[2, 2, 0x4c, 0x01, 0]);
+        }
+        bytes.push(0x3b);
+        bytes
+    }
+
+    #[test]
+    fn a_gif_is_counted_timed_and_looped_from_its_blocks() {
+        let held = scan_animation(SourceFormat::Gif, &gif_with(Some(0), &[10, 20, 30])).unwrap();
+        assert_eq!(
+            held,
+            ContainerAnimation {
+                frames: 3,
+                width: 4,
+                height: 2,
+                duration_ms: 600,
+                loop_count: Some(0),
+            }
+        );
+        // The looping field counts repeats after the first play.
+        let held = scan_animation(SourceFormat::Gif, &gif_with(Some(2), &[10, 10])).unwrap();
+        assert_eq!(held.loop_count, Some(3));
+        // No looping extension: one play.
+        let held = scan_animation(SourceFormat::Gif, &gif_with(None, &[10])).unwrap();
+        assert_eq!((held.frames, held.loop_count), (1, Some(1)));
+        // A file that stops early answers with the frames it held.
+        let mut truncated = gif_with(Some(0), &[10, 10, 10]);
+        truncated.truncate(truncated.len() - 8);
+        assert_eq!(
+            scan_animation(SourceFormat::Gif, &truncated)
+                .unwrap()
+                .frames,
+            2
+        );
+        assert!(scan_animation(SourceFormat::Gif, b"GIF89a").is_none());
+        assert!(scan_animation(SourceFormat::Gif, b"not a gif at all").is_none());
     }
 
     /// A RIFF chunk: id, little-endian size, payload, pad byte.

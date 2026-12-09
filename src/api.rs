@@ -634,6 +634,11 @@ async fn upload_into(state: AppState, kind: Kind, request: Request) -> Result<Re
                 Kind::Document => {
                     "This file type is not accepted. GET /api/v1/formats lists what is.".to_owned()
                 }
+                Kind::Animation => format!(
+                    "The animations collection accepts {} on this instance. \
+                     GET /api/v1/formats lists them.",
+                    list_sentence(&accepted_media_types(&accepted_formats(kind)))
+                ),
             })
         })?;
     // The byte limit follows the format, not the collection: an image stored as
@@ -1465,7 +1470,10 @@ pub(super) async fn assets_by_hash(
     let kind = match body.kind.as_deref() {
         None => None,
         Some(value) => Some(Kind::from_slug(value).ok_or_else(|| {
-            ApiError::bad_request("invalid_kind", "kind must be `image` or `document`.")
+            ApiError::bad_request(
+                "invalid_kind",
+                "kind must be `image`, `document` or `animation`.",
+            )
         })?),
     };
 
@@ -1506,7 +1514,7 @@ pub(super) async fn assets_by_hash(
 
     let kinds = match kind {
         Some(kind) => vec![kind],
-        None => vec![Kind::Image, Kind::Document],
+        None => vec![Kind::Image, Kind::Document, Kind::Animation],
     };
     let hashes = hashes
         .into_iter()
@@ -4610,7 +4618,7 @@ fn disposition_for(source_format: SourceFormat, kind: Kind) -> &'static str {
         // collection's other formats are downloads.
         (_, SourceFormat::Pdf | SourceFormat::Mp4 | SourceFormat::Webm) => "inline",
         (Kind::Document, _) => "attachment",
-        (Kind::Image, _) => "inline",
+        (Kind::Image | Kind::Animation, _) => "inline",
     }
 }
 
@@ -7220,13 +7228,16 @@ mod tests {
         assert_eq!(body["images"]["groups"], json!(["image/*"]));
         assert_eq!(body["images"]["generates_renditions"], json!(true));
 
-        // Documents take everything, which is the point of the collection.
+        // Documents take everything, which is the point of the collection,
+        // except GIF: it is an animation format, and only animations take it.
         let documents = body["documents"]["formats"].as_array().unwrap();
-        assert_eq!(documents.len(), SourceFormat::ALL.len());
+        assert_eq!(documents.len(), SourceFormat::ALL.len() - 1);
+        assert!(!documents.contains(&json!("image/gif")));
         assert_eq!(
             body["documents"]["media_types"].as_array().unwrap().len(),
             SourceFormat::ALL
                 .iter()
+                .filter(|format| **format != SourceFormat::Gif)
                 .map(|format| format.accepted_content_types().len())
                 .sum::<usize>()
         );
