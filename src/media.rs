@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use crate::model::{Kind, RenditionFormat, RenditionRecord, SourceFormat};
+use crate::model::{Frames, Kind, RenditionFormat, RenditionRecord, SourceFormat};
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
@@ -441,6 +441,19 @@ impl ImageProcessor {
         formats: &[RenditionFormat],
         staging_dir: &Path,
     ) -> Result<Vec<RenditionRecord>, MediaError> {
+        if let Some(animation) = dimensions.animation {
+            return self
+                .generate_animation(
+                    input_path,
+                    source_format,
+                    dimensions,
+                    animation,
+                    widths,
+                    formats,
+                    staging_dir,
+                )
+                .await;
+        }
         let magick_format = source_format
             .magick_name()
             .ok_or_else(|| MediaError::Invalid("The file is not an image.".to_owned()))?;
@@ -730,6 +743,163 @@ impl ImageProcessor {
         })
     }
 
+    /// Write an animation's renditions and its poster at each width.
+    ///
+    /// One ImageMagick run per width, like a still: the frames are
+    /// coalesced, converted and resized once, the first of them is written
+    /// as the poster, and the whole sequence is written in each animated
+    /// format. Every output is then checked where it lies: the exact path
+    /// must exist, no numbered sibling may have appeared beside it — a coder
+    /// that cannot write a sequence to one file writes `w640-0.png` and
+    /// friends instead, exits 0, and leaves the target missing — and every
+    /// animated file must hold exactly the frames the source has.
+    #[allow(clippy::too_many_arguments)]
+    async fn generate_animation(
+        &self,
+        input_path: &Path,
+        source_format: SourceFormat,
+        dimensions: ImageDimensions,
+        animation: SourceAnimation,
+        widths: &[u32],
+        configured: &[RenditionFormat],
+        staging_dir: &Path,
+    ) -> Result<Vec<RenditionRecord>, MediaError> {
+        let magick_format = source_format.animation_magick_name().ok_or_else(|| {
+            MediaError::Invalid("The file is not an animation format.".to_owned())
+        })?;
+        let input = format!("{magick_format}:{}", input_path.display());
+        let formats = self.output_formats(configured, &dimensions)?;
+        let mut records = Vec::new();
+        let mut previous_width = 0;
+
+        for max_width in widths.iter().copied() {
+            let width = max_width.min(dimensions.width);
+            if width == previous_width {
+                continue;
+            }
+            previous_width = width;
+            let height = ((u64::from(dimensions.height) * u64::from(width)
+                + u64::from(dimensions.width) / 2)
+                / u64::from(dimensions.width)) as u32;
+
+            let outputs = Self::output_paths(staging_dir, width, &formats);
+            let args = self.animation_args(&input, width, animation.loop_count, &outputs);
+            self.run_for(args, staging_dir, self.animation_limits.timeout)
+                .await?;
+            ensure_exact_outputs(staging_dir, width, &outputs).await?;
+
+            for (format, path, file_name) in outputs {
+                let bytes = tokio::fs::metadata(&path).await?.len();
+                if bytes == 0 {
+                    return Err(MediaError::ProcessFailed);
+                }
+                let frames = if format.is_animated() {
+                    let written = tokio::fs::read(&path).await?;
+                    let source = written_rendition_source(format);
+                    let held = scan_animation(source, &written)
+                        .filter(|held| held.frames == animation.frames)
+                        .ok_or_else(|| {
+                            tracing::warn!(
+                                format = format.key(),
+                                expected = animation.frames,
+                                "an animated rendition does not hold the source's frames"
+                            );
+                            MediaError::ProcessFailed
+                        })?;
+                    Some(Frames {
+                        count: held.frames,
+                        duration_ms: held.duration_ms,
+                    })
+                } else {
+                    None
+                };
+                let sha256 = sha256_file(&path).await?;
+                records.push(RenditionRecord {
+                    max_width,
+                    width,
+                    height,
+                    format,
+                    bytes,
+                    sha256,
+                    file_name,
+                    frames,
+                });
+            }
+        }
+
+        Ok(records)
+    }
+
+    /// The ImageMagick arguments that write one width of an animation.
+    ///
+    /// The poster is written from a clone of the first coalesced frame, so
+    /// it is the frame a viewer sees first, at the canvas size. A known play
+    /// count is set explicitly rather than trusted to survive the pipeline.
+    fn animation_args(
+        &self,
+        input: &str,
+        width: u32,
+        loop_count: Option<u32>,
+        outputs: &[(RenditionFormat, PathBuf, String)],
+    ) -> Vec<String> {
+        let mut args = vec![
+            input.to_owned(),
+            "-coalesce".to_owned(),
+            "-auto-orient".to_owned(),
+            // Converted through the embedded profile before it is stripped,
+            // exactly as a still is; see `base_args`.
+            "-profile".to_owned(),
+            format!("ICC:{}", self.srgb_profile.display()),
+            "-colorspace".to_owned(),
+            "sRGB".to_owned(),
+            "-resize".to_owned(),
+            format!("{width}x>"),
+            "-strip".to_owned(),
+        ];
+        if let Some(loop_count) = loop_count {
+            args.extend(["-loop".to_owned(), loop_count.to_string()]);
+        }
+        for (format, path, _) in outputs
+            .iter()
+            .filter(|(format, _, _)| !format.is_animated())
+        {
+            let target = format!("{}:{}", format.magick_name(), path.display());
+            args.extend(["(".to_owned(), "-clone".to_owned(), "0".to_owned()]);
+            match format {
+                RenditionFormat::Jpeg => {
+                    args.extend(["-quality".to_owned(), "85".to_owned()]);
+                }
+                _ => args.extend(["-define".to_owned(), "png:compression-level=8".to_owned()]),
+            }
+            args.extend([
+                "-write".to_owned(),
+                target,
+                "+delete".to_owned(),
+                ")".to_owned(),
+            ]);
+        }
+        for (format, path, _) in outputs.iter().filter(|(format, _, _)| format.is_animated()) {
+            let target = format!("{}:{}", format.magick_name(), path.display());
+            match format {
+                RenditionFormat::Webp => args.extend([
+                    "-quality".to_owned(),
+                    "80".to_owned(),
+                    "-define".to_owned(),
+                    "webp:method=4".to_owned(),
+                ]),
+                _ => args.extend([
+                    "-quality".to_owned(),
+                    "55".to_owned(),
+                    "-define".to_owned(),
+                    "heic:speed=8".to_owned(),
+                ]),
+            }
+            args.extend(["-write".to_owned(), target]);
+        }
+        args.push("null:".to_owned());
+        args
+    }
+
     /// Prove which animated formats this build reads and writes as timed
     /// sequences.
     ///
@@ -835,6 +1005,17 @@ impl ImageProcessor {
             return Err(format!("the container states {} frames", held.frames));
         }
         Ok(held.loop_count == Some(PLAYS))
+    }
+}
+
+/// The source format whose container scan reads a rendition format's file.
+fn written_rendition_source(format: RenditionFormat) -> SourceFormat {
+    match format {
+        RenditionFormat::Jpeg => SourceFormat::Jpeg,
+        RenditionFormat::Png => SourceFormat::Png,
+        RenditionFormat::Webp => SourceFormat::Webp,
+        RenditionFormat::Avif => SourceFormat::Avif,
+        RenditionFormat::Jxl => SourceFormat::Jxl,
     }
 }
 
@@ -3101,6 +3282,69 @@ pub(crate) mod tests {
         ensure_exact_outputs(directory.path(), 64, &outputs)
             .await
             .unwrap();
+    }
+
+    /// Generating a transparent animation writes exactly the rendition and
+    /// poster paths at each width — a PNG poster from a multi-frame source
+    /// included — and not one file more.
+    #[tokio::test]
+    async fn an_animation_writes_its_exact_paths_and_nothing_else() {
+        require_image_magick();
+        let directory = tempfile::tempdir().unwrap();
+        let staging = directory.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let processor = real_processor(directory.path());
+        let support = processor.probe_animation(directory.path()).await;
+        let processor = processor.with_animation_support(support.clone());
+        let source = directory.path().join("source.gif");
+        let generated = std::process::Command::new("magick")
+            .args([
+                "-size", "80x60", "-delay", "10", "xc:none", "xc:blue", "xc:red",
+            ])
+            .arg(format!("GIF:{}", source.display()))
+            .output()
+            .unwrap();
+        assert!(generated.status.success());
+
+        let dimensions = processor
+            .inspect_animation(&source, SourceFormat::Gif, &staging)
+            .await
+            .unwrap();
+        assert_eq!((dimensions.width, dimensions.height), (80, 60));
+        assert!(!dimensions.opaque, "the first frame is transparent");
+        assert_eq!(dimensions.animation.unwrap().frames, 3);
+        let records = processor
+            .generate(
+                &source,
+                SourceFormat::Gif,
+                dimensions,
+                &[40, 640],
+                &RenditionFormat::ALL,
+                &staging,
+            )
+            .await
+            .unwrap();
+
+        let mut expected: Vec<String> = Vec::new();
+        for width in [40, 80] {
+            for format in &support.renditions {
+                expected.push(format!("w{width}.{}", format.extension()));
+            }
+            expected.push(format!("w{width}.png"));
+        }
+        expected.sort_unstable();
+        let mut written: Vec<String> = std::fs::read_dir(&staging)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        written.sort_unstable();
+        assert_eq!(written, expected);
+        for record in &records {
+            match record.format {
+                RenditionFormat::Png => assert_eq!(record.frames, None),
+                _ => assert_eq!(record.frames.map(|frames| frames.count), Some(3)),
+            }
+        }
     }
 
     /// The probe's verdict on each candidate is what a round trip through
