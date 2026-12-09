@@ -625,6 +625,7 @@ pub fn app(state: AppState) -> Router {
         .routes(routes!(api::upload_image, api::list_images))
         .routes(routes!(api::upload_document, api::list_documents))
         .routes(routes!(api::upload_animation, api::list_animations))
+        .routes(routes!(api::get_animation_srcset))
         .routes(routes!(api::get_asset, api::delete_asset))
         .routes(routes!(api::restore_asset))
         .routes(routes!(api::set_pin))

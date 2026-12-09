@@ -2397,9 +2397,42 @@ pub(super) async fn get_srcset(
     Path(id): Path<String>,
     Query(params): Query<SrcsetParams>,
 ) -> Result<Json<SrcsetResponse>, ApiError> {
-    authorize(&state, &headers).await?;
-    let id = parse_id(&id)?;
-    let asset = load_asset(&state, &id, Some(Kind::Image)).await?;
+    srcset_of_kind(&state, &headers, &id, &params, Kind::Image).await
+}
+
+/// The `src` and `srcset` a consumer can paste, for the animations
+/// collection, with the same for its poster.
+///
+/// The same contract as an image's: descriptors carry actual widths, URLs
+/// keep their profiles and name the current generation.
+#[utoipa::path(
+    get,
+    path = "/api/v1/animations/{id}/srcset",
+    params(("id" = String, Path), SrcsetParams),
+    responses((status = 200, description = "The srcset for the requested widths.", body = SrcsetResponse),
+        (status = 400, description = "Invalid widths.", body = ErrorResponse),
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
+        (status = 404, description = "No such animation.", body = ErrorResponse))
+)]
+pub(super) async fn get_animation_srcset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(params): Query<SrcsetParams>,
+) -> Result<Json<SrcsetResponse>, ApiError> {
+    srcset_of_kind(&state, &headers, &id, &params, Kind::Animation).await
+}
+
+async fn srcset_of_kind(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &str,
+    params: &SrcsetParams,
+    kind: Kind,
+) -> Result<Json<SrcsetResponse>, ApiError> {
+    authorize(state, headers).await?;
+    let id = parse_id(id)?;
+    let asset = load_asset(state, &id, Some(kind)).await?;
     // Without a `widths` parameter the answer is the instance's own set of
     // widths. The hardcoded default this used to carry was the *default
     // configuration* leaking into the place where the *configuration*
@@ -2412,11 +2445,51 @@ pub(super) async fn get_srcset(
 }
 
 /// The `src` and `srcset` for some widths of an asset's current generation.
+///
+/// An animation's describe its animated renditions, and its poster's are
+/// described beside them, so a page can offer the still to a reader who
+/// asked for less motion.
 fn srcset_for(
     asset: &StoredAsset,
     widths: Vec<u32>,
     use_configured_widths: bool,
 ) -> SrcsetResponse {
+    let kind = asset_kind(asset);
+    let (renditions, posters) = split_poster(kind, &asset.renditions);
+    let (src, srcset, entries) = srcset_among(
+        asset,
+        &renditions,
+        &widths,
+        use_configured_widths,
+        rendition_url,
+    );
+    let poster = (kind == Kind::Animation).then(|| {
+        let (src, srcset, entries) =
+            srcset_among(asset, &posters, &widths, use_configured_widths, poster_url);
+        Box::new(PosterSrcsetResponse {
+            src,
+            srcset,
+            entries,
+        })
+    });
+    SrcsetResponse {
+        src,
+        srcset,
+        entries,
+        generation: asset.asset.generation,
+        poster,
+    }
+}
+
+/// `src`, `srcset` and its entries among some of an asset's rendition rows,
+/// with the URL each profile is reached at.
+fn srcset_among(
+    asset: &StoredAsset,
+    renditions: &[&RenditionRecord],
+    widths: &[u32],
+    use_configured_widths: bool,
+    url_of: fn(&AssetId, u32, u32) -> String,
+) -> (String, Option<String>, Vec<SrcsetEntryResponse>) {
     let id = &asset.asset.id;
     let generation = asset.asset.generation;
     // One entry per actual width: each stored rendition has one row per
@@ -2426,10 +2499,10 @@ fn srcset_for(
     // not an empty srcset, and repeated actual widths have only one useful
     // descriptor.
     let mut chosen: Vec<(u32, &RenditionRecord)> = Vec::new();
-    for width in widths {
-        let exact = asset
-            .renditions
+    for &width in widths {
+        let exact = renditions
             .iter()
+            .copied()
             .find(|rendition| rendition.max_width == width);
         let (profile, rendition) = match exact {
             Some(rendition) => (width, rendition),
@@ -2437,8 +2510,7 @@ fn srcset_for(
                 if !use_configured_widths {
                     continue;
                 }
-                let Some(actual) = asset
-                    .renditions
+                let Some(actual) = renditions
                     .iter()
                     .filter(|rendition| rendition.width <= width)
                     .map(|rendition| rendition.width)
@@ -2446,9 +2518,9 @@ fn srcset_for(
                 else {
                     continue;
                 };
-                let Some(rendition) = asset
-                    .renditions
+                let Some(rendition) = renditions
                     .iter()
+                    .copied()
                     .find(|rendition| rendition.width == actual)
                 else {
                     continue;
@@ -2482,7 +2554,7 @@ fn srcset_for(
     // The fallback `src` is the widest width that was asked for and exists, or
     // the original when none of the requested widths were generated.
     let src = match chosen.last() {
-        Some((requested, _)) => rendition_url(id, *requested, generation),
+        Some((requested, _)) => url_of(id, *requested, generation),
         None => format!("/media/{id}/original"),
     };
 
@@ -2492,7 +2564,7 @@ fn srcset_for(
             .map(|(requested, rendition)| {
                 format!(
                     "{} {}w",
-                    rendition_url(id, *requested, generation),
+                    url_of(id, *requested, generation),
                     rendition.width
                 )
             })
@@ -2506,9 +2578,8 @@ fn srcset_for(
             max_width: *requested,
             width: rendition.width,
             height: rendition.height,
-            url: rendition_url(id, *requested, generation),
-            bytes: asset
-                .renditions
+            url: url_of(id, *requested, generation),
+            bytes: renditions
                 .iter()
                 .filter(|stored| stored.max_width == rendition.max_width)
                 .map(|stored| (stored.format.key(), stored.bytes))
@@ -2516,12 +2587,7 @@ fn srcset_for(
         })
         .collect();
 
-    SrcsetResponse {
-        src,
-        srcset,
-        entries,
-        generation,
-    }
+    (src, srcset, entries)
 }
 
 #[derive(Deserialize, utoipa::ToSchema, utoipa::IntoParams)]
@@ -2572,6 +2638,19 @@ pub(super) struct SrcsetResponse {
     entries: Vec<SrcsetEntryResponse>,
     /// The generation every URL here names.
     generation: u32,
+    /// An animation's poster, described the same way. Only animations have
+    /// one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    poster: Option<Box<PosterSrcsetResponse>>,
+}
+
+/// The `src` and `srcset` of an animation's poster.
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct PosterSrcsetResponse {
+    src: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    srcset: Option<String>,
+    entries: Vec<SrcsetEntryResponse>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -8399,6 +8478,7 @@ mod tests {
             "/api/v1/assets/by-hash",
             "/api/v1/assets/state",
             "/api/v1/animations",
+            "/api/v1/animations/{id}/srcset",
             "/api/v1/backups",
             "/api/v1/backups/restore",
             "/api/v1/backups/restore/{upload_id}/apply",
@@ -12850,5 +12930,75 @@ mod tests {
             headers["cache-control"], "public, max-age=60",
             "a retired animation's poster URL serves the placeholder"
         );
+    }
+
+    /// An animation's srcset has the images contract, over its animated
+    /// renditions alone, and describes its poster beside it.
+    #[tokio::test]
+    async fn an_animation_srcset_describes_its_renditions_and_its_poster() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = test_config(directory.path().join("atlas"));
+        config.variant_widths = vec![32, 320];
+        let router = app(AppState::new(config).await.unwrap());
+        let gif = write_animation(
+            &directory.path().join("srcset.gif"),
+            "GIF",
+            &["red", "blue"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", gif)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["id"].as_str().unwrap();
+
+        let (status, srcset) = send(
+            &router,
+            authorized("GET", &format!("/api/v1/animations/{id}/srcset")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{srcset}");
+        assert_eq!(
+            srcset["srcset"],
+            format!("/media/{id}/w32?g=1 32w, /media/{id}/w320?g=1 64w")
+        );
+        assert_eq!(srcset["src"], format!("/media/{id}/w320?g=1"));
+        for entry in srcset["entries"].as_array().unwrap() {
+            for format in entry["bytes"].as_object().unwrap().keys() {
+                assert!(matches!(format.as_str(), "webp" | "avif"), "{srcset}");
+            }
+        }
+        assert_eq!(
+            srcset["poster"]["srcset"],
+            format!("/media/{id}/poster/w32?g=1 32w, /media/{id}/poster/w320?g=1 64w")
+        );
+        assert_eq!(
+            srcset["poster"]["entries"][0]["bytes"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["jpeg"]
+        );
+
+        // The images route does not answer for an animation, and an image's
+        // srcset has no poster.
+        let (status, _) = send(
+            &router,
+            authorized("GET", &format!("/api/v1/images/{id}/srcset")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let image = upload_image(
+            &router,
+            &write_test_image(&directory.path().join("still.png"), "64x48"),
+        )
+        .await;
+        let (status, srcset) = send(
+            &router,
+            authorized("GET", &format!("/api/v1/images/{image}/srcset")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(srcset.get("poster").is_none(), "{srcset}");
     }
 }
