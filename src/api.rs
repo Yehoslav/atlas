@@ -4624,19 +4624,45 @@ pub(super) async fn get_rendition(
     Path((id, name)): Path<(String, String)>,
     Query(query): Query<RenditionQuery>,
 ) -> Result<Response, ApiError> {
-    let id = parse_id(&id)?;
+    serve_profile(&state, &headers, &id, &name, &query, Profile::Rendition).await
+}
+
+/// Which of an asset's rendition rows a public URL resolves among.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Profile {
+    /// `/media/{id}/w{width}`: the renditions, and for an animation its
+    /// animated ones, with the poster as the last resort of negotiation.
+    Rendition,
+    /// `/media/{id}/poster/w{width}`: an animation's poster.
+    Poster,
+}
+
+/// Serve one profile width of an asset's renditions or poster.
+async fn serve_profile(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &str,
+    name: &str,
+    query: &RenditionQuery,
+    profile: Profile,
+) -> Result<Response, ApiError> {
+    let id = parse_id(id)?;
     let max_width = name
         .strip_prefix('w')
         .and_then(|value| value.parse::<u32>().ok())
         .ok_or_else(ApiError::not_found)?;
-    let asset = load_asset(&state, &id, None).await?;
+    let asset = load_asset(state, &id, None).await?;
     let requested = query
         .format
         .as_deref()
         .map(parse_rendition_format)
         .transpose()?;
     let generation = query.g.as_deref().map(parse_generation).transpose()?;
-    if let Some(response) = serve_placeholder_if_retired(&headers, &asset) {
+    let kind = asset_kind(&asset);
+    if profile == Profile::Poster && kind != Kind::Animation {
+        return Err(ApiError::poster_not_found());
+    }
+    if let Some(response) = serve_placeholder_if_retired(headers, &asset) {
         return Ok(response);
     }
 
@@ -4663,18 +4689,28 @@ pub(super) async fn get_rendition(
         _ => &asset.renditions,
     };
 
+    // An animation's rendition URL serves its animated rows. Its poster is
+    // what a client whose `Accept` names no animated format gets instead,
+    // because a page must not break on a client Atlas cannot classify. A
+    // format named in the URL is never answered with the poster.
+    let (animated, posters) = split_poster(kind, renditions);
+    let (candidates, stills) = match profile {
+        Profile::Rendition => (animated, posters),
+        Profile::Poster => (posters, Vec::new()),
+    };
     let (selected, path, settled) = resolve_rendition(
-        &state,
+        state,
         &asset.asset.id,
-        renditions,
+        &candidates,
+        &stills,
         asset.asset.width,
-        &headers,
+        headers,
         max_width,
         requested,
     )?;
     let etag = format!("\"{}\"", selected.sha256);
     serve_file(
-        &headers,
+        headers,
         &path,
         selected.bytes,
         &etag,
@@ -4755,59 +4791,90 @@ fn parse_rendition_format(value: &str) -> Result<RenditionFormat, ApiError> {
 /// accepts, not the newest one the server has.
 ///
 /// Also answers whether the choice is final; see [`is_settled`].
+///
+/// `stills` is an animation's poster, served when the `Accept` header names
+/// no stored representation. Empty for every other asset, which answers
+/// `406` instead.
+#[allow(clippy::too_many_arguments)]
 fn resolve_rendition<'a>(
     state: &AppState,
     id: &AssetId,
-    renditions: &'a [RenditionRecord],
+    renditions: &[&'a RenditionRecord],
+    stills: &[&'a RenditionRecord],
     source_width: Option<u32>,
     headers: &HeaderMap,
     max_width: u32,
     requested: Option<RenditionFormat>,
 ) -> Result<(&'a RenditionRecord, std::path::PathBuf, bool), ApiError> {
-    let exact: Vec<_> = renditions
-        .iter()
-        .filter(|rendition| rendition.max_width == max_width)
-        .collect();
-    let is_exact = !exact.is_empty();
-    let group: Vec<&RenditionRecord> = {
-        if is_exact {
-            exact
-        } else {
-            let widest = renditions
-                .iter()
-                .filter(|rendition| rendition.width <= max_width)
-                .map(|rendition| rendition.width)
-                .max();
-            let Some(widest) = widest else {
-                let mut available: Vec<u32> = renditions
-                    .iter()
-                    .map(|rendition| rendition.max_width)
-                    .collect();
-                available.sort_unstable();
-                available.dedup();
-                return Err(ApiError::rendition_not_found(max_width, &available));
-            };
-            // Every stored representation of that one width, so format
-            // negotiation still chooses between them.
-            renditions
-                .iter()
-                .filter(|rendition| rendition.width == widest)
-                .collect()
-        }
-    };
+    let (group, is_exact) = width_group(renditions, max_width)?;
+    let configured = &state.config().rendition_formats;
 
-    let selected = match requested {
-        Some(format) => group
-            .iter()
-            .copied()
-            .find(|rendition| rendition.format == format)
-            .ok_or_else(|| ApiError::format_not_found(format, &group))?,
-        None => select_format(headers, &group, &state.config().rendition_formats)
-            .ok_or_else(ApiError::not_acceptable)?,
+    let (selected, is_exact) = match requested {
+        Some(format) => (
+            group
+                .iter()
+                .copied()
+                .find(|rendition| rendition.format == format)
+                .ok_or_else(|| ApiError::format_not_found(format, &group))?,
+            is_exact,
+        ),
+        None => match select_format(headers, &group, configured) {
+            Some(selected) => (selected, is_exact),
+            None if stills.is_empty() => return Err(ApiError::not_acceptable()),
+            // The poster at the same profile, by the same width rules, and
+            // without asking `Accept` again: it is the answer of last resort.
+            None => {
+                let (stills, is_exact) = width_group(stills, max_width)?;
+                (
+                    fallback_choice(&stills, configured).ok_or_else(ApiError::not_acceptable)?,
+                    is_exact,
+                )
+            }
+        },
     };
     let path = state.asset_dir(id).join(&selected.file_name);
     let settled = is_settled(max_width, selected.width, is_exact, source_width);
     Ok((selected, path, settled))
+}
+
+/// The stored representations a `/w{max_width}` request chooses between,
+/// and whether they are the profile's own; see [`resolve_rendition`].
+fn width_group<'a>(
+    renditions: &[&'a RenditionRecord],
+    max_width: u32,
+) -> Result<(Vec<&'a RenditionRecord>, bool), ApiError> {
+    let exact: Vec<&RenditionRecord> = renditions
+        .iter()
+        .copied()
+        .filter(|rendition| rendition.max_width == max_width)
+        .collect();
+    if !exact.is_empty() {
+        return Ok((exact, true));
+    }
+    let widest = renditions
+        .iter()
+        .filter(|rendition| rendition.width <= max_width)
+        .map(|rendition| rendition.width)
+        .max();
+    let Some(widest) = widest else {
+        let mut available: Vec<u32> = renditions
+            .iter()
+            .map(|rendition| rendition.max_width)
+            .collect();
+        available.sort_unstable();
+        available.dedup();
+        return Err(ApiError::rendition_not_found(max_width, &available));
+    };
+    // Every stored representation of that one width, so format negotiation
+    // still chooses between them.
+    Ok((
+        renditions
+            .iter()
+            .copied()
+            .filter(|rendition| rendition.width == widest)
+            .collect(),
+        false,
+    ))
 }
 
 /// Whether what a profile resolves to is final within its generation.

@@ -202,6 +202,15 @@ impl ApiError {
         )
     }
 
+    /// The asset exists but has no poster: only animations have one.
+    pub fn poster_not_found() -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "poster_not_found",
+            "Only animations have a poster.",
+        )
+    }
+
     /// The message a client may safely be shown.
     pub fn detail(&self) -> &str {
         &self.detail
