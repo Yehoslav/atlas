@@ -298,7 +298,9 @@ can be stored whole and served untouched instead of being re-encoded.
   `generation`.
 - `GET /api/v1/animations/{id}/srcset` — the same for an animation, over its
   animated renditions, with a `poster` object holding the poster's `src`,
-  `srcset` and `entries`, for a reader who asked for less motion.
+  `srcset` and `entries`, for a reader who asked for less motion. The
+  `poster` object is left out when no poster exists at any of the widths, as
+  after a shallow restore, rather than pointing at the animated original.
 - `POST /api/v1/images/{id}/renditions` — authenticated generation of the
   renditions an asset is missing. The widths and formats an asset has are fixed
   when it is uploaded, so a deployment that configures the wrong widths or a

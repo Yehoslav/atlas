@@ -2465,15 +2465,21 @@ fn srcset_for(
         use_configured_widths,
         rendition_url,
     );
-    let poster = (kind == Kind::Animation).then(|| {
-        let (src, srcset, entries) =
-            srcset_among(asset, &posters, &widths, use_configured_widths, poster_url);
-        Box::new(PosterSrcsetResponse {
-            src,
-            srcset,
-            entries,
-        })
-    });
+    // Without a poster at any of the widths — no poster rows at all, as after
+    // a shallow restore, or widths that match none — there is no poster to
+    // describe. The fallback `src` would be the original, which is the
+    // animation itself, and a reader who asked for less motion would get it.
+    let poster = (kind == Kind::Animation)
+        .then(|| srcset_among(asset, &posters, &widths, use_configured_widths, poster_url))
+        .and_then(|(src, srcset, entries)| {
+            srcset.is_some().then(|| {
+                Box::new(PosterSrcsetResponse {
+                    src,
+                    srcset,
+                    entries,
+                })
+            })
+        });
     SrcsetResponse {
         src,
         srcset,
@@ -2641,7 +2647,8 @@ pub(super) struct SrcsetResponse {
     /// The generation every URL here names.
     generation: u32,
     /// An animation's poster, described the same way. Only animations have
-    /// one.
+    /// one, and only when a poster exists at one of the widths: never the
+    /// original, which is the animation itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     poster: Option<Box<PosterSrcsetResponse>>,
 }
@@ -13135,6 +13142,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["jpeg"]
         );
+
+        // Widths that match no poster describe no poster, rather than the
+        // original, which is the animation itself.
+        let (status, srcset) = send(
+            &router,
+            authorized("GET", &format!("/api/v1/animations/{id}/srcset?widths=100")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{srcset}");
+        assert!(srcset.get("poster").is_none(), "{srcset}");
 
         // The images route does not answer for an animation, and an image's
         // srcset has no poster.
