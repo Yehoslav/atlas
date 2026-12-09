@@ -936,7 +936,7 @@ async fn create_asset(
         state
             .image_processor()
             .declared_animation(source_format, &stored)
-            .map_err(map_media_error)?;
+            .map_err(|error| map_media_error(error, kind))?;
     } else if source_format.is_image() {
         // Multi-frame input is refused on the bytes, before anything decodes
         // them: the scan reads frame counts out of the container, so a
@@ -1133,7 +1133,7 @@ async fn convert_original(
     })
     .await
     .map_err(|_| processing_timed_out(kind))?
-    .map_err(map_media_error)
+    .map_err(|error| map_media_error(error, kind))
 }
 
 /// Inspect an original the way its collection reads it: a still must be one
@@ -2790,7 +2790,7 @@ async fn refresh_kind(
         Ok(dimensions) => dimensions,
         Err(error) => {
             let _ = fs::remove_dir_all(&staging).await;
-            return Err(map_media_error(error));
+            return Err(map_media_error(error, kind));
         }
     };
 
@@ -2809,7 +2809,7 @@ async fn refresh_kind(
         Ok(formats) => formats,
         Err(error) => {
             let _ = fs::remove_dir_all(&staging).await;
-            return Err(map_media_error(error));
+            return Err(map_media_error(error, kind));
         }
     };
     let present: HashSet<(u32, RenditionFormat)> = asset
@@ -2867,7 +2867,7 @@ async fn refresh_kind(
                 Ok(Ok(records)) => records,
                 Ok(Err(error)) => {
                     let _ = fs::remove_dir_all(&staging).await;
-                    return Err(map_media_error(error));
+                    return Err(map_media_error(error, kind));
                 }
                 Err(_) => {
                     let _ = fs::remove_dir_all(&staging).await;
@@ -3150,7 +3150,7 @@ async fn re_encode_staged(
         })
         .await
         .map_err(|_| processing_timed_out(kind))?
-        .map_err(map_media_error)?;
+        .map_err(|error| map_media_error(error, kind))?;
     name_for_generation(staging, &mut generated, generation)
         .await
         .map_err(ApiError::internal)?;
@@ -5145,14 +5145,17 @@ fn parse_id(value: &str) -> Result<AssetId, ApiError> {
     AssetId::parse(value).map_err(|_| ApiError::not_found())
 }
 
-fn map_media_error(error: MediaError) -> ApiError {
+/// What a client is told when ImageMagick fails on an asset of `kind`.
+fn map_media_error(error: MediaError, kind: Kind) -> ApiError {
     match error {
         MediaError::Invalid(detail) => ApiError::invalid(detail),
         MediaError::MultiFrame(detail) => ApiError::multi_frame(detail),
         MediaError::NotAnimated(detail) => ApiError::not_animated(detail),
         MediaError::AnimationLimit(detail) => ApiError::animation_limit(detail),
         MediaError::LimitExceeded => ApiError::too_large(),
-        MediaError::TimedOut => ApiError::invalid("Image processing exceeded its time limit."),
+        // ImageMagick's own time limit is the one its run was given, so the
+        // message names the same setting the outer timeout does.
+        MediaError::TimedOut => processing_timed_out(kind),
         MediaError::ProcessUnavailable(error) => {
             tracing::error!(%error, "could not start ImageMagick");
             ApiError::unavailable("The image processor is not available.")
@@ -12907,6 +12910,28 @@ mod tests {
         let (status, error) = fetch_error(&router, &format!("/media/{image}/poster/w320")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(error["error"]["code"], "poster_not_found");
+    }
+
+    /// ImageMagick's own time limit is reported with the setting of the
+    /// asset's kind, as the outer timeout is.
+    #[tokio::test]
+    async fn an_imagemagick_timeout_names_the_kind_it_ran_for() {
+        use axum::response::IntoResponse;
+
+        use crate::{media::MediaError, model::Kind};
+
+        for (kind, message) in [
+            (
+                Kind::Animation,
+                "Animation processing exceeded its time limit.",
+            ),
+            (Kind::Image, "Image processing exceeded its time limit."),
+        ] {
+            let response = super::map_media_error(MediaError::TimedOut, kind).into_response();
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["message"], message, "{kind:?}");
+        }
     }
 
     /// A pause drawn as repeated frames uploads: WebP folds the repeats into
