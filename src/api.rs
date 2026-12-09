@@ -5245,7 +5245,10 @@ fn configured_candidates<'a>(
 
 /// The candidate whose format `accept` names outright with the highest
 /// quality, ties going to the more modern format.
-fn named_choice<'a>(accept: &str, candidates: &[&'a RenditionRecord]) -> Option<&'a RenditionRecord> {
+fn named_choice<'a>(
+    accept: &str,
+    candidates: &[&'a RenditionRecord],
+) -> Option<&'a RenditionRecord> {
     let mut selected: Option<(f32, usize, &RenditionRecord)> = None;
     for choice in candidates.iter().copied() {
         let Some(quality) =

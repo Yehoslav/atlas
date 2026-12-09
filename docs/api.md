@@ -1019,7 +1019,10 @@ to validate it; the response report says what would change and warns that
 assets and edits created after the snapshot will be lost. Async uploads that
 were still converting are not in the bundle, so restore marks those jobs
 failed and the file must be uploaded again. A shallow bundle is accepted, but
-its images have no renditions until they are generated again. Applying takes the
+its images and animations have no renditions until they are generated again:
+`POST /api/v1/images/re-render` walks the images, and each animation is
+repaired with `POST /api/v1/animations/{id}/renditions`, because the walk
+skips animations. Applying takes the
 requests out of service while the staged directories and database are renamed
 into place. The restored database is opened, migrations for an older snapshot
 apply, and the startup recovery path runs before serving resumes. Asset IDs

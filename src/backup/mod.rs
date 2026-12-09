@@ -853,7 +853,11 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|warning| warning.as_str().unwrap().contains("shallow"))
+                .any(|warning| {
+                    let warning = warning.as_str().unwrap();
+                    warning.contains("shallow")
+                        && warning.contains("POST /api/v1/animations/{id}/renditions")
+                })
         );
         let upload_id = report["upload_id"].as_str().unwrap().to_owned();
         let (status, applied) = send(
