@@ -91,8 +91,8 @@ pub struct ImageDimensions {
 /// What an animated source holds, as its conversion needs it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SourceAnimation {
-    /// From ImageMagick's per-frame report. Every animated rendition must
-    /// hold exactly this many frames.
+    /// From ImageMagick's per-frame report. An animated rendition holds
+    /// this many frames, or fewer in WebP; see [`holds_the_frames`].
     pub frames: u32,
     /// How many times the animation plays, in ImageMagick's terms: `0` is
     /// forever. `None` when the container has no field for it, which
@@ -752,7 +752,7 @@ impl ImageProcessor {
     /// must exist, no numbered sibling may have appeared beside it — a coder
     /// that cannot write a sequence to one file writes `w640-0.png` and
     /// friends instead, exits 0, and leaves the target missing — and every
-    /// animated file must hold exactly the frames the source has.
+    /// animated file must hold the source's frames; see [`holds_the_frames`].
     #[allow(clippy::too_many_arguments)]
     async fn generate_animation(
         &self,
@@ -797,7 +797,7 @@ impl ImageProcessor {
                     let written = tokio::fs::read(&path).await?;
                     let source = written_rendition_source(format);
                     let held = scan_animation(source, &written)
-                        .filter(|held| held.frames == animation.frames)
+                        .filter(|held| holds_the_frames(format, held.frames, animation.frames))
                         .ok_or_else(|| {
                             tracing::warn!(
                                 format = format.key(),
@@ -1005,6 +1005,20 @@ impl ImageProcessor {
             return Err(format!("the container states {} frames", held.frames));
         }
         Ok(held.loop_count == Some(PLAYS))
+    }
+}
+
+/// Whether an animated rendition holds the frames its source has.
+///
+/// AVIF holds exactly the source's frames. WebP may hold fewer: libwebp's
+/// animation encoder folds a frame that repeats the one before it, exactly
+/// or nearly in a lossy encode, into that frame's time, so a pause drawn as
+/// three identical frames is written as one longer frame. It never holds
+/// more, and never none.
+fn holds_the_frames(format: RenditionFormat, held: u32, source: u32) -> bool {
+    match format {
+        RenditionFormat::Webp => (1..=source).contains(&held),
+        _ => held == source,
     }
 }
 

@@ -262,8 +262,10 @@ pub(super) struct AssetResponse {
 /// What an animation is, beyond its renditions.
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct AnimationResponse {
-    /// How many frames the animated renditions hold. Null only while the
-    /// asset has no renditions, as after a shallow restore.
+    /// How many frames the first animated rendition holds. A WebP rendition
+    /// may hold fewer than the original, because its encoder folds a frame
+    /// that repeats the one before into that frame's time. Null only while
+    /// the asset has no renditions, as after a shallow restore.
     frame_count: Option<u32>,
     /// How long one play lasts: the sum of the frame delays. Null when
     /// `frame_count` is.
@@ -12867,6 +12869,38 @@ mod tests {
         let (status, error) = fetch_error(&router, &format!("/media/{image}/poster/w320")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(error["error"]["code"], "poster_not_found");
+    }
+
+    /// A pause drawn as repeated frames uploads: WebP folds the repeats into
+    /// one longer frame, so it holds fewer frames for the same play, and
+    /// AVIF keeps them all.
+    #[tokio::test]
+    async fn an_animation_with_repeated_frames_uploads() {
+        let directory = tempfile::tempdir().unwrap();
+        let router = app(AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap());
+        let gif = write_animation(
+            &directory.path().join("pause.gif"),
+            "GIF",
+            &["red", "red", "red", "blue"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", gif)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        for rendition in body["renditions"].as_array().unwrap() {
+            for served in rendition["formats"].as_array().unwrap() {
+                let served = served.as_str().unwrap();
+                let url = format!("{}&format={served}", rendition["url"].as_str().unwrap());
+                let (status, _, bytes) = fetch(&router, &url).await;
+                assert_eq!(status, StatusCode::OK, "{url}");
+                let held = held(SourceFormat::from_database(served).unwrap(), &bytes);
+                let frames = if served == "webp" { 2 } else { 4 };
+                assert_eq!(held.frames, frames, "{url}");
+                assert_eq!(held.duration_ms, 400, "{url}");
+            }
+        }
     }
 
     /// The bare URL negotiates among the animated renditions. A client whose

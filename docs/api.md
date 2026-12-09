@@ -84,9 +84,11 @@ can be stored whole and served untouched instead of being re-encoded.
   [Configuration](configuration.md)). Each width gets animated WebP and AVIF
   renditions and a still poster of the first frame, in JPEG when it is opaque
   and PNG when it is not. An animation that plays a fixed number of times is
-  written only in formats that keep the number, which today means WebP. The
-  answer carries an `animation` object with `frame_count`, `duration_ms` and
-  `posters`, listed like `renditions`. `?async=true` is a
+  written only in formats that keep the number, which today means WebP. A
+  WebP rendition may hold fewer frames than the original: the encoder folds
+  a frame that repeats the one before into that frame's time, so the play
+  lasts as long. The answer carries an `animation` object with `frame_count`,
+  `duration_ms` and `posters`, listed like `renditions`. `?async=true` is a
   `400 async_not_supported`.
 - `GET /api/v1/{kind}` — authenticated listing of that collection, paged with
   `limit` (default 50, max 200) and `offset`, and returning `total`. Also
