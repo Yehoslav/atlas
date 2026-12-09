@@ -445,14 +445,7 @@ impl ImageProcessor {
             .magick_name()
             .ok_or_else(|| MediaError::Invalid("The file is not an image.".to_owned()))?;
         let input = format!("{magick_format}:{}", input_path.display());
-        let formats = Self::generation_formats(formats, dimensions.opaque);
-        if formats.is_empty() {
-            return Err(MediaError::Invalid(
-                "The image has transparency, and the configured rendition formats cannot \
-                 store it. Configure png, webp, avif or jxl."
-                    .to_owned(),
-            ));
-        }
+        let formats = self.output_formats(formats, &dimensions)?;
         let mut records = Vec::new();
         let mut previous_width = 0;
 
@@ -555,6 +548,75 @@ impl ImageProcessor {
 
 /// What an animated original is made of and how it is converted.
 impl ImageProcessor {
+    /// The formats one source's renditions are written in, in the order the
+    /// encoders are invoked.
+    ///
+    /// A still is written in the configured formats that can hold it. An
+    /// animation is written in the configured animated formats this build
+    /// round-trips, plus its poster: the first frame, as JPEG when that frame
+    /// is opaque and as PNG when it is not, whatever the configuration says.
+    /// A poster is what link previews, product cards and reduced-motion
+    /// readers display, and those need the formats every client reads.
+    ///
+    /// An animation that stops after a fixed number of plays is written only
+    /// in the formats whose round trip kept that number: an AVIF sequence
+    /// has no field for it, and a banner that plays once must not become one
+    /// that never stops.
+    pub fn output_formats(
+        &self,
+        configured: &[RenditionFormat],
+        dimensions: &ImageDimensions,
+    ) -> Result<Vec<RenditionFormat>, MediaError> {
+        let Some(animation) = dimensions.animation else {
+            let formats = Self::generation_formats(configured, dimensions.opaque);
+            if formats.is_empty() {
+                return Err(MediaError::Invalid(
+                    "The image has transparency, and the configured rendition formats cannot \
+                     store it. Configure png, webp, avif or jxl."
+                        .to_owned(),
+                ));
+            }
+            return Ok(formats);
+        };
+        let support = &self.animation_support;
+        let animated: Vec<RenditionFormat> = RenditionFormat::ANIMATED
+            .into_iter()
+            .filter(|format| configured.contains(format) && support.renditions.contains(format))
+            .collect();
+        if animated.is_empty() {
+            return Err(MediaError::Invalid(
+                "No configured rendition format can hold an animation on this instance. \
+                 Configure webp or avif."
+                    .to_owned(),
+            ));
+        }
+        let mut formats: Vec<RenditionFormat> = animated
+            .iter()
+            .copied()
+            .filter(|format| {
+                !animation.plays_a_fixed_number_of_times()
+                    || support.keeps_loop_count.contains(format)
+            })
+            .collect();
+        if formats.is_empty() {
+            return Err(MediaError::Invalid(format!(
+                "The animation plays a fixed number of times, and {} cannot keep that number \
+                 on this instance. Configure webp.",
+                animated
+                    .iter()
+                    .map(|format| format.key())
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            )));
+        }
+        formats.push(if dimensions.opaque {
+            RenditionFormat::Jpeg
+        } else {
+            RenditionFormat::Png
+        });
+        Ok(formats)
+    }
+
     /// Check what an animated file's container declares against the
     /// animation caps, before anything decodes it.
     ///
@@ -1661,9 +1723,10 @@ fn has_delegate(configure: &str, wanted: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        AnimationLimits, AnimationReport, AnimationSupport, ContainerAnimation, ImageProcessor,
-        MediaError, SRGB_PROFILE, detect_multiframe, has_delegate, parse_animation_report,
-        parse_dimensions, read_formats, read_write_formats, scan_animation, validate_signature,
+        AnimationLimits, AnimationReport, AnimationSupport, ContainerAnimation, ImageDimensions,
+        ImageProcessor, MediaError, SRGB_PROFILE, SourceAnimation, detect_multiframe, has_delegate,
+        parse_animation_report, parse_dimensions, read_formats, read_write_formats, scan_animation,
+        validate_signature,
     };
     use crate::model::{RenditionFormat, RenditionRecord, SourceFormat};
     use std::path::Path;
@@ -2872,6 +2935,76 @@ pub(crate) mod tests {
             }
             other => panic!("expected a pixel budget refusal, got {other:?}"),
         }
+    }
+
+    /// An animation with a fixed play count is written only in formats that
+    /// keep it, and refused when none can; the poster follows the first
+    /// frame's opacity, whatever the configuration lists.
+    #[test]
+    fn animated_output_formats_follow_support_play_count_and_opacity() {
+        let processor = ImageProcessor::new(
+            "magick".to_owned(),
+            std::path::PathBuf::from("/tmp/sRGB.icc"),
+            40_000_000,
+            12_000,
+            Duration::from_secs(45),
+        )
+        .with_animation_support(AnimationSupport {
+            sources: vec![SourceFormat::Gif, SourceFormat::Webp, SourceFormat::Avif],
+            renditions: vec![RenditionFormat::Webp, RenditionFormat::Avif],
+            keeps_loop_count: vec![RenditionFormat::Webp],
+        });
+        let dimensions = |opaque, loop_count| ImageDimensions {
+            width: 64,
+            height: 48,
+            opaque,
+            animation: Some(SourceAnimation {
+                frames: 3,
+                loop_count,
+            }),
+        };
+        let all = RenditionFormat::ALL;
+        assert_eq!(
+            processor
+                .output_formats(&all, &dimensions(true, Some(0)))
+                .unwrap(),
+            [
+                RenditionFormat::Webp,
+                RenditionFormat::Avif,
+                RenditionFormat::Jpeg
+            ]
+        );
+        assert_eq!(
+            processor
+                .output_formats(&all, &dimensions(false, None))
+                .unwrap(),
+            [
+                RenditionFormat::Webp,
+                RenditionFormat::Avif,
+                RenditionFormat::Png
+            ]
+        );
+        assert_eq!(
+            processor
+                .output_formats(&all, &dimensions(true, Some(3)))
+                .unwrap(),
+            [RenditionFormat::Webp, RenditionFormat::Jpeg]
+        );
+        assert!(matches!(
+            processor.output_formats(&[RenditionFormat::Avif], &dimensions(true, Some(3))),
+            Err(MediaError::Invalid(_))
+        ));
+        // A poster does not need JPEG configured.
+        assert_eq!(
+            processor
+                .output_formats(&[RenditionFormat::Webp], &dimensions(true, Some(0)))
+                .unwrap(),
+            [RenditionFormat::Webp, RenditionFormat::Jpeg]
+        );
+        assert!(matches!(
+            processor.output_formats(&[RenditionFormat::Jpeg], &dimensions(true, Some(0))),
+            Err(MediaError::Invalid(_))
+        ));
     }
 
     #[test]
