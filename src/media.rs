@@ -870,9 +870,9 @@ pub struct ContainerAnimation {
 pub fn scan_animation(format: SourceFormat, bytes: &[u8]) -> Option<ContainerAnimation> {
     match format {
         SourceFormat::Webp => webp_frames(bytes),
+        SourceFormat::Avif => avif_frames(bytes),
         SourceFormat::Png => png_frames(bytes),
         SourceFormat::Jpeg
-        | SourceFormat::Avif
         | SourceFormat::Jxl
         | SourceFormat::Heic
         | SourceFormat::Pdf
@@ -1004,6 +1004,84 @@ fn png_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
         }
     }
     Some(held)
+}
+
+/// An AVIF sequence's frames: the samples of its picture track, timed by the
+/// track's `stts` in its `mdhd` timescale, on the canvas its `tkhd` states.
+/// An AVIF without a movie track is one still item. A sequence has no field
+/// for a play count that this reads, so `loop_count` is `None`.
+fn avif_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
+    if !validate_signature(SourceFormat::Avif, bytes) {
+        return None;
+    }
+    let still = ContainerAnimation {
+        frames: 1,
+        width: 0,
+        height: 0,
+        duration_ms: 0,
+        loop_count: None,
+    };
+    let Some(moov) = box_range(bytes, 0, bytes.len(), b"moov") else {
+        return Some(still);
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    let mut scan = moov.start;
+    while let Some(trak) = box_range(bytes, scan, moov.end, b"trak") {
+        scan = trak.end;
+        let Some(mdia) = box_range(bytes, trak.start, trak.end, b"mdia") else {
+            continue;
+        };
+        let picture = box_range(bytes, mdia.start, mdia.end, b"hdlr").is_some_and(|hdlr| {
+            hdlr.end - hdlr.start >= 12
+                && matches!(&bytes[hdlr.start + 8..hdlr.start + 12], b"pict" | b"vide")
+        });
+        if !picture {
+            continue;
+        }
+        let tkhd = box_range(bytes, trak.start, trak.end, b"tkhd")?;
+        // Width and height close the box as 16.16 fixed point, whatever
+        // its version.
+        if tkhd.end - tkhd.start < 8 {
+            return None;
+        }
+        let width = u32_at(tkhd.end - 8)? >> 16;
+        let height = u32_at(tkhd.end - 4)? >> 16;
+        let mdhd = box_range(bytes, mdia.start, mdia.end, b"mdhd")?;
+        let timescale = match bytes.get(mdhd.start)? {
+            0 => u32_at(mdhd.start + 12)?,
+            _ => u32_at(mdhd.start + 20)?,
+        };
+        let minf = box_range(bytes, mdia.start, mdia.end, b"minf")?;
+        let stbl = box_range(bytes, minf.start, minf.end, b"stbl")?;
+        let stsz = box_range(bytes, stbl.start, stbl.end, b"stsz")?;
+        let frames = u32_at(stsz.start + 8)?;
+        let mut ticks = 0_u64;
+        if let Some(stts) = box_range(bytes, stbl.start, stbl.end, b"stts") {
+            let entries = u32_at(stts.start + 4)? as usize;
+            let mut at = stts.start + 8;
+            for _ in 0..entries {
+                if at + 8 > stts.end {
+                    break;
+                }
+                ticks += u64::from(u32_at(at)?) * u64::from(u32_at(at + 4)?);
+                at += 8;
+            }
+        }
+        return Some(ContainerAnimation {
+            frames: frames.max(1),
+            width,
+            height,
+            duration_ms: if timescale == 0 {
+                0
+            } else {
+                ticks * 1000 / u64::from(timescale)
+            },
+            loop_count: None,
+        });
+    }
+    Some(still)
 }
 
 pub async fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
@@ -2126,6 +2204,63 @@ pub(crate) mod tests {
         assert_eq!(
             (held.frames, held.duration_ms, held.loop_count),
             (1, 0, None)
+        );
+    }
+
+    /// An ISOBMFF box: big-endian size, type, body.
+    fn iso_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut bytes = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(kind);
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    #[test]
+    fn an_avif_sequence_is_counted_and_timed_from_its_picture_track() {
+        let mut tkhd = vec![0; 76];
+        tkhd.extend_from_slice(&(320_u32 << 16).to_be_bytes());
+        tkhd.extend_from_slice(&(240_u32 << 16).to_be_bytes());
+        let mut mdhd = vec![0; 12];
+        mdhd.extend_from_slice(&1000_u32.to_be_bytes());
+        mdhd.extend_from_slice(&[0; 8]);
+        let mut hdlr = vec![0; 8];
+        hdlr.extend_from_slice(b"pict");
+        hdlr.extend_from_slice(&[0; 12]);
+        let mut stts = vec![0, 0, 0, 0];
+        stts.extend_from_slice(&2_u32.to_be_bytes());
+        for (count, delta) in [(2_u32, 100_u32), (1, 250)] {
+            stts.extend_from_slice(&count.to_be_bytes());
+            stts.extend_from_slice(&delta.to_be_bytes());
+        }
+        let mut stsz = vec![0; 8];
+        stsz.extend_from_slice(&3_u32.to_be_bytes());
+        let stbl = iso_box(
+            b"stbl",
+            &[iso_box(b"stts", &stts), iso_box(b"stsz", &stsz)].concat(),
+        );
+        let minf = iso_box(b"minf", &stbl);
+        let mdia = iso_box(
+            b"mdia",
+            &[iso_box(b"mdhd", &mdhd), iso_box(b"hdlr", &hdlr), minf].concat(),
+        );
+        let trak = iso_box(b"trak", &[iso_box(b"tkhd", &tkhd), mdia].concat());
+        let mut bytes = iso_box(b"ftyp", b"avis\0\0\0\0avismif1");
+        bytes.extend(iso_box(b"moov", &trak));
+
+        assert_eq!(
+            scan_animation(SourceFormat::Avif, &bytes).unwrap(),
+            ContainerAnimation {
+                frames: 3,
+                width: 320,
+                height: 240,
+                duration_ms: 450,
+                loop_count: None,
+            }
+        );
+        let still = iso_box(b"ftyp", b"avif\0\0\0\0avifmif1");
+        assert_eq!(
+            scan_animation(SourceFormat::Avif, &still).unwrap().frames,
+            1
         );
     }
 }
