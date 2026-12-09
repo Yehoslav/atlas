@@ -2014,13 +2014,15 @@ pub(super) async fn summary(
     };
     let images = for_kind(Kind::Image);
     let documents = for_kind(Kind::Document);
+    let animations = for_kind(Kind::Animation);
     let total = CollectionSummary {
-        count: images.count + documents.count,
-        bytes: images.bytes + documents.bytes,
+        count: images.count + documents.count + animations.count,
+        bytes: images.bytes + documents.bytes + animations.bytes,
     };
     Ok(Json(SummaryResponse {
         images,
         documents,
+        animations,
         total,
         rendition_widths: state.config().variant_widths.clone(),
         data_dir_free_bytes: free_bytes,
@@ -2136,6 +2138,7 @@ pub(super) async fn list_formats(
     Ok(Json(FormatsResponse {
         images: for_kind(Kind::Image),
         documents: for_kind(Kind::Document),
+        animations: for_kind(Kind::Animation),
     }))
 }
 
@@ -2155,12 +2158,17 @@ pub(super) struct AcceptedFormats {
 pub(super) struct FormatsResponse {
     images: AcceptedFormats,
     documents: AcceptedFormats,
+    /// What this instance's startup probe proved its ImageMagick build reads
+    /// and writes as timed sequences, and can render: an empty list when no
+    /// configured rendition format holds an animation.
+    animations: AcceptedFormats,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct SummaryResponse {
     images: CollectionSummary,
     documents: CollectionSummary,
+    animations: CollectionSummary,
     total: CollectionSummary,
     /// The widths this instance generates renditions at.
     ///
