@@ -870,8 +870,8 @@ pub struct ContainerAnimation {
 pub fn scan_animation(format: SourceFormat, bytes: &[u8]) -> Option<ContainerAnimation> {
     match format {
         SourceFormat::Webp => webp_frames(bytes),
+        SourceFormat::Png => png_frames(bytes),
         SourceFormat::Jpeg
-        | SourceFormat::Png
         | SourceFormat::Avif
         | SourceFormat::Jxl
         | SourceFormat::Heic
@@ -935,6 +935,73 @@ fn webp_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
             return None;
         }
         held.frames = 1;
+    }
+    Some(held)
+}
+
+/// An APNG's frames: `acTL` declares the count and the plays, each frame
+/// has an `fcTL` with its delay, and `IHDR` is the canvas. A PNG without an
+/// `acTL` is one still frame, whatever `fcTL` chunks it carries, as decoders
+/// read it.
+fn png_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let u32_at = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    let mut held = ContainerAnimation {
+        frames: 1,
+        width: 0,
+        height: 0,
+        duration_ms: 0,
+        loop_count: None,
+    };
+    let mut declared = None;
+    let mut controls = 0_u32;
+    let mut offset = 8;
+    while offset + 12 <= bytes.len() {
+        let size = u32_at(offset)? as usize;
+        let payload = offset + 8;
+        let end = offset.saturating_add(12 + size);
+        if end > bytes.len() {
+            break;
+        }
+        match &bytes[offset + 4..offset + 8] {
+            b"IHDR" if size >= 8 => {
+                held.width = u32_at(payload)?;
+                held.height = u32_at(payload + 4)?;
+            }
+            b"acTL" if size >= 8 => {
+                declared = Some(u32_at(payload)?);
+                held.loop_count = Some(u32_at(payload + 4)?);
+            }
+            b"fcTL" if size >= 26 => {
+                controls = controls.saturating_add(1);
+                let numerator = u64::from(u16::from_be_bytes([
+                    bytes[payload + 20],
+                    bytes[payload + 21],
+                ]));
+                let denominator =
+                    match u16::from_be_bytes([bytes[payload + 22], bytes[payload + 23]]) {
+                        0 => 100,
+                        denominator => u64::from(denominator),
+                    };
+                held.duration_ms += numerator * 1000 / denominator;
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        offset = end;
+    }
+    match declared {
+        // The larger of the declaration and the frames actually present: a
+        // lying header is exactly what the scan is for.
+        Some(declared) => held.frames = declared.max(controls).max(1),
+        None => {
+            held.duration_ms = 0;
+            held.loop_count = None;
+        }
     }
     Some(held)
 }
@@ -2001,5 +2068,64 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(still.frames, 1);
         assert!(scan_animation(SourceFormat::Webp, &webp_of(&[])).is_none());
+    }
+
+    /// A PNG chunk: big-endian length, type, payload and a CRC nobody checks.
+    fn png_chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut chunk = (payload.len() as u32).to_be_bytes().to_vec();
+        chunk.extend_from_slice(kind);
+        chunk.extend_from_slice(payload);
+        chunk.extend_from_slice(&[0; 4]);
+        chunk
+    }
+
+    fn fctl(numerator: u16, denominator: u16) -> Vec<u8> {
+        let mut payload = vec![0; 20];
+        payload.extend_from_slice(&numerator.to_be_bytes());
+        payload.extend_from_slice(&denominator.to_be_bytes());
+        payload.extend_from_slice(&[0, 0]);
+        png_chunk(b"fcTL", &payload)
+    }
+
+    #[test]
+    fn an_apng_is_counted_timed_and_looped_from_its_chunks() {
+        let mut ihdr = 32_u32.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&16_u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut actl = 2_u32.to_be_bytes().to_vec();
+        actl.extend_from_slice(&4_u32.to_be_bytes());
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        for chunk in [
+            png_chunk(b"IHDR", &ihdr),
+            png_chunk(b"acTL", &actl),
+            // A zero denominator means hundredths.
+            fctl(25, 0),
+            fctl(1, 4),
+            png_chunk(b"IEND", &[]),
+        ] {
+            bytes.extend(chunk);
+        }
+        assert_eq!(
+            scan_animation(SourceFormat::Png, &bytes).unwrap(),
+            ContainerAnimation {
+                frames: 2,
+                width: 32,
+                height: 16,
+                duration_ms: 500,
+                loop_count: Some(4),
+            }
+        );
+
+        // Without an animation header it is one still picture, whatever else
+        // it carries.
+        let mut still = b"\x89PNG\r\n\x1a\n".to_vec();
+        still.extend(png_chunk(b"IHDR", &ihdr));
+        still.extend(fctl(10, 100));
+        still.extend(fctl(10, 100));
+        let held = scan_animation(SourceFormat::Png, &still).unwrap();
+        assert_eq!(
+            (held.frames, held.duration_ms, held.loop_count),
+            (1, 0, None)
+        );
     }
 }
