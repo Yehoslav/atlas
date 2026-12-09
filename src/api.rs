@@ -12983,9 +12983,22 @@ mod tests {
     #[tokio::test]
     async fn an_animation_url_negotiates_and_falls_back_to_the_poster() {
         let directory = tempfile::tempdir().unwrap();
-        let router = app(AppState::new(test_config(directory.path().join("atlas")))
+        let state = AppState::new(test_config(directory.path().join("atlas")))
             .await
-            .unwrap());
+            .unwrap();
+        // Animated AVIF depends on the ImageMagick build: the more modern
+        // format wins a tie only where the probe admitted it.
+        let modern = if state
+            .image_processor()
+            .animation_support()
+            .renditions
+            .contains(&RenditionFormat::Avif)
+        {
+            "image/avif"
+        } else {
+            "image/webp"
+        };
+        let router = app(state);
         let gif = write_animation(
             &directory.path().join("loop.gif"),
             "GIF",
@@ -13008,7 +13021,7 @@ mod tests {
             ),
             (Some("image/webp;q=0,*/*"), "image/jpeg"),
             (Some("image/webp,image/*;q=0.8"), "image/webp"),
-            (Some("image/avif,image/webp,*/*;q=0.8"), "image/webp"),
+            (Some("image/avif,image/webp,*/*;q=0.8"), modern),
             (Some("image/png,image/jpeg"), "image/jpeg"),
             (Some("image/gif"), "image/jpeg"),
             (Some("text/html"), "image/jpeg"),
