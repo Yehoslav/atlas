@@ -834,7 +834,8 @@ async fn create_asset(
         if let Some(evidence) = detect_multiframe(source_format, &stored) {
             return Err(ApiError::multi_frame(format!(
                 "The file is multi-frame: {evidence}. Atlas refuses multi-frame input \
-                 instead of flattening it to the first frame; upload a single-frame image."
+                 instead of flattening it to the first frame; upload a single-frame image, \
+                 or upload a GIF, animated WebP or animated AVIF to /api/v1/animations."
             )));
         }
     }
