@@ -156,6 +156,20 @@ impl AppState {
             .verify_formats(&config.rendition_formats)
             .await?;
         image_processor.verify_colour_management().await?;
+        // Which animated formats this build really round-trips is proven
+        // here, not read from its format listing; see `probe_animation`.
+        let animation_support = image_processor
+            .probe_animation(&config.data_dir.join("staging"))
+            .await;
+        tracing::info!(
+            sources = ?animation_support.sources.iter().map(|format| format.key()).collect::<Vec<_>>(),
+            renditions = ?animation_support.renditions.iter().map(|format| format.key()).collect::<Vec<_>>(),
+            keeps_loop_count = ?animation_support.keeps_loop_count.iter().map(|format| format.key()).collect::<Vec<_>>(),
+            "animated formats this ImageMagick build round-trips"
+        );
+        let image_processor = image_processor
+            .with_animation_limits(animation_limits(&config))
+            .with_animation_support(animation_support);
 
         let conversion_concurrency = config.conversion_concurrency;
         let state = Self {
@@ -405,6 +419,15 @@ impl AppState {
         }
         *last = Some(Instant::now());
         true
+    }
+}
+
+/// The animation caps a configuration sets for the image processor.
+pub(crate) fn animation_limits(config: &Config) -> media::AnimationLimits {
+    media::AnimationLimits {
+        max_frames: config.max_animation_frames,
+        max_pixels: config.max_animation_pixels,
+        timeout: config.animation_processing_timeout,
     }
 }
 

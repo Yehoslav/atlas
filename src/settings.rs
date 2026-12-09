@@ -235,6 +235,14 @@ async fn apply(state: &AppState) -> Result<(), ApiError> {
         .verify_colour_management()
         .await
         .map_err(invalid_settings)?;
+    // The probe answers from its cache: the executable is startup-only, so
+    // the build it proved is the build still running.
+    let animation_support = processor
+        .probe_animation(&next.data_dir.join("staging"))
+        .await;
+    let processor = processor
+        .with_animation_limits(crate::animation_limits(&next))
+        .with_animation_support(animation_support);
 
     let concurrency = next.conversion_concurrency;
     state.config.store(std::sync::Arc::new(next));
