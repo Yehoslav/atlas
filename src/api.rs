@@ -3089,12 +3089,11 @@ async fn re_encode_staged(
     profiles.sort_unstable();
     profiles.dedup();
 
+    let kind = asset_kind(asset);
     let (dimensions, mut generated) =
-        tokio::time::timeout(state.config().image_processing_timeout, async {
-            let dimensions = state
-                .image_processor()
-                .inspect(&original, source_format, staging)
-                .await?;
+        tokio::time::timeout(processing_timeout(state, kind), async {
+            let dimensions =
+                inspect_original(state, kind, &original, source_format, staging).await?;
             let generated = state
                 .image_processor()
                 .generate(
@@ -3109,7 +3108,7 @@ async fn re_encode_staged(
             Ok::<_, MediaError>((dimensions, generated))
         })
         .await
-        .map_err(|_| ApiError::invalid("Image processing exceeded its time limit."))?
+        .map_err(|_| processing_timed_out(kind))?
         .map_err(map_media_error)?;
     name_for_generation(staging, &mut generated, generation)
         .await
