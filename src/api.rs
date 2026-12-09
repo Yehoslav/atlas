@@ -623,21 +623,28 @@ async fn upload_into(state: AppState, kind: Kind, request: Request) -> Result<Re
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| ApiError::unsupported("Set a supported Content-Type for the file."))?;
+    let accepted = accepted_formats(state, kind);
     let source_format = SourceFormat::parse_content_type(content_type)
-        .filter(|format| kind.accepts(*format))
+        .filter(|format| accepted.contains(format))
         .ok_or_else(|| {
             ApiError::unsupported(match kind {
                 Kind::Image => format!(
                     "The images collection accepts {}. GET /api/v1/formats lists them.",
-                    list_sentence(&accepted_media_types(&accepted_formats(kind)))
+                    list_sentence(&accepted_media_types(&accepted))
                 ),
                 Kind::Document => {
                     "This file type is not accepted. GET /api/v1/formats lists what is.".to_owned()
                 }
+                Kind::Animation if accepted.is_empty() => {
+                    "This instance accepts no animations: its ImageMagick build round-trips no \
+                     animated format, or no configured rendition format (webp, avif) can hold \
+                     one. GET /api/v1/formats lists what it accepts."
+                        .to_owned()
+                }
                 Kind::Animation => format!(
                     "The animations collection accepts {} on this instance. \
                      GET /api/v1/formats lists them.",
-                    list_sentence(&accepted_media_types(&accepted_formats(kind)))
+                    list_sentence(&accepted_media_types(&accepted))
                 ),
             })
         })?;
@@ -1928,12 +1935,26 @@ pub(super) struct CollectionSummary {
 
 /// The formats a collection accepts, in the order they are advertised.
 ///
-/// One list, asked for in two places: the endpoint that tells a consumer what
-/// it may send, and the error that tells one what it may not.
-fn accepted_formats(kind: Kind) -> Vec<SourceFormat> {
+/// One list, asked for in three places: the upload that checks a file
+/// against it, the endpoint that tells a consumer what it may send, and the
+/// error that tells one what it may not.
+///
+/// For animations it is what this instance can actually produce: the formats
+/// the startup probe proved this ImageMagick build round-trips, and nothing
+/// at all when no configured rendition format can hold an animation. Every
+/// format accepted is one the running build can turn into renditions.
+fn accepted_formats(state: &AppState, kind: Kind) -> Vec<SourceFormat> {
+    let processor = state.image_processor();
+    let support = processor.animation_support();
+    let can_render_animations = RenditionFormat::ANIMATED.iter().any(|format| {
+        state.config().rendition_formats.contains(format) && support.renditions.contains(format)
+    });
     SourceFormat::ALL
         .into_iter()
         .filter(|format| kind.accepts(*format))
+        .filter(|format| {
+            kind != Kind::Animation || (can_render_animations && support.sources.contains(format))
+        })
         .collect()
 }
 
@@ -1960,7 +1981,7 @@ pub(super) async fn list_formats(
 ) -> Result<Json<FormatsResponse>, ApiError> {
     authorize(&state, &headers).await?;
     let for_kind = |kind: Kind| -> AcceptedFormats {
-        let formats = accepted_formats(kind);
+        let formats = accepted_formats(&state, kind);
         // The groups a `mime` filter may name for this collection: the type
         // prefixes that actually appear among the formats above.
         let mut groups = formats
