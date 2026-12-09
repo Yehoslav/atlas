@@ -649,6 +649,34 @@ pub(super) async fn upload_document(
     upload_into(state, Kind::Document, request).await
 }
 
+/// Upload into the animations collection.
+///
+/// GIF, animated WebP and animated AVIF, as far as this instance's startup
+/// probe proved its ImageMagick build round-trips them: `GET /api/v1/formats`
+/// lists what it accepts. A still is refused with `422 not_animated`; the
+/// original is stored untouched, and its renditions are animated WebP and
+/// AVIF at the configured widths, plus a poster of the first frame.
+#[utoipa::path(
+    post,
+    path = "/api/v1/animations",
+    request_body(content(("image/*")), description = "The file bytes."),
+    responses((status = 201, description = "Created.", body = AssetResponse),
+        (status = 200, description = "The bytes are already live here; deduplicated.", body = AssetResponse),
+        (status = 400, description = "Invalid request; `async` is not supported here.", body = ErrorResponse),
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
+        (status = 413, description = "The upload is larger than the limit.", body = ErrorResponse),
+        (status = 415, description = "A format this instance does not accept as an animation.", body = ErrorResponse),
+        (status = 422, description = "A single frame, an animation past its caps, or bytes that are not valid media.", body = ErrorResponse),
+        (status = 503, description = "At upload capacity.", body = ErrorResponse),
+        (status = 507, description = "The data volume is below the free-space floor.", body = ErrorResponse))
+)]
+pub(super) async fn upload_animation(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    upload_into(state, Kind::Animation, request).await
+}
+
 /// How many accepted async uploads may wait to convert at once.
 ///
 /// Accepted work is a promise with bytes on disk behind it, so it is bounded
@@ -1720,7 +1748,23 @@ pub(super) async fn list_documents(
     list_collection(state, Kind::Document, headers, params).await
 }
 
-/// The listing itself, shared by both collections.
+#[utoipa::path(
+    get,
+    path = "/api/v1/animations",
+    params(ListParams),
+    responses((status = 200, description = "A page of the collection.", body = ListResponse),
+        (status = 400, description = "Invalid filter.", body = ErrorResponse),
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse))
+)]
+pub(super) async fn list_animations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<ListParams>,
+) -> Result<Json<ListResponse>, ApiError> {
+    list_collection(state, Kind::Animation, headers, params).await
+}
+
+/// The listing itself, shared by every collection.
 async fn list_collection(
     state: AppState,
     kind: Kind,
@@ -8263,6 +8307,7 @@ mod tests {
         let mut expected = vec![
             "/api/v1/assets/by-hash",
             "/api/v1/assets/state",
+            "/api/v1/animations",
             "/api/v1/backups",
             "/api/v1/backups/restore",
             "/api/v1/backups/restore/{upload_id}/apply",
@@ -12206,6 +12251,336 @@ mod tests {
                 "Accept: {accept} names nothing this instance can serve"
             );
             assert_eq!(headers["vary"], "Accept");
+        }
+    }
+
+    /// An animation ImageMagick builds: one 64x48 frame per colour, each
+    /// shown for `delay` hundredths of a second, played `plays` times (`0`
+    /// is forever).
+    fn write_animation(
+        path: &std::path::Path,
+        coder: &str,
+        colours: &[&str],
+        delay: u32,
+        plays: u32,
+    ) -> Vec<u8> {
+        let mut command = Command::new("magick");
+        command.args(["-size", "64x48", "-delay", &delay.to_string()]);
+        for colour in colours {
+            command.arg(format!("xc:{colour}"));
+        }
+        let output = command
+            .args(["-loop", &plays.to_string()])
+            .arg(format!("{coder}:{}", path.display()))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "could not build a {coder} animation: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read(path).unwrap()
+    }
+
+    fn animation_upload(content_type: &str, body: Vec<u8>) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/animations")
+            .header("authorization", "Bearer prototype-test-token")
+            .header("content-type", content_type)
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    /// The media types the animations collection accepts on this instance.
+    async fn accepted_animations(router: &Router) -> Vec<String> {
+        let (status, body) = send(router, authorized("GET", "/api/v1/formats")).await;
+        assert_eq!(status, StatusCode::OK);
+        body["animations"]["formats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|format| format.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// What a served animated file's container holds.
+    fn held(format: SourceFormat, bytes: &[u8]) -> crate::media::ContainerAnimation {
+        crate::media::scan_animation(format, bytes).unwrap()
+    }
+
+    /// Every format the probe admits round-trips: uploaded, it comes back as
+    /// animated renditions with its frames, its timing and its canvas, and a
+    /// rendition downloaded from one asset uploads again as another. A
+    /// format the probe refused is a `415`, so the accepted list and the
+    /// upload cannot disagree on any build.
+    #[tokio::test]
+    async fn every_accepted_animation_format_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let router = app(AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap());
+        let accepted = accepted_animations(&router).await;
+        // Any ImageMagick round-trips these two; a probe that refused them
+        // would make every other assertion here vacuous.
+        assert!(
+            accepted.contains(&"image/gif".to_owned())
+                && accepted.contains(&"image/webp".to_owned()),
+            "{accepted:?}"
+        );
+
+        let candidates = [
+            (SourceFormat::Gif, ["red", "lime", "blue"]),
+            (SourceFormat::Webp, ["red", "yellow", "blue"]),
+            (SourceFormat::Avif, ["red", "lime", "navy"]),
+        ];
+        for (format, colours) in candidates {
+            let bytes = write_animation(
+                &directory
+                    .path()
+                    .join(format!("source.{}", format.extension())),
+                format.animation_magick_name().unwrap(),
+                &colours,
+                10,
+                0,
+            );
+            let (status, body) = send(&router, animation_upload(format.mime_type(), bytes)).await;
+            if !accepted
+                .iter()
+                .any(|accepted| accepted == format.mime_type())
+            {
+                assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{body}");
+                continue;
+            }
+            assert_eq!(status, StatusCode::CREATED, "{format:?}: {body}");
+            assert_eq!(body["kind"], "animation");
+            assert_eq!(body["original"]["width"], 64);
+            assert_eq!(body["original"]["height"], 48);
+            assert_eq!(body["animation"]["frame_count"], 3, "{body}");
+            assert_eq!(body["animation"]["duration_ms"], 300, "{body}");
+
+            let renditions = body["renditions"].as_array().unwrap();
+            assert!(!renditions.is_empty());
+            for rendition in renditions {
+                let formats = rendition["formats"].as_array().unwrap();
+                assert!(!formats.is_empty());
+                for served in formats {
+                    let served = served.as_str().unwrap();
+                    assert!(matches!(served, "webp" | "avif"), "{body}");
+                    let url = format!("{}&format={served}", rendition["url"].as_str().unwrap());
+                    let (status, headers, bytes) = fetch(&router, &url).await;
+                    assert_eq!(status, StatusCode::OK, "{url}");
+                    assert_eq!(headers["content-type"], format!("image/{served}"));
+                    let source = SourceFormat::from_database(served).unwrap();
+                    let held = held(source, &bytes);
+                    assert_eq!(held.frames, 3, "{url}");
+                    assert_eq!(held.duration_ms, 300, "{url}");
+                    assert_eq!(held.width, 64, "{url}");
+                    assert_eq!(held.height, 48, "{url}");
+
+                    // A downloaded rendition is an upload like any other.
+                    let (status, again) = send(
+                        &router,
+                        animation_upload(&format!("image/{served}"), bytes.clone()),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::CREATED, "{url}: {again}");
+                    assert_eq!(again["animation"]["frame_count"], 3);
+                }
+            }
+            for poster in body["animation"]["posters"].as_array().unwrap() {
+                assert_eq!(poster["formats"], json!(["jpeg"]), "{body}");
+                assert!(poster["url"].as_str().unwrap().contains("/poster/w"));
+            }
+        }
+    }
+
+    /// An animation that stops after a fixed number of plays keeps that
+    /// number. Only the formats whose round trip kept it may carry it, so an
+    /// AVIF sequence, which has no field for it, is left out rather than
+    /// turning a banner that plays three times into one that never stops.
+    #[tokio::test]
+    async fn a_fixed_play_count_survives_or_its_format_is_left_out() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        let support = state.image_processor().animation_support().clone();
+        let router = app(state);
+
+        for (plays, colours) in [(3, ["red", "lime"]), (0, ["red", "blue"])] {
+            let bytes = write_animation(
+                &directory.path().join(format!("plays{plays}.gif")),
+                "GIF",
+                &colours,
+                10,
+                plays,
+            );
+            let (status, body) = send(&router, animation_upload("image/gif", bytes)).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let expected: Vec<&str> = RenditionFormat::ANIMATED
+                .into_iter()
+                .filter(|format| support.renditions.contains(format))
+                .filter(|format| plays == 0 || support.keeps_loop_count.contains(format))
+                .map(RenditionFormat::key)
+                .collect();
+            let mut formats: Vec<&str> = body["renditions"][0]["formats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|format| format.as_str().unwrap())
+                .collect();
+            formats.sort_unstable();
+            let mut expected = expected;
+            expected.sort_unstable();
+            assert_eq!(formats, expected, "plays {plays}: {body}");
+
+            let url = format!(
+                "{}&format=webp",
+                body["renditions"][0]["url"].as_str().unwrap()
+            );
+            let (status, _, bytes) = fetch(&router, &url).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                held(SourceFormat::Webp, &bytes).loop_count,
+                Some(plays),
+                "plays {plays}"
+            );
+        }
+    }
+
+    /// The collection is the caller's choice and the bytes are checked
+    /// against it in both directions: a still is not an animation, and an
+    /// animation is not an image. Formats v1 does not take as animations
+    /// stay refused whatever they hold.
+    #[tokio::test]
+    async fn the_animations_collection_and_the_others_refuse_each_others_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        let support = state.image_processor().animation_support().clone();
+        let router = app(state);
+        let path = |name: &str| directory.path().join(name);
+
+        // A still into animations.
+        for (content_type, coder, name) in [
+            ("image/gif", "GIF", "still.gif"),
+            ("image/webp", "WEBP", "still.webp"),
+        ] {
+            let still = write_animation(&path(name), coder, &["red"], 10, 0);
+            let (status, body) = send(&router, animation_upload(content_type, still)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(body["error"]["code"], "not_animated");
+        }
+
+        // An animation into images: a GIF is not an image format at all, and
+        // an animated WebP is turned away with a pointer to where it belongs.
+        let gif = write_animation(&path("moving.gif"), "GIF", &["red", "blue"], 10, 0);
+        let (status, _) = send(&router, upload_request("image/gif", gif.clone())).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let document = Request::builder()
+            .method("POST")
+            .uri("/api/v1/documents")
+            .header("authorization", "Bearer prototype-test-token")
+            .header("content-type", "image/gif")
+            .body(Body::from(gif))
+            .unwrap();
+        let (status, _) = send(&router, document).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let webp = write_animation(&path("moving.webp"), "WEBP", &["red", "blue"], 10, 0);
+        let (status, body) = send(&router, upload_request("image/webp", webp)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"]["code"], "multi_frame_unsupported");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("/api/v1/animations"),
+            "{body}"
+        );
+
+        // JPEG XL and HEIC are not animation formats in v1, whatever the
+        // bytes hold.
+        for (content_type, still) in [
+            (
+                "image/jxl",
+                write_test_image_as(&path("x.jxl"), "8x8", "JXL"),
+            ),
+            (
+                "image/heic",
+                write_test_image_as(&path("x.heic"), "8x8", "HEIC"),
+            ),
+        ] {
+            let (status, _) = send(&router, animation_upload(content_type, still)).await;
+            assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{content_type}");
+        }
+
+        // APNG is taken exactly when the probe proved this build reads it.
+        if let Some(apng) =
+            write_test_animation(&path("moving.png"), "8x8", "APNG", SourceFormat::Png)
+        {
+            let (status, body) = send(&router, animation_upload("image/png", apng)).await;
+            if support.sources.contains(&SourceFormat::Png) {
+                assert_eq!(status, StatusCode::CREATED, "{body}");
+            } else {
+                assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{body}");
+            }
+        }
+
+        // An animation converts while its upload waits.
+        let gif = write_animation(&path("async.gif"), "GIF", &["red", "lime"], 10, 0);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/animations?async=true")
+            .header("authorization", "Bearer prototype-test-token")
+            .header("content-type", "image/gif")
+            .body(Body::from(gif))
+            .unwrap();
+        let (status, body) = send(&router, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "async_not_supported");
+    }
+
+    /// Every animation cap is enforced, and the refusal names the cap, since
+    /// each one is a separate setting.
+    #[tokio::test]
+    async fn an_animation_past_its_caps_is_refused_and_told_which() {
+        let directory = tempfile::tempdir().unwrap();
+        let gif = write_animation(
+            &directory.path().join("three.gif"),
+            "GIF",
+            &["red", "lime", "blue"],
+            10,
+            0,
+        );
+        for (name, adjust, said) in [
+            (
+                "frames",
+                (|config: &mut Config| config.max_animation_frames = 2) as fn(&mut Config),
+                "3 frames",
+            ),
+            (
+                "pixels",
+                |config: &mut Config| config.max_animation_pixels = 64 * 48 * 2,
+                "pixels",
+            ),
+            (
+                "dimension",
+                |config: &mut Config| config.max_image_dimension = 60,
+                "64x48",
+            ),
+        ] {
+            let mut config = test_config(directory.path().join(format!("atlas-{name}")));
+            adjust(&mut config);
+            let router = app(AppState::new(config).await.unwrap());
+            let (status, body) = send(&router, animation_upload("image/gif", gif.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {body}");
+            assert_eq!(body["error"]["code"], "animation_limit_exceeded", "{name}");
+            assert!(
+                body["error"]["message"].as_str().unwrap().contains(said),
+                "{name}: {body}"
+            );
         }
     }
 }
