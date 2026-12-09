@@ -1,7 +1,9 @@
 use std::{
+    collections::HashMap,
     fmt,
     path::{Path, PathBuf},
     process::{Output, Stdio},
+    sync::{LazyLock, Mutex},
     time::Duration,
 };
 
@@ -71,6 +73,7 @@ pub struct ImageProcessor {
     max_dimension: u32,
     timeout: Duration,
     animation_limits: AnimationLimits,
+    animation_support: AnimationSupport,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +130,28 @@ impl Default for AnimationLimits {
     }
 }
 
+/// Which animated formats this ImageMagick build round-trips, as the
+/// startup probe proved them.
+///
+/// Not read from `magick -list format`: its mode letter promises a sequence
+/// for formats whose coder flattens one, or drops its timing, or writes
+/// numbered files instead of the path it was given.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AnimationSupport {
+    /// The formats an animated original may arrive in.
+    pub sources: Vec<SourceFormat>,
+    /// The formats an animated rendition may be written in.
+    pub renditions: Vec<RenditionFormat>,
+    /// The rendition formats whose round trip kept a fixed play count. An
+    /// animation that stops after a few plays is written only in these.
+    pub keeps_loop_count: Vec<RenditionFormat>,
+}
+
+/// Probe results by executable. The build behind a path does not change
+/// while the process runs, and a test suite starts hundreds of instances.
+static ANIMATION_PROBES: LazyLock<Mutex<HashMap<String, AnimationSupport>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 impl ImageProcessor {
     pub fn new(
         executable: String,
@@ -142,12 +167,22 @@ impl ImageProcessor {
             max_dimension,
             timeout,
             animation_limits: AnimationLimits::default(),
+            animation_support: AnimationSupport::default(),
         }
     }
 
     pub fn with_animation_limits(mut self, limits: AnimationLimits) -> Self {
         self.animation_limits = limits;
         self
+    }
+
+    pub fn with_animation_support(mut self, support: AnimationSupport) -> Self {
+        self.animation_support = support;
+        self
+    }
+
+    pub fn animation_support(&self) -> &AnimationSupport {
+        &self.animation_support
     }
 
     pub async fn inspect(
@@ -631,6 +666,113 @@ impl ImageProcessor {
                 loop_count: declared.loop_count,
             }),
         })
+    }
+
+    /// Prove which animated formats this build reads and writes as timed
+    /// sequences.
+    ///
+    /// Each candidate is written as a tiny two-frame fixture with a fixed
+    /// play count, at the exact path asked for, and read back: the frame
+    /// count and nonzero delays must survive, and the play count is noted
+    /// where it does. A format that fails is refused for animations on this
+    /// build, exactly as a build without a JPEG XL writer cannot be
+    /// configured to write JPEG XL. The answer is remembered per
+    /// executable.
+    pub async fn probe_animation(&self, scratch_dir: &Path) -> AnimationSupport {
+        if let Some(known) = ANIMATION_PROBES
+            .lock()
+            .expect("the probe cache is never poisoned")
+            .get(&self.executable)
+        {
+            return known.clone();
+        }
+        let directory = scratch_dir.join("animation-probe");
+        let _ = tokio::fs::remove_dir_all(&directory).await;
+        let mut support = AnimationSupport::default();
+        if let Err(error) = tokio::fs::create_dir_all(&directory).await {
+            tracing::error!(%error, "cannot create a directory for the animation probe; no animated format is accepted");
+            return support;
+        }
+        for format in SourceFormat::ALL {
+            if !Kind::Animation.accepts(format) {
+                continue;
+            }
+            match self.round_trip(format, &directory).await {
+                Ok(keeps_loop_count) => {
+                    support.sources.push(format);
+                    if let Some(rendition) = RenditionFormat::from_key(format.key())
+                        .filter(|rendition| rendition.is_animated())
+                    {
+                        support.renditions.push(rendition);
+                        if keeps_loop_count {
+                            support.keeps_loop_count.push(rendition);
+                        }
+                    }
+                }
+                Err(reason) => tracing::info!(
+                    format = format.key(),
+                    %reason,
+                    "this ImageMagick build does not round-trip the format as an animation"
+                ),
+            }
+        }
+        let _ = tokio::fs::remove_dir_all(&directory).await;
+        ANIMATION_PROBES
+            .lock()
+            .expect("the probe cache is never poisoned")
+            .insert(self.executable.clone(), support.clone());
+        support
+    }
+
+    /// One candidate's round trip: whether the play count survived, or why
+    /// the format failed.
+    async fn round_trip(&self, format: SourceFormat, directory: &Path) -> Result<bool, String> {
+        const PLAYS: u32 = 2;
+        let coder = format.animation_magick_name().ok_or("no animation coder")?;
+        let path = directory.join(format!("probe.{}", format.extension()));
+        self.run(
+            ["-size", "4x4", "-delay", "10", "xc:red", "xc:blue", "-loop"]
+                .map(str::to_owned)
+                .into_iter()
+                .chain([PLAYS.to_string(), format!("{coder}:{}", path.display())]),
+            directory,
+        )
+        .await
+        .map_err(|error| format!("writing failed: {error}"))?;
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|error| format!("the exact path was not written: {error}"))?;
+        let report = self
+            .run(
+                [
+                    format!("{coder}:{}", path.display()),
+                    "-format".to_owned(),
+                    "%T\n".to_owned(),
+                    "info:".to_owned(),
+                ],
+                directory,
+            )
+            .await
+            .map_err(|error| format!("reading failed: {error}"))?;
+        let delays: Vec<&str> = std::str::from_utf8(&report.stdout)
+            .map_err(|_| "unreadable report")?
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        if delays.len() != 2 {
+            return Err(format!("{} frames came back instead of 2", delays.len()));
+        }
+        if !delays
+            .iter()
+            .all(|delay| delay.trim().parse::<u64>().is_ok_and(|delay| delay > 0))
+        {
+            return Err("the frame delays did not survive".to_owned());
+        }
+        let held = scan_animation(format, &bytes).ok_or("the container states no frames")?;
+        if held.frames != 2 {
+            return Err(format!("the container states {} frames", held.frames));
+        }
+        Ok(held.loop_count == Some(PLAYS))
     }
 }
 
@@ -1519,9 +1661,9 @@ fn has_delegate(configure: &str, wanted: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        AnimationLimits, AnimationReport, ContainerAnimation, ImageProcessor, MediaError,
-        SRGB_PROFILE, detect_multiframe, has_delegate, parse_animation_report, parse_dimensions,
-        read_formats, read_write_formats, scan_animation, validate_signature,
+        AnimationLimits, AnimationReport, AnimationSupport, ContainerAnimation, ImageProcessor,
+        MediaError, SRGB_PROFILE, detect_multiframe, has_delegate, parse_animation_report,
+        parse_dimensions, read_formats, read_write_formats, scan_animation, validate_signature,
     };
     use crate::model::{RenditionFormat, RenditionRecord, SourceFormat};
     use std::path::Path;
@@ -2444,6 +2586,19 @@ pub(crate) mod tests {
         );
     }
 
+    /// A real ImageMagick processor writing into `directory`.
+    fn real_processor(directory: &Path) -> ImageProcessor {
+        let profile = directory.join("sRGB.icc");
+        std::fs::write(&profile, SRGB_PROFILE).unwrap();
+        ImageProcessor::new(
+            "magick".to_owned(),
+            profile,
+            40_000_000,
+            12_000,
+            Duration::from_secs(45),
+        )
+    }
+
     /// A GIF built byte by byte: a 4x2 canvas without a global colour table,
     /// an optional looping extension, then one graphic control extension and
     /// one image descriptor per delay.
@@ -2733,5 +2888,98 @@ pub(crate) mod tests {
         // Coalesced frames share the canvas; one that does not is refused.
         assert!(parse_animation_report(b"64 48 True 10\n32 48 True 10\n").is_err());
         assert!(parse_animation_report(b"").is_err());
+    }
+
+    /// The probe's verdict on each candidate is what a round trip through
+    /// the same build says, frame count and delays included — not what the
+    /// mode letter in `magick -list format` claims.
+    #[tokio::test]
+    async fn the_probe_admits_what_round_trips_and_nothing_else() {
+        require_image_magick();
+        let directory = tempfile::tempdir().unwrap();
+        let support = real_processor(directory.path())
+            .probe_animation(directory.path())
+            .await;
+        for (format, coder) in [
+            (SourceFormat::Gif, "GIF"),
+            (SourceFormat::Webp, "WEBP"),
+            (SourceFormat::Avif, "AVIF"),
+            (SourceFormat::Png, "APNG"),
+        ] {
+            let path = directory
+                .path()
+                .join(format!("truth.{}", format.extension()));
+            let wrote = std::process::Command::new("magick")
+                .args(["-size", "4x4", "-delay", "10", "xc:red", "xc:blue"])
+                .arg(format!("{coder}:{}", path.display()))
+                .output()
+                .is_ok_and(|output| output.status.success())
+                && path.exists();
+            let delays = wrote
+                .then(|| {
+                    std::process::Command::new("magick")
+                        .arg(format!("{coder}:{}", path.display()))
+                        .args(["-format", "%T\n", "info:"])
+                        .output()
+                        .ok()
+                })
+                .flatten()
+                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                .unwrap_or_default();
+            let delays: Vec<&str> = delays.lines().collect();
+            let round_trips = delays.len() == 2
+                && delays
+                    .iter()
+                    .all(|delay| delay.parse::<u64>().is_ok_and(|delay| delay > 0));
+            assert_eq!(
+                support.sources.contains(&format),
+                round_trips,
+                "{coder}: the probe and a round trip disagree ({delays:?})"
+            );
+        }
+        assert!(
+            !support.sources.contains(&SourceFormat::Jxl)
+                && !support.sources.contains(&SourceFormat::Heic),
+            "JPEG XL and HEIC are never animation candidates, whatever they round-trip"
+        );
+    }
+
+    /// A build whose listing promises every format but cannot write one of
+    /// them is offered nothing: the listing is never asked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_build_that_cannot_write_sequences_is_offered_no_animations() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("magick");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+             *'-list format'*) printf '  GIF* rw+  GIF\\n WEBP* rw+  WebP\\n AVIF* rw+  AVIF\\n';;\n\
+             *) exit 1;;\n\
+             esac\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let processor = ImageProcessor::new(
+            script.display().to_string(),
+            std::path::PathBuf::from("/tmp/sRGB.icc"),
+            40_000_000,
+            12_000,
+            Duration::from_secs(45),
+        );
+        assert_eq!(
+            processor.probe_animation(directory.path()).await,
+            AnimationSupport::default()
+        );
+        assert!(
+            !directory.path().join("animation-probe").exists(),
+            "the probe cleans up after itself"
+        );
     }
 }

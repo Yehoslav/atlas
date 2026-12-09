@@ -319,6 +319,21 @@ impl RenditionFormat {
         !matches!(self, Self::Jpeg)
     }
 
+    /// The formats an animation's renditions are written in.
+    ///
+    /// An animation's other rendition rows are its poster, the first frame
+    /// as a still, and a poster is only ever JPEG or PNG. The two sets never
+    /// meet, which is what lets one table hold both under its
+    /// `(asset_id, max_width, format)` key, and what tells a row's role from
+    /// its format.
+    pub const ANIMATED: [RenditionFormat; 2] = [Self::Webp, Self::Avif];
+
+    /// Whether this format carries an animation's frames, rather than its
+    /// poster, when the asset is an animation.
+    pub fn is_animated(self) -> bool {
+        Self::ANIMATED.contains(&self)
+    }
+
     /// The configured formats in the order their encoders are invoked.
     ///
     /// JPEG XL comes first because ImageMagick's JXL coder must not see a
