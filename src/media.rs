@@ -908,8 +908,11 @@ impl ImageProcessor {
     /// count and nonzero delays must survive, and the play count is noted
     /// where it does. A format that fails is refused for animations on this
     /// build, exactly as a build without a JPEG XL writer cannot be
-    /// configured to write JPEG XL. The answer is remembered per
-    /// executable.
+    /// configured to write JPEG XL. The answer is remembered per executable
+    /// only when it is definite: a run that failed, timed out or could not
+    /// start may have failed for a passing reason — a busy host, a full
+    /// disk — so that answer is used once and the next settings apply
+    /// probes again.
     pub async fn probe_animation(&self, scratch_dir: &Path) -> AnimationSupport {
         if let Some(known) = ANIMATION_PROBES
             .lock()
@@ -921,6 +924,7 @@ impl ImageProcessor {
         let directory = scratch_dir.join("animation-probe");
         let _ = tokio::fs::remove_dir_all(&directory).await;
         let mut support = AnimationSupport::default();
+        let mut definite = true;
         if let Err(error) = tokio::fs::create_dir_all(&directory).await {
             tracing::error!(%error, "cannot create a directory for the animation probe; no animated format is accepted");
             return support;
@@ -941,26 +945,44 @@ impl ImageProcessor {
                         }
                     }
                 }
-                Err(reason) => tracing::info!(
+                Err(ProbeFailure::Definite(reason)) => tracing::info!(
                     format = format.key(),
                     %reason,
                     "this ImageMagick build does not round-trip the format as an animation"
                 ),
+                Err(ProbeFailure::Passing(reason)) => {
+                    definite = false;
+                    tracing::warn!(
+                        format = format.key(),
+                        %reason,
+                        "the animation probe could not finish a round trip; the format is \
+                         refused until the next settings apply probes again"
+                    );
+                }
             }
         }
         let _ = tokio::fs::remove_dir_all(&directory).await;
-        ANIMATION_PROBES
-            .lock()
-            .expect("the probe cache is never poisoned")
-            .insert(self.executable.clone(), support.clone());
+        if definite {
+            ANIMATION_PROBES
+                .lock()
+                .expect("the probe cache is never poisoned")
+                .insert(self.executable.clone(), support.clone());
+        }
         support
     }
 
     /// One candidate's round trip: whether the play count survived, or why
     /// the format failed.
-    async fn round_trip(&self, format: SourceFormat, directory: &Path) -> Result<bool, String> {
+    async fn round_trip(
+        &self,
+        format: SourceFormat,
+        directory: &Path,
+    ) -> Result<bool, ProbeFailure> {
         const PLAYS: u32 = 2;
-        let coder = format.animation_magick_name().ok_or("no animation coder")?;
+        let definite = |reason: &str| ProbeFailure::Definite(reason.to_owned());
+        let coder = format
+            .animation_magick_name()
+            .ok_or_else(|| definite("no animation coder"))?;
         let path = directory.join(format!("probe.{}", format.extension()));
         self.run(
             ["-size", "4x4", "-delay", "10", "xc:red", "xc:blue", "-loop"]
@@ -970,10 +992,15 @@ impl ImageProcessor {
             directory,
         )
         .await
-        .map_err(|error| format!("writing failed: {error}"))?;
-        let bytes = tokio::fs::read(&path)
-            .await
-            .map_err(|error| format!("the exact path was not written: {error}"))?;
+        .map_err(|error| ProbeFailure::Passing(format!("writing failed: {error}")))?;
+        let bytes = tokio::fs::read(&path).await.map_err(|error| {
+            let reason = format!("the exact path was not written: {error}");
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ProbeFailure::Definite(reason)
+            } else {
+                ProbeFailure::Passing(reason)
+            }
+        })?;
         let report = self
             .run(
                 [
@@ -985,27 +1012,45 @@ impl ImageProcessor {
                 directory,
             )
             .await
-            .map_err(|error| format!("reading failed: {error}"))?;
+            .map_err(|error| ProbeFailure::Passing(format!("reading failed: {error}")))?;
         let delays: Vec<&str> = std::str::from_utf8(&report.stdout)
-            .map_err(|_| "unreadable report")?
+            .map_err(|_| definite("unreadable report"))?
             .lines()
             .filter(|line| !line.trim().is_empty())
             .collect();
         if delays.len() != 2 {
-            return Err(format!("{} frames came back instead of 2", delays.len()));
+            return Err(ProbeFailure::Definite(format!(
+                "{} frames came back instead of 2",
+                delays.len()
+            )));
         }
         if !delays
             .iter()
             .all(|delay| delay.trim().parse::<u64>().is_ok_and(|delay| delay > 0))
         {
-            return Err("the frame delays did not survive".to_owned());
+            return Err(definite("the frame delays did not survive"));
         }
-        let held = scan_animation(format, &bytes).ok_or("the container states no frames")?;
+        let held = scan_animation(format, &bytes)
+            .ok_or_else(|| definite("the container states no frames"))?;
         if held.frames != 2 {
-            return Err(format!("the container states {} frames", held.frames));
+            return Err(ProbeFailure::Definite(format!(
+                "the container states {} frames",
+                held.frames
+            )));
         }
         Ok(held.loop_count == Some(PLAYS))
     }
+}
+
+/// Why one candidate failed the animation probe.
+enum ProbeFailure {
+    /// The build answered, and the answer is no: a file came back with the
+    /// wrong frames or timing, or never reached the exact path.
+    Definite(String),
+    /// A run failed, timed out or could not start. ImageMagick's own time
+    /// limit exits nonzero like a missing coder does, so a failed run is
+    /// never taken as the build's answer.
+    Passing(String),
 }
 
 /// Whether an animated rendition holds the frames its source has.
@@ -3452,5 +3497,45 @@ pub(crate) mod tests {
             !directory.path().join("animation-probe").exists(),
             "the probe cleans up after itself"
         );
+    }
+
+    /// A probe whose runs failed is not remembered: the same executable is
+    /// probed again, and offers what the build round-trips once its runs
+    /// succeed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_probe_run_is_probed_again() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let failing = directory.path().join("failing");
+        std::fs::write(&failing, "").unwrap();
+        let script = directory.path().join("magick");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n[ -e '{}' ] && exit 1\nexec magick \"$@\"\n",
+                failing.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let processor = ImageProcessor::new(
+            script.display().to_string(),
+            std::path::PathBuf::from("/tmp/sRGB.icc"),
+            40_000_000,
+            12_000,
+            Duration::from_secs(45),
+        );
+        assert_eq!(
+            processor.probe_animation(directory.path()).await,
+            AnimationSupport::default()
+        );
+        std::fs::remove_file(&failing).unwrap();
+        let support = processor.probe_animation(directory.path()).await;
+        assert!(support.sources.contains(&SourceFormat::Gif), "{support:?}");
     }
 }

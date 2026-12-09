@@ -236,7 +236,8 @@ async fn apply(state: &AppState) -> Result<(), ApiError> {
         .await
         .map_err(invalid_settings)?;
     // The probe answers from its cache: the executable is startup-only, so
-    // the build it proved is the build still running.
+    // the build it proved is the build still running. A probe whose runs
+    // failed was not cached, and runs again here.
     let animation_support = processor
         .probe_animation(&next.data_dir.join("staging"))
         .await;
