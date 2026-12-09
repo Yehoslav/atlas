@@ -838,6 +838,59 @@ impl ImageProcessor {
     }
 }
 
+/// Make sure one width's run wrote exactly the files it was asked for.
+///
+/// Writing a sequence to a coder that holds one image exits 0 and writes
+/// numbered files — `w640-0.png`, `w640-1.png` — instead of the target. A
+/// missing target or a numbered stray means the run did not do what it was
+/// told, so the strays are removed and the run fails.
+async fn ensure_exact_outputs(
+    staging_dir: &Path,
+    width: u32,
+    outputs: &[(RenditionFormat, PathBuf, String)],
+) -> Result<(), MediaError> {
+    let mut strays = Vec::new();
+    let mut entries = tokio::fs::read_dir(staging_dir).await?;
+    let prefix = format!("w{width}-");
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let numbered = name.strip_prefix(&prefix).is_some_and(|rest| {
+            rest.split_once('.').is_some_and(|(number, extension)| {
+                !number.is_empty()
+                    && number.bytes().all(|byte| byte.is_ascii_digit())
+                    && outputs
+                        .iter()
+                        .any(|(format, _, _)| format.extension() == extension)
+            })
+        });
+        if numbered {
+            strays.push(entry.path());
+        }
+    }
+    let mut missing = false;
+    for (_, path, _) in outputs {
+        if tokio::fs::metadata(path).await.is_err() {
+            missing = true;
+        }
+    }
+    if strays.is_empty() && !missing {
+        return Ok(());
+    }
+    tracing::warn!(
+        width,
+        strays = strays.len(),
+        missing,
+        "ImageMagick did not write the exact rendition paths"
+    );
+    for stray in strays {
+        let _ = tokio::fs::remove_file(stray).await;
+    }
+    Err(MediaError::ProcessFailed)
+}
+
 /// ImageMagick's report on a coalesced animation.
 #[derive(Debug, Eq, PartialEq)]
 struct AnimationReport {
@@ -1724,9 +1777,9 @@ fn has_delegate(configure: &str, wanted: &str) -> bool {
 pub(crate) mod tests {
     use super::{
         AnimationLimits, AnimationReport, AnimationSupport, ContainerAnimation, ImageDimensions,
-        ImageProcessor, MediaError, SRGB_PROFILE, SourceAnimation, detect_multiframe, has_delegate,
-        parse_animation_report, parse_dimensions, read_formats, read_write_formats, scan_animation,
-        validate_signature,
+        ImageProcessor, MediaError, SRGB_PROFILE, SourceAnimation, detect_multiframe,
+        ensure_exact_outputs, has_delegate, parse_animation_report, parse_dimensions, read_formats,
+        read_write_formats, scan_animation, validate_signature,
     };
     use crate::model::{RenditionFormat, RenditionRecord, SourceFormat};
     use std::path::Path;
@@ -3021,6 +3074,33 @@ pub(crate) mod tests {
         // Coalesced frames share the canvas; one that does not is refused.
         assert!(parse_animation_report(b"64 48 True 10\n32 48 True 10\n").is_err());
         assert!(parse_animation_report(b"").is_err());
+    }
+
+    /// A run that wrote numbered files instead of its target, or left the
+    /// target missing, fails, and the strays go.
+    #[tokio::test]
+    async fn numbered_strays_and_missing_targets_fail_a_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("w64.png");
+        let outputs = vec![(RenditionFormat::Png, target.clone(), "w64.png".to_owned())];
+
+        std::fs::write(directory.path().join("w64-0.png"), b"frame").unwrap();
+        std::fs::write(directory.path().join("w64-1.png"), b"frame").unwrap();
+        assert!(matches!(
+            ensure_exact_outputs(directory.path(), 64, &outputs).await,
+            Err(MediaError::ProcessFailed)
+        ));
+        assert!(!directory.path().join("w64-0.png").exists());
+
+        std::fs::write(&target, b"poster").unwrap();
+        ensure_exact_outputs(directory.path(), 64, &outputs)
+            .await
+            .unwrap();
+        // A generation's name is not a numbered stray.
+        std::fs::write(directory.path().join("w64-g2.png"), b"older").unwrap();
+        ensure_exact_outputs(directory.path(), 64, &outputs)
+            .await
+            .unwrap();
     }
 
     /// The probe's verdict on each candidate is what a round trip through
