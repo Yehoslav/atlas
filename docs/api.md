@@ -445,8 +445,10 @@ still served when they are all the asset has at that width.
 ### Animations and their poster
 
 An animation's `/media/{id}/w{width}` negotiates among its animated renditions
-— WebP and AVIF — by the same rules. A client whose `Accept` names neither gets the
-poster at that width instead of a `406`, with
+— WebP and AVIF — by the same rules, except that only a format named outright
+counts. A client whose `Accept` names neither — no header, a wildcard such as
+`image/*` or `*/*`, or `q=0` for both — gets the poster at that width instead
+of a `406` or an animated format it may not play, with
 `Vary: Accept`: an old browser or a crawler still gets a picture, and a page
 never breaks on a client Atlas cannot classify. A named format is never
 answered with the poster: `?format=jpeg` on an animation URL is a `404`,

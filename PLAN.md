@@ -324,8 +324,9 @@ carrying the frames — and the rows gain `frame_count` and `duration_ms`.
   the same resolution and cache rules, so a named `?format=` on the animation
   URL keeps meaning another representation of the animation. The bare
   animation URL serves the poster to a client whose `Accept` names no animated
-  format, rather than a `406`: a page must not break on a client Atlas cannot
-  classify.
+  format outright, rather than a `406`: a page must not break on a client
+  Atlas cannot classify. A missing header or a wildcard names none, because
+  an old browser that cannot play animated WebP sends `image/*`.
 - **The probe.** Which formats are accepted is proven per build at startup:
   a two-frame fixture is written in each candidate format and read back, and
   the frame count, the delays and the loop count decide. The mode letter in

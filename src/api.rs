@@ -4937,8 +4937,9 @@ fn parse_rendition_format(value: &str) -> Result<RenditionFormat, ApiError> {
 /// Also answers whether the choice is final; see [`is_settled`].
 ///
 /// `stills` is an animation's poster, served when the `Accept` header names
-/// no stored representation. Empty for every other asset, which answers
-/// `406` instead.
+/// no stored representation outright: a missing header or a wildcard gets
+/// the poster too; see [`select_named_format`]. Empty for every other asset,
+/// which answers `406` instead.
 #[allow(clippy::too_many_arguments)]
 fn resolve_rendition<'a>(
     state: &AppState,
@@ -4962,7 +4963,11 @@ fn resolve_rendition<'a>(
                 .ok_or_else(|| ApiError::format_not_found(format, &group))?,
             is_exact,
         ),
-        None => match select_format(headers, &group, configured) {
+        None => match if stills.is_empty() {
+            select_format(headers, &group, configured)
+        } else {
+            select_named_format(headers, &group, configured)
+        } {
             Some(selected) => (selected, is_exact),
             None if stills.is_empty() => return Err(ApiError::not_acceptable()),
             // The poster at the same profile, by the same width rules, and
@@ -5169,21 +5174,8 @@ fn select_format<'a>(
     choices: &[&'a RenditionRecord],
     configured: &[RenditionFormat],
 ) -> Option<&'a RenditionRecord> {
-    // A stored format that is no longer configured is still served: a
-    // configuration change does not invalidate an existing URL. Negotiation
-    // prefers the configured set, and only falls back to the whole set when
-    // an old asset has nothing from it at this width.
-    let configured_choices: Vec<&RenditionRecord> = choices
-        .iter()
-        .copied()
-        .filter(|choice| configured.contains(&choice.format))
-        .collect();
-    let candidates: &[&RenditionRecord] = if configured_choices.is_empty() {
-        choices
-    } else {
-        &configured_choices
-    };
-    let fallback = fallback_choice(candidates, configured);
+    let candidates = configured_candidates(choices, configured);
+    let fallback = fallback_choice(&candidates, configured);
     let accept = headers.get(ACCEPT).and_then(|value| value.to_str().ok());
     let Some(accept) = accept else {
         return fallback;
@@ -5192,21 +5184,7 @@ fn select_format<'a>(
     // Honour a format the caller names outright, by quality. A wildcard does
     // not pick between encodings; it says only that some image is acceptable,
     // and then the conventional fallback is the useful answer.
-    let mut selected: Option<(f32, usize, &RenditionRecord)> = None;
-    for choice in candidates {
-        let Some(quality) =
-            accepted_quality(accept, choice.format.mime_type()).filter(|quality| *quality > 0.0)
-        else {
-            continue;
-        };
-        let rank = negotiation_rank(choice.format);
-        if selected.is_none_or(|(best_quality, best_rank, _)| {
-            quality > best_quality || (quality == best_quality && rank < best_rank)
-        }) {
-            selected = Some((quality, rank, choice));
-        }
-    }
-    if let Some((_, _, choice)) = selected {
+    if let Some(choice) = named_choice(accept, &candidates) {
         return Some(choice);
     }
 
@@ -5226,6 +5204,63 @@ fn select_format<'a>(
     }
 
     None
+}
+
+/// Choose an animated rendition only by a format the `Accept` header names
+/// outright, with a quality above zero.
+///
+/// A missing header or a wildcard selects nothing, and the caller serves the
+/// poster: `image/*` is what an old browser that cannot play animated WebP
+/// or AVIF sends, and every browser that can play one names it.
+fn select_named_format<'a>(
+    headers: &HeaderMap,
+    choices: &[&'a RenditionRecord],
+    configured: &[RenditionFormat],
+) -> Option<&'a RenditionRecord> {
+    let accept = headers.get(ACCEPT).and_then(|value| value.to_str().ok())?;
+    named_choice(accept, &configured_candidates(choices, configured))
+}
+
+/// The stored representations negotiation chooses between.
+///
+/// A stored format that is no longer configured is still served: a
+/// configuration change does not invalidate an existing URL. Negotiation
+/// prefers the configured set, and only falls back to the whole set when an
+/// old asset has nothing from it at this width.
+fn configured_candidates<'a>(
+    choices: &[&'a RenditionRecord],
+    configured: &[RenditionFormat],
+) -> Vec<&'a RenditionRecord> {
+    let configured_choices: Vec<&RenditionRecord> = choices
+        .iter()
+        .copied()
+        .filter(|choice| configured.contains(&choice.format))
+        .collect();
+    if configured_choices.is_empty() {
+        choices.to_vec()
+    } else {
+        configured_choices
+    }
+}
+
+/// The candidate whose format `accept` names outright with the highest
+/// quality, ties going to the more modern format.
+fn named_choice<'a>(accept: &str, candidates: &[&'a RenditionRecord]) -> Option<&'a RenditionRecord> {
+    let mut selected: Option<(f32, usize, &RenditionRecord)> = None;
+    for choice in candidates.iter().copied() {
+        let Some(quality) =
+            accepted_quality(accept, choice.format.mime_type()).filter(|quality| *quality > 0.0)
+        else {
+            continue;
+        };
+        let rank = negotiation_rank(choice.format);
+        if selected.is_none_or(|(best_quality, best_rank, _)| {
+            quality > best_quality || (quality == best_quality && rank < best_rank)
+        }) {
+            selected = Some((quality, rank, choice));
+        }
+    }
+    selected.map(|(_, _, choice)| choice)
 }
 
 /// The conventional answer when the caller does not name a format.
@@ -12904,8 +12939,10 @@ mod tests {
     }
 
     /// The bare URL negotiates among the animated renditions. A client whose
-    /// `Accept` names none of them gets the poster rather than a `406`, so a
-    /// page never breaks on a client Atlas cannot classify. A named format
+    /// `Accept` names none of them outright — no header, a wildcard, or only
+    /// formats Atlas does not have — gets the poster rather than a `406` or
+    /// a format it may not play, so a page never breaks on a client Atlas
+    /// cannot classify. A named format
     /// keeps its meaning: another representation of this animation, and a
     /// `404` for one it does not have, the poster's included.
     #[tokio::test]
@@ -12927,9 +12964,16 @@ mod tests {
         let url = format!("/media/{id}/w320");
 
         for (accept, served) in [
-            (None, "image/webp"),
-            (Some("*/*"), "image/webp"),
+            (None, "image/jpeg"),
+            (Some("*/*"), "image/jpeg"),
+            (Some("image/*"), "image/jpeg"),
+            (
+                Some("image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5"),
+                "image/jpeg",
+            ),
+            (Some("image/webp;q=0,*/*"), "image/jpeg"),
             (Some("image/webp,image/*;q=0.8"), "image/webp"),
+            (Some("image/avif,image/webp,*/*;q=0.8"), "image/webp"),
             (Some("image/png,image/jpeg"), "image/jpeg"),
             (Some("image/gif"), "image/jpeg"),
             (Some("text/html"), "image/jpeg"),
