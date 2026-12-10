@@ -140,6 +140,21 @@ async function waitForReRender(atlas, jobId) {
   throw new Error("Timed out waiting for a re-render job.");
 }
 
+/**
+ * @param {AtlasClient} atlas
+ * @param {string} jobId
+ */
+async function waitForPrune(atlas, jobId) {
+  const deadline = Date.now() + 90_000;
+  while (Date.now() < deadline) {
+    const job = await atlas.pruneRenditionsJob(jobId);
+    if (job.state === "completed") return job;
+    if (job.state === "failed") throw new Error(`Prune job failed: ${job.error}`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error("Timed out waiting for a prune job.");
+}
+
 test("the JavaScript client matches the live Atlas HTTP contract", async (context) => {
   const atlas = await startAtlas(context);
 
@@ -217,6 +232,21 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
   const renderJob = await waitForReRender(atlas, asyncRender.job_id);
   assert.equal(renderJob.progress.re_encoded, 1);
 
+  const prune = { ids: [image.id], generations: [image.generation] };
+  const dryRun = await atlas.pruneRenditions(prune);
+  assert.equal(dryRun.results[0]?.outcome, "would_prune");
+  const pruneStarted = await atlas.pruneRenditionsApply(prune);
+  const pruneJob = await waitForPrune(atlas, pruneStarted.job_id);
+  assert.equal(pruneJob.results[0]?.outcome, "pruned");
+  assert.equal(pruneJob.results[0]?.files, dryRun.results[0]?.files);
+  const pruned = await fetch(
+    atlas.mediaUrl({ id: image.id, width: 320, generation: image.generation }),
+  );
+  assert.equal(pruned.status, 410);
+  const gone = await pruned.json();
+  assert.equal(gone.error.code, "generation_pruned");
+  assert.equal(gone.error.details.current_generation, newGeneration + 1);
+
   const document = await atlas.upload(
     "document",
     new Blob([png], { type: "image/png" }),
@@ -277,6 +307,8 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
     ["/api/v1/images/{id}/renditions", "post"],
     ["/api/v1/images/re-render", "post"],
     ["/api/v1/images/re-render/{job_id}", "get"],
+    ["/api/v1/images/prune-renditions", "post"],
+    ["/api/v1/images/prune-renditions/{job_id}", "get"],
     ["/api/v1/assets/state", "post"],
     ["/api/v1/assets/by-hash", "post"],
     ["/api/v1/{kind}/actions", "post"],

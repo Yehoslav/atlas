@@ -6,6 +6,17 @@ Notable changes to `@atlas-media/client` are recorded here. The format follows
 versioned independently of the Atlas service and its releases are tagged
 `js-v<version>`.
 
+## [Unreleased]
+
+### Added
+
+- `pruneRenditions()`, `pruneRenditionsApply()`, and `pruneRenditionsJob()`
+  for `POST /api/v1/images/prune-renditions` and its job status route.
+- `PruneOptions`, `PruneResult`, `PruneDryRun`, `PruneStarted`, and
+  `PruneJob` types, the optional `details` of `ErrorDetail`, and the
+  `generation_pruned`, `rendition_pruned`, `invalid_target`, `invalid_limit`,
+  and `conflicting_prune_modes` error codes.
+
 ## [0.2.1] - 2026-12-07
 
 ### Changed
