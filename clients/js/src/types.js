@@ -4,9 +4,9 @@
  * @typedef {"jxl" | "avif" | "webp" | "jpeg" | "png"} RenditionFormat
  * @typedef {"pin" | "unpin" | "delete" | "restore"} BulkAction
  * @typedef {"asset_changed" | "asset_not_found" | "asset_purged" | "asset_retired" | "data_too_large" | "duplicate_id" | "empty_upload" | "insufficient_storage"} AssetErrorCode
- * @typedef {"async_not_supported" | "backup_in_progress" | "backup_not_found" | "backup_schema_too_new" | "conflicting_re_render_modes" | "job_not_found" | "limit_in_async_mode" | "restore_busy" | "restore_in_progress" | "restore_not_found"} JobErrorCode
- * @typedef {"internal_error" | "invalid_asset_id" | "invalid_asset_ids" | "invalid_backup" | "invalid_content_length" | "invalid_cursor" | "invalid_filename" | "invalid_format" | "invalid_generation" | "invalid_kind" | "invalid_media" | "invalid_mime" | "invalid_order" | "invalid_query" | "invalid_request_body" | "invalid_sha256" | "invalid_sort" | "invalid_state" | "invalid_widths"} InvalidRequestErrorCode
- * @typedef {"multi_frame_unsupported" | "not_acceptable" | "processor_unavailable" | "rendition_format_not_found" | "rendition_not_found" | "generation_not_found" | "too_many_hashes" | "too_many_ids" | "unauthorized" | "unknown_action" | "unknown_asset"} MediaApiErrorCode
+ * @typedef {"async_not_supported" | "backup_in_progress" | "backup_not_found" | "backup_schema_too_new" | "conflicting_prune_modes" | "conflicting_re_render_modes" | "job_not_found" | "limit_in_async_mode" | "restore_busy" | "restore_in_progress" | "restore_not_found"} JobErrorCode
+ * @typedef {"internal_error" | "invalid_asset_id" | "invalid_asset_ids" | "invalid_backup" | "invalid_content_length" | "invalid_cursor" | "invalid_filename" | "invalid_format" | "invalid_generation" | "invalid_kind" | "invalid_limit" | "invalid_media" | "invalid_mime" | "invalid_order" | "invalid_query" | "invalid_request_body" | "invalid_sha256" | "invalid_sort" | "invalid_state" | "invalid_target" | "invalid_widths"} InvalidRequestErrorCode
+ * @typedef {"multi_frame_unsupported" | "not_acceptable" | "processor_unavailable" | "rendition_format_not_found" | "rendition_not_found" | "generation_not_found" | "generation_pruned" | "rendition_pruned" | "too_many_hashes" | "too_many_ids" | "unauthorized" | "unknown_action" | "unknown_asset"} MediaApiErrorCode
  * @typedef {"upload_queue_full" | "upload_too_large" | "unsupported_media_type" | "network_error" | "invalid_response" | "missing_token"} TransportErrorCode
  * @typedef {AssetErrorCode | JobErrorCode | InvalidRequestErrorCode | MediaApiErrorCode | TransportErrorCode} KnownAtlasErrorCode
  * @typedef {KnownAtlasErrorCode | (string & {})} AtlasErrorCode
@@ -14,6 +14,7 @@
  * @typedef {Object} ErrorDetail
  * @property {AtlasErrorCode} code
  * @property {string} message
+ * @property {Record<string, unknown>} [details]
  *
  * @typedef {Object} ErrorEnvelope
  * @property {ErrorDetail} error
@@ -257,6 +258,47 @@
  * @property {string | null} error
  * @property {{total: number, processed: number, re_encoded: number, skipped: number, failed: number}} progress
  * @property {{id: string, outcome: "pending" | "re_encoded" | "skipped" | "failed", generation?: number, error?: ErrorDetail}[]} results
+ *
+ * @typedef {Object} PruneOptions
+ * @property {string[]} [ids]
+ * @property {string} [after]
+ * @property {number} [limit]
+ * @property {number[]} [generations]
+ * @property {boolean} [pruneUnconfiguredFormats]
+ *
+ * @typedef {Object} PruneResult
+ * @property {string} id
+ * @property {"would_prune" | "pruned" | "unchanged" | "skipped" | "failed" | "pending"} outcome
+ * @property {number[]} generations
+ * @property {{generation: number, format: string}[]} formats
+ * @property {{generation: number, max_width: number, format: string}[]} kept
+ * @property {{generation: number, reason: "already_pruned" | "not_found"}[]} skipped_generations
+ * @property {number} files
+ * @property {number} bytes
+ * @property {ErrorDetail | null} error
+ *
+ * @typedef {Object} PruneDryRun
+ * @property {true} dry_run
+ * @property {number} files
+ * @property {number} bytes
+ * @property {PruneResult[]} results
+ * @property {string | null} next
+ * @property {number} remaining
+ *
+ * @typedef {Object} PruneStarted
+ * @property {string} job_id
+ * @property {string | null} next
+ *
+ * @typedef {Object} PruneJob
+ * @property {string} job_id
+ * @property {"queued" | "running" | "completed" | "failed"} state
+ * @property {number} created_at
+ * @property {number} updated_at
+ * @property {string | null} error
+ * @property {number[]} generations
+ * @property {boolean} prune_unconfigured_formats
+ * @property {{total: number, processed: number, pruned: number, unchanged: number, skipped: number, failed: number, files: number, bytes: number}} progress
+ * @property {PruneResult[]} results
  *
  * @typedef {Object} ListOptions
  * @property {string} [state]

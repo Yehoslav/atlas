@@ -68,7 +68,7 @@ async fn create(
     let _backup_guard = state.backup_lock.clone().try_lock_owned().map_err(|_| {
         ApiError::conflict(
             "backup_in_progress",
-            "A backup or trash purge is already running; wait for it to finish.",
+            "A backup, trash purge or rendition prune is already running; wait for it to finish.",
         )
     })?;
 

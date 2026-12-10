@@ -155,6 +155,25 @@ test("camelCase re-render options map to the wire contract", async () => {
   });
 });
 
+test("camelCase prune options map to the wire contract", async () => {
+  /** @type {unknown[]} */
+  const bodies = [];
+  const atlas = client((_url, init) => {
+    bodies.push(JSON.parse(String(init.body)));
+    return Response.json({ job_id: "job-id", next: null }, { status: 202 });
+  });
+  await atlas.pruneRenditions({ ids: ["asset-id"], generations: [1, 2] });
+  await atlas.pruneRenditionsApply({
+    after: "cursor",
+    limit: 10,
+    pruneUnconfiguredFormats: true,
+  });
+  assert.deepEqual(bodies, [
+    { dry_run: true, ids: ["asset-id"], generations: [1, 2] },
+    { dry_run: false, after: "cursor", limit: 10, prune_unconfigured_formats: true },
+  ]);
+});
+
 test("Atlas errors preserve structured code, status and response body", async () => {
   const atlas = client(() =>
     Response.json(

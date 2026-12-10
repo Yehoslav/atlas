@@ -6,6 +6,7 @@ pub struct ApiError {
     status: StatusCode,
     code: &'static str,
     detail: String,
+    details: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -17,6 +18,11 @@ pub(crate) struct ErrorResponse {
 pub(crate) struct ErrorDetail {
     code: &'static str,
     message: String,
+    /// Machine-readable facts about the error, present only for codes that
+    /// document them, such as `generation_pruned` and `rendition_pruned`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    details: Option<serde_json::Value>,
 }
 
 impl ApiError {
@@ -25,7 +31,14 @@ impl ApiError {
             status,
             code,
             detail: detail.into(),
+            details: None,
         }
+    }
+
+    /// Attach machine-readable facts to the error body.
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(details);
+        self
     }
 
     pub fn bad_request(code: &'static str, detail: impl Into<String>) -> Self {
@@ -114,6 +127,33 @@ impl ApiError {
             "generation_not_found",
             format!(
                 "The asset has no rendition generation {requested}; its current generation is {current}."
+            ),
+        )
+    }
+
+    /// The URL names a generation the asset had, until a caller pruned it.
+    ///
+    /// `410` rather than `404`: the bytes existed and were removed on
+    /// purpose, and a cache or a crawler should drop the URL instead of
+    /// retrying it.
+    pub fn generation_pruned(requested: u32, current: u32) -> Self {
+        Self::new(
+            StatusCode::GONE,
+            "generation_pruned",
+            format!(
+                "Rendition generation {requested} was pruned; the current generation is {current}."
+            ),
+        )
+    }
+
+    /// The URL names a format the generation had, until a caller pruned it.
+    pub fn rendition_pruned(format: crate::model::RenditionFormat, generation: u32) -> Self {
+        Self::new(
+            StatusCode::GONE,
+            "rendition_pruned",
+            format!(
+                "The {} renditions of generation {generation} were pruned; ask for a stored format instead.",
+                format.key()
             ),
         )
     }
@@ -235,6 +275,7 @@ impl IntoResponse for ApiError {
         let status = self.status;
         let code = self.code;
         let detail = self.detail;
+        let details = self.details;
         match status.is_server_error() {
             true => tracing::error!(%status, code, %detail, "API request failed"),
             false => tracing::warn!(%status, code, %detail, "API request rejected"),
@@ -243,6 +284,7 @@ impl IntoResponse for ApiError {
             error: ErrorDetail {
                 code,
                 message: detail,
+                details,
             },
         };
         let mut response = (status, Json(response)).into_response();
@@ -257,6 +299,14 @@ impl IntoResponse for ApiError {
                 response.headers_mut().insert(
                     axum::http::header::VARY,
                     axum::http::HeaderValue::from_static("Accept"),
+                );
+            }
+            // A pruned URL can come back: restoring an older backup restores
+            // its bytes. No cache may hold the refusal.
+            StatusCode::GONE => {
+                response.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("no-store"),
                 );
             }
             _ => {}

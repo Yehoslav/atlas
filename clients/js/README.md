@@ -95,6 +95,12 @@ with `?async=true`; it can return an asset immediately or an `UploadAccepted`
 job handle. `reRender()` and `reRenderAsync()` are separate methods for the
 synchronous page and detached-job forms.
 
+`pruneRenditions({ ids, generations, pruneUnconfiguredFormats })` is the dry
+run: it reports per image what would be removed and changes nothing.
+`pruneRenditionsApply()` takes the same options and starts the job that
+deletes; poll it with `pruneRenditionsJob(jobId)`. A URL that names a pruned
+generation or format answers `410` with `error.details`.
+
 Live deployment settings are available through `settings()`,
 `updateSettings(patch)`, and `deleteSettings()`. They require an
 operator-equivalent token: a caller can lower safety limits and change

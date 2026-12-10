@@ -196,6 +196,69 @@ pub struct ReRenderJobItemRow {
     pub error_message: Option<String>,
 }
 
+/// One rendition row as a prune sees it, from either rendition table.
+///
+/// The format stays the stored key, so a row this build cannot read still
+/// keeps its file referenced, and a pruned generation takes it along.
+#[derive(Clone, Debug)]
+pub struct PruneRow {
+    pub generation: u32,
+    pub max_width: u32,
+    pub format: String,
+    pub bytes: u64,
+    /// The file the row names. A row without one gets the legacy name every
+    /// reader resolves it to, or `None` if its format is unreadable too.
+    pub file_name: Option<String>,
+}
+
+/// What a prune decides from, read from one snapshot.
+#[derive(Debug)]
+pub struct PruneInventory {
+    pub kind: Option<Kind>,
+    pub state: AssetState,
+    pub generation: u32,
+    pub current: Vec<PruneRow>,
+    pub superseded: Vec<PruneRow>,
+    /// Generations with at least one pruned rendition.
+    pub pruned_generations: Vec<u32>,
+}
+
+/// A rendition row a prune removes, and the tombstone it leaves.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PruneKey {
+    pub generation: u32,
+    pub max_width: u32,
+    pub format: String,
+    pub file_name: String,
+}
+
+/// One prune job as stored. Progress is derived from the items.
+#[derive(Debug)]
+pub struct PruneJobRow {
+    pub id: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub state: ReRenderJobState,
+    pub error: Option<String>,
+    /// The requested generations, as a JSON array.
+    pub generations: String,
+    pub prune_unconfigured_formats: bool,
+}
+
+/// One asset's slot in a prune job, in selection order.
+#[derive(Debug)]
+pub struct PruneJobItemRow {
+    pub position: i64,
+    pub id: String,
+    pub outcome: String,
+    /// The item's result as JSON, once it has one.
+    pub result: Option<String>,
+}
+
+/// The file a `renditions` row names, with the legacy name migration 0003
+/// backfilled for a row that still has none.
+const RENDITION_FILE_NAME: &str = "COALESCE(file_name, 'w' || width || '.' || CASE format WHEN 'jpeg' THEN 'jpg' ELSE format END)";
+
 /// The lifecycle of an asynchronous upload conversion.
 ///
 /// There is no `queued` state apart from `converting`: an accepted upload is
@@ -2123,6 +2186,10 @@ impl Store {
             .bind(id.as_str())
             .execute(&mut *transaction)
             .await?;
+        sqlx::query("DELETE FROM pruned_renditions WHERE asset_id = ?")
+            .bind(id.as_str())
+            .execute(&mut *transaction)
+            .await?;
         let result = sqlx::query("UPDATE assets SET purged_at = ? WHERE id = ?")
             .bind(now)
             .bind(id.as_str())
@@ -2224,6 +2291,438 @@ impl Store {
 
 /// Decode an upload job row. A row that does not parse is corruption, not a
 /// miss: a status poll must not read a damaged job as an unknown one.
+impl Store {
+    /// An asset's generation, state and every rendition row and tombstone,
+    /// from one read transaction, so a prune plans against one snapshot.
+    pub async fn prune_inventory(
+        &self,
+        id: &AssetId,
+    ) -> Result<Option<PruneInventory>, StoreError> {
+        let mut transaction = self.pool.load().begin().await?;
+        let row = sqlx::query(
+            "SELECT kind, source_format, deleted_at, purged_at, generation
+             FROM assets WHERE id = ?",
+        )
+        .bind(id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let kind = match row.try_get::<Option<String>, _>("kind")? {
+            Some(value) => Kind::from_key(&value),
+            None => row
+                .try_get::<String, _>("source_format")
+                .ok()
+                .and_then(|value| SourceFormat::from_database(&value))
+                .map(SourceFormat::kind),
+        };
+        let state = state_from(&row);
+        let generation = stored_u32(&row, "generation")?;
+
+        let current = sqlx::query(
+            "SELECT max_width, width, format, bytes, file_name
+             FROM renditions WHERE asset_id = ? ORDER BY max_width ASC, format ASC",
+        )
+        .bind(id.as_str())
+        .fetch_all(&mut *transaction)
+        .await?
+        .iter()
+        .map(|row| prune_row(row, generation))
+        .collect::<Result<Vec<_>, _>>()?;
+        let superseded = sqlx::query(
+            "SELECT generation, max_width, width, format, bytes, file_name
+             FROM superseded_renditions WHERE asset_id = ?
+             ORDER BY generation ASC, max_width ASC, format ASC",
+        )
+        .bind(id.as_str())
+        .fetch_all(&mut *transaction)
+        .await?
+        .iter()
+        .map(|row| prune_row(row, stored_u32(row, "generation")?))
+        .collect::<Result<Vec<_>, _>>()?;
+        let pruned_generations = sqlx::query(
+            "SELECT DISTINCT generation FROM pruned_renditions
+             WHERE asset_id = ? ORDER BY generation ASC",
+        )
+        .bind(id.as_str())
+        .fetch_all(&mut *transaction)
+        .await?
+        .iter()
+        .map(|row| stored_u32(row, "generation"))
+        .collect::<Result<Vec<_>, StoreError>>()?;
+        transaction.commit().await?;
+
+        Ok(Some(PruneInventory {
+            kind,
+            state,
+            generation,
+            current,
+            superseded,
+            pruned_generations,
+        }))
+    }
+
+    /// Remove the planned rows and leave their tombstones, in one
+    /// transaction, and answer with the planned files no remaining row of
+    /// the asset names.
+    ///
+    /// The caller unlinks those files after this commits: a crash in between
+    /// leaves files that only tombstones name, which startup removes, rather
+    /// than rows whose files are gone. `None` means the asset is no longer
+    /// live at `generation`, or a planned row is no longer there; nothing was
+    /// changed.
+    pub async fn prune_renditions(
+        &self,
+        id: &AssetId,
+        generation: u32,
+        rows: &[PruneKey],
+        now: i64,
+    ) -> Result<Option<Vec<String>>, StoreError> {
+        let mut transaction = self.pool.load().begin_with("BEGIN IMMEDIATE").await?;
+        let live = sqlx::query(
+            "SELECT 1 FROM assets
+             WHERE id = ? AND generation = ? AND deleted_at IS NULL AND purged_at IS NULL",
+        )
+        .bind(id.as_str())
+        .bind(i64::from(generation))
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if live.is_none() {
+            return Ok(None);
+        }
+
+        for row in rows {
+            let deleted = if row.generation == generation {
+                sqlx::query(
+                    "DELETE FROM renditions WHERE asset_id = ? AND max_width = ? AND format = ?",
+                )
+                .bind(id.as_str())
+                .bind(i64::from(row.max_width))
+                .bind(&row.format)
+                .execute(&mut *transaction)
+                .await?
+            } else {
+                sqlx::query(
+                    "DELETE FROM superseded_renditions
+                     WHERE asset_id = ? AND generation = ? AND max_width = ? AND format = ?",
+                )
+                .bind(id.as_str())
+                .bind(i64::from(row.generation))
+                .bind(i64::from(row.max_width))
+                .bind(&row.format)
+                .execute(&mut *transaction)
+                .await?
+            };
+            if deleted.rows_affected() == 0 {
+                return Ok(None);
+            }
+            // A format pruned again after it was configured and generated
+            // once more keeps one tombstone, with the latest time and file.
+            sqlx::query(
+                "INSERT INTO pruned_renditions
+                    (asset_id, generation, max_width, format, file_name, pruned_at)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (asset_id, generation, max_width, format)
+                 DO UPDATE SET file_name = excluded.file_name, pruned_at = excluded.pruned_at",
+            )
+            .bind(id.as_str())
+            .bind(i64::from(row.generation))
+            .bind(i64::from(row.max_width))
+            .bind(&row.format)
+            .bind(&row.file_name)
+            .bind(now)
+            .execute(&mut *transaction)
+            .await?;
+        }
+
+        // Profiles that share an actual width share its files, so a file is
+        // only free once no remaining row of the asset names it.
+        let referenced: std::collections::HashSet<String> = sqlx::query(&format!(
+            "SELECT {RENDITION_FILE_NAME} AS name FROM renditions WHERE asset_id = ?
+             UNION SELECT file_name AS name FROM superseded_renditions WHERE asset_id = ?"
+        ))
+        .bind(id.as_str())
+        .bind(id.as_str())
+        .fetch_all(&mut *transaction)
+        .await?
+        .iter()
+        .map(|row| row.try_get::<String, _>("name"))
+        .collect::<Result<_, _>>()?;
+        transaction.commit().await?;
+
+        let mut files: Vec<String> = rows
+            .iter()
+            .map(|row| row.file_name.clone())
+            .filter(|name| !referenced.contains(name))
+            .collect();
+        files.sort_unstable();
+        files.dedup();
+        Ok(Some(files))
+    }
+
+    /// When a rendition of `generation` was last pruned, in `format` or, with
+    /// `None`, in any format. `None` if nothing there was pruned.
+    pub async fn pruned_at(
+        &self,
+        id: &AssetId,
+        generation: u32,
+        format: Option<RenditionFormat>,
+    ) -> Result<Option<i64>, StoreError> {
+        let format = format.map(RenditionFormat::key);
+        let row = sqlx::query(
+            "SELECT MAX(pruned_at) FROM pruned_renditions
+             WHERE asset_id = ? AND generation = ? AND (? IS NULL OR format = ?)",
+        )
+        .bind(id.as_str())
+        .bind(i64::from(generation))
+        .bind(format)
+        .bind(format)
+        .fetch_one(&**self.pool.load())
+        .await?;
+        Ok(row.try_get::<Option<i64>, _>(0)?)
+    }
+
+    /// The superseded generations whose rows are still stored, ascending.
+    pub async fn superseded_generations(&self, id: &AssetId) -> Result<Vec<u32>, StoreError> {
+        sqlx::query(
+            "SELECT DISTINCT generation FROM superseded_renditions
+             WHERE asset_id = ? ORDER BY generation ASC",
+        )
+        .bind(id.as_str())
+        .fetch_all(&**self.pool.load())
+        .await?
+        .iter()
+        .map(|row| stored_u32(row, "generation"))
+        .collect()
+    }
+
+    /// Files a tombstone names that no rendition row of its asset names any
+    /// more, for every asset that still has storage: what a prune that was
+    /// interrupted between its commit and its unlinks left behind.
+    pub async fn unreferenced_pruned_files(&self) -> Result<Vec<(String, String)>, StoreError> {
+        sqlx::query(&format!(
+            "SELECT DISTINCT p.asset_id, p.file_name FROM pruned_renditions p
+             JOIN assets a ON a.id = p.asset_id
+             WHERE a.purged_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM renditions
+                   WHERE asset_id = p.asset_id AND {RENDITION_FILE_NAME} = p.file_name)
+               AND NOT EXISTS (SELECT 1 FROM superseded_renditions
+                   WHERE asset_id = p.asset_id AND file_name = p.file_name)
+             ORDER BY p.asset_id, p.file_name"
+        ))
+        .fetch_all(&**self.pool.load())
+        .await?
+        .iter()
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .collect()
+    }
+
+    /// Persist a prune job and one pending item per selected asset, in one
+    /// transaction, so a job is never half-created.
+    pub async fn create_prune_job(
+        &self,
+        id: &str,
+        created_at: i64,
+        generations: &str,
+        prune_unconfigured_formats: bool,
+        items: &[AssetId],
+    ) -> Result<(), StoreError> {
+        let mut transaction = self.pool.load().begin().await?;
+        sqlx::query(
+            "INSERT INTO prune_jobs
+                (id, created_at, updated_at, state, generations, prune_unconfigured_formats)
+             VALUES (?, ?, ?, 'queued', ?, ?)",
+        )
+        .bind(id)
+        .bind(created_at)
+        .bind(created_at)
+        .bind(generations)
+        .bind(prune_unconfigured_formats)
+        .execute(&mut *transaction)
+        .await?;
+        for (position, asset_id) in items.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO prune_job_items (job_id, position, id, outcome)
+                 VALUES (?, ?, ?, 'pending')",
+            )
+            .bind(id)
+            .bind(i64::try_from(position).unwrap_or(i64::MAX))
+            .bind(asset_id.as_str())
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// A prune job and its items in selection order, or `None` if Atlas has
+    /// never heard of the id.
+    pub async fn prune_job(
+        &self,
+        id: &str,
+    ) -> Result<Option<(PruneJobRow, Vec<PruneJobItemRow>)>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, created_at, updated_at, state, error, generations,
+                    prune_unconfigured_formats
+             FROM prune_jobs WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&**self.pool.load())
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let state = row.try_get::<String, _>("state")?;
+        let job = PruneJobRow {
+            id: row.try_get("id")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+            state: ReRenderJobState::from_key(&state).ok_or_else(|| {
+                StoreError::Corrupt(format!("prune job has unknown state {state:?}"))
+            })?,
+            error: row.try_get("error")?,
+            generations: row.try_get("generations")?,
+            prune_unconfigured_formats: row.try_get("prune_unconfigured_formats")?,
+        };
+        let items = sqlx::query(
+            "SELECT position, id, outcome, result
+             FROM prune_job_items WHERE job_id = ? ORDER BY position ASC",
+        )
+        .bind(id)
+        .fetch_all(&**self.pool.load())
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(PruneJobItemRow {
+                position: row.try_get("position")?,
+                id: row.try_get("id")?,
+                outcome: row.try_get("outcome")?,
+                result: row.try_get("result")?,
+            })
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(Some((job, items)))
+    }
+
+    /// Prune jobs a restarted process picks up again.
+    pub async fn resumable_prune_jobs(&self) -> Result<Vec<String>, StoreError> {
+        sqlx::query(
+            "SELECT id FROM prune_jobs
+             WHERE state IN ('queued', 'running') ORDER BY created_at ASC",
+        )
+        .fetch_all(&**self.pool.load())
+        .await?
+        .into_iter()
+        .map(|row| row.try_get::<String, _>("id").map_err(StoreError::Database))
+        .collect()
+    }
+
+    /// Claim a prune job; zero rows means it is terminal or gone.
+    pub async fn mark_prune_job_running(
+        &self,
+        id: &str,
+        updated_at: i64,
+    ) -> Result<u64, StoreError> {
+        let result = sqlx::query(
+            "UPDATE prune_jobs SET state = 'running', updated_at = ?
+             WHERE id = ? AND state IN ('queued', 'running')",
+        )
+        .bind(updated_at)
+        .bind(id)
+        .execute(&**self.pool.load())
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Record one item's outcome and result, and move the job's `updated_at`.
+    pub async fn update_prune_job_item(
+        &self,
+        job_id: &str,
+        position: i64,
+        updated_at: i64,
+        outcome: &str,
+        result: &str,
+    ) -> Result<(), StoreError> {
+        let mut transaction = self.pool.load().begin().await?;
+        sqlx::query(
+            "UPDATE prune_job_items SET outcome = ?, result = ?
+             WHERE job_id = ? AND position = ?",
+        )
+        .bind(outcome)
+        .bind(result)
+        .bind(job_id)
+        .bind(position)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query("UPDATE prune_jobs SET updated_at = ? WHERE id = ?")
+            .bind(updated_at)
+            .bind(job_id)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Move a prune job to a terminal state, unless it already is in one.
+    pub async fn finish_prune_job(
+        &self,
+        id: &str,
+        updated_at: i64,
+        state: ReRenderJobState,
+        error: Option<&str>,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE prune_jobs SET state = ?, error = ?, updated_at = ?
+             WHERE id = ? AND state IN ('queued', 'running')",
+        )
+        .bind(state.key())
+        .bind(error)
+        .bind(updated_at)
+        .bind(id)
+        .execute(&**self.pool.load())
+        .await?;
+        Ok(())
+    }
+
+    /// Drop terminal prune jobs last touched before `before`, the same
+    /// retention bargain as re-render jobs.
+    pub async fn delete_old_prune_jobs(&self, before: i64) -> Result<usize, StoreError> {
+        let result = sqlx::query(
+            "DELETE FROM prune_jobs
+             WHERE state IN ('completed', 'failed') AND updated_at < ?",
+        )
+        .bind(before)
+        .execute(&**self.pool.load())
+        .await?;
+        Ok(result.rows_affected() as usize)
+    }
+}
+
+/// A non-negative integer column that must fit a `u32`.
+fn stored_u32(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<u32, StoreError> {
+    let value: i64 = row.try_get(column)?;
+    u32::try_from(value)
+        .map_err(|_| StoreError::Corrupt(format!("{column} {value} is out of range")))
+}
+
+fn prune_row(row: &sqlx::sqlite::SqliteRow, generation: u32) -> Result<PruneRow, StoreError> {
+    let format: String = row.try_get("format")?;
+    let width = stored_u32(row, "width")?;
+    let file_name = match row.try_get::<Option<String>, _>("file_name")? {
+        Some(name) => Some(name),
+        None => RenditionFormat::from_database(&format)
+            .map(|known| format!("w{width}.{}", known.extension())),
+    };
+    Ok(PruneRow {
+        generation,
+        max_width: stored_u32(row, "max_width")?,
+        bytes: row.try_get::<i64, _>("bytes")?.max(0) as u64,
+        format,
+        file_name,
+    })
+}
+
 fn upload_job_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<UploadJobRow, StoreError> {
     let id: String = row.try_get("id")?;
     let corrupt = |what: &str| StoreError::Corrupt(format!("upload job {id:?} has {what}"));

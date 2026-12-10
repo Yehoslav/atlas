@@ -138,6 +138,26 @@ export class AtlasClient {
     reRenderJob(jobId: string, { signal }?: {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").ReRenderJob>;
+    /**
+     * Report what pruning would remove, without changing anything.
+     * @param {import("./types.d.ts").PruneOptions & {signal?: AbortSignal}} options
+     * @returns {Promise<import("./types.d.ts").PruneDryRun>}
+     */
+    pruneRenditions(options: import("./types.d.ts").PruneOptions & {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").PruneDryRun>;
+    /**
+     * Start a detached job that deletes what `pruneRenditions()` reports.
+     * @param {import("./types.d.ts").PruneOptions & {signal?: AbortSignal}} options
+     * @returns {Promise<import("./types.d.ts").PruneStarted>}
+     */
+    pruneRenditionsApply(options: import("./types.d.ts").PruneOptions & {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").PruneStarted>;
+    /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").PruneJob>} */
+    pruneRenditionsJob(jobId: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").PruneJob>;
     /** @param {string[]} ids @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").StateResponse>} */
     states(ids: string[], { signal }?: {
         signal?: AbortSignal;

@@ -306,6 +306,60 @@ export class AtlasClient {
     );
   }
 
+  /**
+   * Report what pruning would remove, without changing anything.
+   * @param {import("./types.js").PruneOptions & {signal?: AbortSignal}} options
+   * @returns {Promise<import("./types.js").PruneDryRun>}
+   */
+  async pruneRenditions(options) {
+    return /** @type {Promise<import("./types.js").PruneDryRun>} */ (
+      this.#pruneRequest(options, true)
+    );
+  }
+
+  /**
+   * Start a detached job that deletes what `pruneRenditions()` reports.
+   * @param {import("./types.js").PruneOptions & {signal?: AbortSignal}} options
+   * @returns {Promise<import("./types.js").PruneStarted>}
+   */
+  async pruneRenditionsApply(options) {
+    return /** @type {Promise<import("./types.js").PruneStarted>} */ (
+      this.#pruneRequest(options, false)
+    );
+  }
+
+  /**
+   * @param {import("./types.js").PruneOptions & {signal?: AbortSignal}} options
+   * @param {boolean} dryRun
+   * @returns {Promise<import("./types.js").PruneDryRun | import("./types.js").PruneStarted>}
+   */
+  async #pruneRequest(options, dryRun) {
+    /** @type {Record<string, unknown>} */
+    const body = { dry_run: dryRun };
+    if (options.ids !== undefined) body.ids = options.ids;
+    if (options.after !== undefined) body.after = options.after;
+    if (options.limit !== undefined) body.limit = options.limit;
+    if (options.generations !== undefined) body.generations = options.generations;
+    if (options.pruneUnconfiguredFormats !== undefined) {
+      body.prune_unconfigured_formats = options.pruneUnconfiguredFormats;
+    }
+    const response = await this.#send("/api/v1/images/prune-renditions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: options.signal,
+    });
+    return readJson(response);
+  }
+
+  /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").PruneJob>} */
+  async pruneRenditionsJob(jobId, { signal } = {}) {
+    return this.#getJson(
+      `/api/v1/images/prune-renditions/${encodePathPart(jobId)}`,
+      signal,
+    );
+  }
+
   /** @param {string[]} ids @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").StateResponse>} */
   async states(ids, { signal } = {}) {
     return /** @type {Promise<import("./types.js").StateResponse>} */ (

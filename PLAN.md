@@ -127,7 +127,7 @@ media files and media metadata only.
   thing with a longer URL. The superseded rows are kept in their own table, so
   the change is additive and the current generation stays in `renditions`.
   The cost is disk: every generation's files are kept until the asset is
-  purged.
+  purged, or until the consumer prunes them.
   A bulk re-render walks the live images a page per request; the endpoint also
   accepts explicit ID batches with an optional expected generation, and the
   same selection may be accepted as an asynchronous job. If an asset is already
@@ -151,6 +151,23 @@ media files and media metadata only.
   process runs its own accepted work under the same conversion bounds as
   everything else, with no external queue and no multi-instance coordination —
   those remain deferred.
+
+  Pruning (issue #55) reclaims that disk without changing the promise. Only
+  the consumer knows whether it still holds an old generation's URLs or an
+  explicit `?format=` URL for a format the instance no longer generates, so
+  pruning is never automatic: the caller lists the superseded generations to
+  remove, or asks for the unconfigured formats, sees a dry run, and applies
+  it as a job with the re-render job's lifecycle. The current generation and
+  the configured formats are never selected, and a format is not pruned at a
+  width where it is the only rendition, because the width's URL would then
+  fall back to another width's bytes. Removed widths are not pruned at all:
+  a consumer that only needs small renditions uploads a small original, and
+  Atlas stores no upscaled copies. A pruned rendition leaves a tombstone, so
+  its URL answers `410` rather than `404`; the rows and tombstones commit in
+  one transaction before the files are unlinked, and the tombstone names the
+  file, so an interrupted unlink finishes at startup. A prune runs under the
+  per-asset conversion lock and the backup lock, so it never races a
+  re-encode or a backup's file copy.
 
   A first-time image upload may be detached the same way (issue #30), because
   a gallery or a feed import otherwise holds one request per image for every
@@ -511,6 +528,11 @@ collections.
   selection is accepted as a job: `202` with a `job_id` (up to 1000 items),
   polled at `GET /api/v1/images/re-render/{job_id}` for state, progress and
   per-asset results, surviving restarts and resuming from pending items.
+- `POST /api/v1/images/prune-renditions` — authenticated removal of named
+  superseded generations and of unconfigured formats. A dry run by default;
+  `"dry_run": false` answers `202` with a `job_id`, polled at
+  `GET /api/v1/images/prune-renditions/{job_id}`. Pruned URLs answer `410`
+  `generation_pruned` or `rendition_pruned`.
 - `POST /api/v1/images?async=true` — the image upload with conversion
   detached: intake and refusal stay synchronous, the answer is `202` with the
   reserved `id` and a `job_id`, and `GET /api/v1/uploads/{job_id}` reports

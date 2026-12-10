@@ -3,15 +3,16 @@ export type AssetStateName = "active" | "deleted" | "purged" | "missing";
 export type RenditionFormat = "jxl" | "avif" | "webp" | "jpeg" | "png";
 export type BulkAction = "pin" | "unpin" | "delete" | "restore";
 export type AssetErrorCode = "asset_changed" | "asset_not_found" | "asset_purged" | "asset_retired" | "data_too_large" | "duplicate_id" | "empty_upload" | "insufficient_storage";
-export type JobErrorCode = "async_not_supported" | "backup_in_progress" | "backup_not_found" | "backup_schema_too_new" | "conflicting_re_render_modes" | "job_not_found" | "limit_in_async_mode" | "restore_busy" | "restore_in_progress" | "restore_not_found";
-export type InvalidRequestErrorCode = "internal_error" | "invalid_asset_id" | "invalid_asset_ids" | "invalid_backup" | "invalid_content_length" | "invalid_cursor" | "invalid_filename" | "invalid_format" | "invalid_generation" | "invalid_kind" | "invalid_media" | "invalid_mime" | "invalid_order" | "invalid_query" | "invalid_request_body" | "invalid_sha256" | "invalid_sort" | "invalid_state" | "invalid_widths";
-export type MediaApiErrorCode = "multi_frame_unsupported" | "not_acceptable" | "processor_unavailable" | "rendition_format_not_found" | "rendition_not_found" | "generation_not_found" | "too_many_hashes" | "too_many_ids" | "unauthorized" | "unknown_action" | "unknown_asset";
+export type JobErrorCode = "async_not_supported" | "backup_in_progress" | "backup_not_found" | "backup_schema_too_new" | "conflicting_prune_modes" | "conflicting_re_render_modes" | "job_not_found" | "limit_in_async_mode" | "restore_busy" | "restore_in_progress" | "restore_not_found";
+export type InvalidRequestErrorCode = "internal_error" | "invalid_asset_id" | "invalid_asset_ids" | "invalid_backup" | "invalid_content_length" | "invalid_cursor" | "invalid_filename" | "invalid_format" | "invalid_generation" | "invalid_kind" | "invalid_limit" | "invalid_media" | "invalid_mime" | "invalid_order" | "invalid_query" | "invalid_request_body" | "invalid_sha256" | "invalid_sort" | "invalid_state" | "invalid_target" | "invalid_widths";
+export type MediaApiErrorCode = "multi_frame_unsupported" | "not_acceptable" | "processor_unavailable" | "rendition_format_not_found" | "rendition_not_found" | "generation_not_found" | "generation_pruned" | "rendition_pruned" | "too_many_hashes" | "too_many_ids" | "unauthorized" | "unknown_action" | "unknown_asset";
 export type TransportErrorCode = "upload_queue_full" | "upload_too_large" | "unsupported_media_type" | "network_error" | "invalid_response" | "missing_token";
 export type KnownAtlasErrorCode = AssetErrorCode | JobErrorCode | InvalidRequestErrorCode | MediaApiErrorCode | TransportErrorCode;
 export type AtlasErrorCode = KnownAtlasErrorCode | (string & {});
 export type ErrorDetail = {
     code: AtlasErrorCode;
     message: string;
+    details?: Record<string, unknown> | undefined;
 };
 export type ErrorEnvelope = {
     error: ErrorDetail;
@@ -279,6 +280,66 @@ export type ReRenderJob = {
         generation?: number;
         error?: ErrorDetail;
     }[];
+};
+export type PruneOptions = {
+    ids?: string[] | undefined;
+    after?: string | undefined;
+    limit?: number | undefined;
+    generations?: number[] | undefined;
+    pruneUnconfiguredFormats?: boolean | undefined;
+};
+export type PruneResult = {
+    id: string;
+    outcome: "would_prune" | "pruned" | "unchanged" | "skipped" | "failed" | "pending";
+    generations: number[];
+    formats: {
+        generation: number;
+        format: string;
+    }[];
+    kept: {
+        generation: number;
+        max_width: number;
+        format: string;
+    }[];
+    skipped_generations: {
+        generation: number;
+        reason: "already_pruned" | "not_found";
+    }[];
+    files: number;
+    bytes: number;
+    error: ErrorDetail | null;
+};
+export type PruneDryRun = {
+    dry_run: true;
+    files: number;
+    bytes: number;
+    results: PruneResult[];
+    next: string | null;
+    remaining: number;
+};
+export type PruneStarted = {
+    job_id: string;
+    next: string | null;
+};
+export type PruneJob = {
+    job_id: string;
+    state: "queued" | "running" | "completed" | "failed";
+    created_at: number;
+    updated_at: number;
+    error: string | null;
+    generations: number[];
+    prune_unconfigured_formats: boolean;
+    progress: {
+        total: number;
+        processed: number;
+        pruned: number;
+        unchanged: number;
+        skipped: number;
+        failed: number;
+        files: number;
+        bytes: number;
+    };
+    results: PruneResult[];
 };
 export type ListOptions = {
     state?: string | undefined;
