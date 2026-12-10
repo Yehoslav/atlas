@@ -5659,7 +5659,8 @@ mod tests {
 
     /// The profile widths an image lists in its renditions.
     async fn rendition_widths(router: &Router, id: &str) -> Vec<u64> {
-        let (status, asset) = send(router, authorized("GET", &format!("/api/v1/images/{id}"))).await;
+        let (status, asset) =
+            send(router, authorized("GET", &format!("/api/v1/images/{id}"))).await;
         assert_eq!(status, StatusCode::OK);
         asset["renditions"]
             .as_array()
