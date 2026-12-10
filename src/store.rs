@@ -9,7 +9,8 @@ use sqlx::{
 use crate::{
     ident::AssetId,
     model::{
-        AssetRecord, AssetState, Kind, RenditionFormat, RenditionRecord, SourceFormat, StoredAsset,
+        AssetRecord, AssetState, Frames, Kind, RenditionFormat, RenditionRecord, SourceFormat,
+        StoredAsset,
     },
 };
 
@@ -1007,8 +1008,9 @@ impl Store {
         for rendition in renditions {
             sqlx::query(
                 "INSERT INTO renditions
-                    (asset_id, max_width, width, height, format, bytes, sha256, file_name)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (asset_id, max_width, width, height, format, bytes, sha256, file_name,
+                     frame_count, duration_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(asset.id.as_str())
             .bind(i64::from(rendition.max_width))
@@ -1018,6 +1020,12 @@ impl Store {
             .bind(i64::try_from(rendition.bytes).unwrap_or(i64::MAX))
             .bind(&rendition.sha256)
             .bind(&rendition.file_name)
+            .bind(rendition.frames.map(|frames| i64::from(frames.count)))
+            .bind(
+                rendition
+                    .frames
+                    .map(|frames| i64::try_from(frames.duration_ms).unwrap_or(i64::MAX)),
+            )
             .execute(&mut *connection)
             .await?;
         }
@@ -1046,8 +1054,9 @@ impl Store {
         for rendition in renditions {
             sqlx::query(
                 "INSERT INTO renditions
-                    (asset_id, max_width, width, height, format, bytes, sha256, file_name)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (asset_id, max_width, width, height, format, bytes, sha256, file_name,
+                     frame_count, duration_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(asset_id.as_str())
             .bind(i64::from(rendition.max_width))
@@ -1057,6 +1066,12 @@ impl Store {
             .bind(i64::try_from(rendition.bytes).unwrap_or(i64::MAX))
             .bind(&rendition.sha256)
             .bind(&rendition.file_name)
+            .bind(rendition.frames.map(|frames| i64::from(frames.count)))
+            .bind(
+                rendition
+                    .frames
+                    .map(|frames| i64::try_from(frames.duration_ms).unwrap_or(i64::MAX)),
+            )
             .execute(&mut *transaction)
             .await?;
         }
@@ -1099,8 +1114,10 @@ impl Store {
         // rest instead of being dropped while its file stays on disk.
         sqlx::query(
             "INSERT INTO superseded_renditions
-                (asset_id, generation, max_width, width, height, format, bytes, sha256, file_name)
-             SELECT asset_id, ?, max_width, width, height, format, bytes, sha256, file_name
+                (asset_id, generation, max_width, width, height, format, bytes, sha256, file_name,
+                 frame_count, duration_ms)
+             SELECT asset_id, ?, max_width, width, height, format, bytes, sha256, file_name,
+                    frame_count, duration_ms
              FROM renditions WHERE asset_id = ? AND file_name IS NOT NULL",
         )
         .bind(i64::from(generation))
@@ -1111,7 +1128,8 @@ impl Store {
         // A row without one is read through `to_rendition`, so it gets the
         // same legacy name every reader resolves it to.
         let legacy = sqlx::query(
-            "SELECT asset_id, max_width, width, height, format, bytes, sha256, file_name
+            "SELECT asset_id, max_width, width, height, format, bytes, sha256, file_name,
+                    frame_count, duration_ms
              FROM renditions WHERE asset_id = ? AND file_name IS NULL",
         )
         .bind(asset_id.as_str())
@@ -1129,8 +1147,9 @@ impl Store {
         for rendition in &current {
             sqlx::query(
                 "INSERT INTO superseded_renditions
-                    (asset_id, generation, max_width, width, height, format, bytes, sha256, file_name)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (asset_id, generation, max_width, width, height, format, bytes, sha256, file_name,
+                     frame_count, duration_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(asset_id.as_str())
             .bind(i64::from(generation))
@@ -1141,6 +1160,12 @@ impl Store {
             .bind(i64::try_from(rendition.bytes).unwrap_or(i64::MAX))
             .bind(&rendition.sha256)
             .bind(&rendition.file_name)
+            .bind(rendition.frames.map(|frames| i64::from(frames.count)))
+            .bind(
+                rendition
+                    .frames
+                    .map(|frames| i64::try_from(frames.duration_ms).unwrap_or(i64::MAX)),
+            )
             .execute(&mut *transaction)
             .await?;
         }
@@ -1151,8 +1176,9 @@ impl Store {
         for rendition in renditions {
             sqlx::query(
                 "INSERT INTO renditions
-                    (asset_id, max_width, width, height, format, bytes, sha256, file_name)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (asset_id, max_width, width, height, format, bytes, sha256, file_name,
+                     frame_count, duration_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(asset_id.as_str())
             .bind(i64::from(rendition.max_width))
@@ -1162,6 +1188,12 @@ impl Store {
             .bind(i64::try_from(rendition.bytes).unwrap_or(i64::MAX))
             .bind(&rendition.sha256)
             .bind(&rendition.file_name)
+            .bind(rendition.frames.map(|frames| i64::from(frames.count)))
+            .bind(
+                rendition
+                    .frames
+                    .map(|frames| i64::try_from(frames.duration_ms).unwrap_or(i64::MAX)),
+            )
             .execute(&mut *transaction)
             .await?;
         }
@@ -1179,7 +1211,8 @@ impl Store {
         generation: u32,
     ) -> Result<Vec<RenditionRecord>, StoreError> {
         let rows = sqlx::query(
-            "SELECT asset_id, max_width, width, height, format, bytes, sha256, file_name
+            "SELECT asset_id, max_width, width, height, format, bytes, sha256, file_name,
+                    frame_count, duration_ms
              FROM superseded_renditions WHERE asset_id = ? AND generation = ?
              ORDER BY max_width ASC, format ASC",
         )
@@ -1885,7 +1918,8 @@ impl Store {
         }
 
         let mut query = QueryBuilder::<Sqlite>::new(
-            "SELECT asset_id, max_width, width, height, format, bytes, sha256, file_name
+            "SELECT asset_id, max_width, width, height, format, bytes, sha256, file_name,
+                    frame_count, duration_ms
              FROM renditions WHERE asset_id IN (",
         );
         let mut separated = query.separated(", ");
@@ -1967,7 +2001,8 @@ impl Store {
         };
 
         let rows = sqlx::query(
-            "SELECT asset_id, max_width, width, height, format, bytes, sha256, file_name
+            "SELECT asset_id, max_width, width, height, format, bytes, sha256, file_name,
+                    frame_count, duration_ms
              FROM renditions WHERE asset_id = ? ORDER BY max_width ASC, format ASC",
         )
         .bind(id.as_str())
@@ -2439,8 +2474,23 @@ fn to_rendition(row: sqlx::sqlite::SqliteRow) -> Option<(String, RenditionRecord
             bytes: row.try_get::<i64, _>("bytes").ok()?.max(0) as u64,
             sha256: row.try_get("sha256").ok()?,
             file_name,
+            frames: frames_from(&row),
         },
     ))
+}
+
+/// The frames a rendition row records: both columns, or neither.
+///
+/// A still rendition has neither. A row with only one of them, or with a
+/// value no frame count can be, describes no animation Atlas wrote, so it is
+/// read as a still rather than as an animation with an invented half.
+fn frames_from(row: &sqlx::sqlite::SqliteRow) -> Option<Frames> {
+    let count = row.try_get::<Option<i64>, _>("frame_count").ok()??;
+    let duration_ms = row.try_get::<Option<i64>, _>("duration_ms").ok()??;
+    Some(Frames {
+        count: u32::try_from(count).ok()?,
+        duration_ms: u64::try_from(duration_ms).ok()?,
+    })
 }
 
 fn state_from(row: &sqlx::sqlite::SqliteRow) -> AssetState {
@@ -2475,7 +2525,7 @@ mod tests {
         MIGRATION_FILES,
         ident::{AssetId, DEFAULT_LENGTH},
         model::Kind,
-        model::{AssetRecord, AssetState, RenditionFormat, RenditionRecord, SourceFormat},
+        model::{AssetRecord, AssetState, Frames, RenditionFormat, RenditionRecord, SourceFormat},
     };
 
     fn record(id: &AssetId) -> AssetRecord {
@@ -2506,6 +2556,7 @@ mod tests {
             bytes: 512,
             sha256: "def456".to_owned(),
             file_name: "w320.jpg".to_owned(),
+            frames: None,
         }
     }
 
@@ -3394,6 +3445,60 @@ mod tests {
             "w320.jpg",
             "a superseded row keeps the name it was served under"
         );
+    }
+
+    /// An animated rendition's frames are facts of its bytes. They come back
+    /// as they were written, and a re-encode carries them into the
+    /// generation it supersedes, because that generation's URLs still serve
+    /// those bytes.
+    #[tokio::test]
+    async fn frames_survive_a_read_and_a_supersede() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("atlas.sqlite3"))
+            .await
+            .unwrap();
+        let id = AssetId::generate(DEFAULT_LENGTH).unwrap();
+        let frames = Frames {
+            count: 24,
+            duration_ms: 2_400,
+        };
+        let animated = RenditionRecord {
+            format: RenditionFormat::Webp,
+            file_name: "w320.webp".to_owned(),
+            frames: Some(frames),
+            ..rendition()
+        };
+        store
+            .insert_asset(&record(&id), &[rendition(), animated])
+            .await
+            .unwrap();
+
+        let stored = store.get_asset(&id).await.unwrap().unwrap();
+        let read = |renditions: &[RenditionRecord], format| {
+            renditions
+                .iter()
+                .find(|rendition| rendition.format == format)
+                .unwrap()
+                .frames
+        };
+        assert_eq!(
+            read(&stored.renditions, RenditionFormat::Webp),
+            Some(frames)
+        );
+        assert_eq!(
+            read(&stored.renditions, RenditionFormat::Jpeg),
+            None,
+            "a still rendition has no frames"
+        );
+
+        store
+            .supersede_renditions(&id, 1, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        let superseded = store.superseded_renditions(&id, 1).await.unwrap();
+        assert_eq!(read(&superseded, RenditionFormat::Webp), Some(frames));
+        assert_eq!(read(&superseded, RenditionFormat::Jpeg), None);
     }
 
     #[tokio::test]

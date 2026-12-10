@@ -380,6 +380,7 @@ impl ImageProcessor {
                     bytes,
                     sha256,
                     file_name,
+                    frames: None,
                 });
             }
         }

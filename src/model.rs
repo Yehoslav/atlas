@@ -419,6 +419,17 @@ pub struct RenditionRecord {
     /// File name inside the asset directory, relative to it. Named after the
     /// actual output width, which may be smaller than `max_width`.
     pub file_name: String,
+    /// What the file holds when it is an animation. `None` for a still,
+    /// which is every image rendition and every poster.
+    pub frames: Option<Frames>,
+}
+
+/// The frames an animated file holds, read from its container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Frames {
+    pub count: u32,
+    /// The sum of the frame delays: how long one play of the loop lasts.
+    pub duration_ms: u64,
 }
 
 #[derive(Clone, Debug)]

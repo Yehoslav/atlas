@@ -5137,6 +5137,7 @@ mod tests {
             bytes: 1024,
             sha256: "deadbeef".to_owned(),
             file_name: "w640.jpg".to_owned(),
+            frames: None,
         }
     }
 
