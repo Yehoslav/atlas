@@ -137,10 +137,10 @@ const srcset = buildSrcset(asset.renditions, {
 });
 ```
 
-`buildSrcset()` takes an asset's `renditions` (or an animation's
-`animation.posters`) and describes each entry with `width`, the actual output
-width Atlas produced, rather than `max_width`, the requested profile. Profiles
-that resolve to the same width share one candidate. The authenticated
+`buildSrcset()` takes an asset's `renditions` and describes each entry with
+`width`, the actual output width Atlas produced, rather than `max_width`, the
+requested profile. Profiles that resolve to the same width share one
+candidate. The authenticated
 client also exposes `originalUrl()`, `mediaUrl()`, and `buildSrcset()` bound to
 its `mediaBaseUrl`.
 
