@@ -15,7 +15,8 @@ before this file was added are described by their git tags.
   and `POST /api/v1/animations/{id}/renditions`. Each width gets animated
   WebP and AVIF renditions and a first-frame poster in JPEG or PNG, served at
   `/media/{id}/poster/w{width}`. A bare animation URL whose `Accept` names no
-  animated format serves the poster.
+  animated format serves the poster. Asset metadata and the renditions answer
+  list the posters under `animation.posters`.
 - A startup probe that round-trips each animated format through the running
   ImageMagick; `GET /api/v1/formats` reports what it proved.
 - `ATLAS_MAX_ANIMATION_FRAMES` (300), `ATLAS_MAX_ANIMATION_PIXELS`
