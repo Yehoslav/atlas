@@ -212,17 +212,8 @@
  * @property {Asset | null} asset
  *
  * @typedef {Object} SrcsetEntry
- * @property {number} max_width
  * @property {number} width
- * @property {number} height
  * @property {string} url
- * @property {Partial<Record<RenditionFormat, number>>} bytes
- *
- * @typedef {Object} Srcset
- * @property {string} src
- * @property {string | null} [srcset]
- * @property {SrcsetEntry[]} entries
- * @property {number} generation
  *
  * @typedef {Object} RenditionRefresh
  * @property {string} id
@@ -230,7 +221,6 @@
  * @property {number[]} widths
  * @property {number[]} added
  * @property {Rendition[]} renditions
- * @property {Srcset} srcset
  *
  * @typedef {Object} ReRenderItem
  * @property {string} id

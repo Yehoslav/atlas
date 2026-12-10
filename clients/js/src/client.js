@@ -220,15 +220,6 @@ export class AtlasClient {
     return this.#getJson(`/api/v1/uploads/${encodePathPart(jobId)}`, signal);
   }
 
-  /** @param {string} id @param {{widths?: number[], signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").Srcset>} */
-  async srcset(id, { widths, signal } = {}) {
-    const query = widths ? `?widths=${encodeURIComponent(widths.join(","))}` : "";
-    return this.#getJson(
-      `/api/v1/images/${encodePathPart(id)}/srcset${query}`,
-      signal,
-    );
-  }
-
   /**
    * Add missing profiles, or re-encode into a new generation.
    * @param {string} id
@@ -476,7 +467,7 @@ export class AtlasClient {
   }
 
   /**
-   * Build a srcset from Atlas entries, using this client's media base.
+   * Build a srcset from an asset's renditions, using this client's media base.
    * @param {import("./types.js").SrcsetEntry[]} entries
    * @returns {string}
    */

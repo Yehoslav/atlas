@@ -6,6 +6,20 @@ Notable changes to `@atlas-media/client` are recorded here. The format follows
 versioned independently of the Atlas service and its releases are tagged
 `js-v<version>`.
 
+## [Unreleased]
+
+### Changed
+
+- Target Atlas API compatibility marker `3` (`ATLAS_API = 3`).
+- `buildSrcset()` takes an asset's `renditions` directly and keeps one
+  candidate per actual width. `SrcsetEntry` is now just `{ width, url }`.
+
+### Breaking
+
+- `srcset(id)` and the `Srcset` type are removed, along with `srcset` on
+  `RenditionRefresh`, because Atlas no longer has the srcset route. Build the
+  string with `buildSrcset(asset.renditions)`.
+
 ## [0.2.1] - 2026-12-07
 
 ### Changed

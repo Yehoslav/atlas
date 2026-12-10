@@ -323,15 +323,7 @@ test("client media helpers use the configured, default or relative media base", 
     "https://atlas.example/atlas/media/asset-id/w640?g=2&format=webp",
   );
   assert.equal(
-    defaults.buildSrcset([
-      {
-        max_width: 640,
-        width: 500,
-        height: 300,
-        url: "/media/asset-id/w640?g=2",
-        bytes: { webp: 100 },
-      },
-    ]),
+    defaults.buildSrcset([{ width: 500, url: "/media/asset-id/w640?g=2" }]),
     "https://atlas.example/atlas/media/asset-id/w640?g=2 500w",
   );
 
@@ -451,18 +443,18 @@ test("token wrappers map creation options and revoke by public id", async () => 
   assert.equal(requests[2]?.headers.get("authorization"), "Bearer secret");
 });
 
-test("assertCompatible requires API 2 and an alpha.5-or-later server", () => {
-  assert.equal(assertCompatible({ api: 2, version: "0.1.0-alpha.5" }), true);
+test("assertCompatible requires API 3 and an alpha.5-or-later server", () => {
+  assert.equal(assertCompatible({ api: 3, version: "0.1.0-alpha.5" }), true);
   assert.equal(
-    assertCompatible({ api: 2, version: "0.1.0-alpha.10" }),
+    assertCompatible({ api: 3, version: "0.1.0-alpha.10" }),
     true,
   );
   assert.throws(
-    () => assertCompatible({ api: 1, version: "0.1.0-alpha.5" }),
-    /expected api 2/,
+    () => assertCompatible({ api: 2, version: "0.1.0-alpha.5" }),
+    /expected api 3/,
   );
   assert.throws(
-    () => assertCompatible({ api: 2, version: "0.1.0-alpha.4" }),
+    () => assertCompatible({ api: 3, version: "0.1.0-alpha.4" }),
     /older than the minimum/,
   );
 });

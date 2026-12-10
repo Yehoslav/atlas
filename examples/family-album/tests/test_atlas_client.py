@@ -208,15 +208,13 @@ def test_the_rest_of_the_client_addresses_the_api_consistently():
     client.list_assets("documents", "state=deleted")
     client.summary()
     client.act("documents", "delete", [ASSET_ID])
-    client.srcset(ASSET_ID)
 
     assert session.paths == [
         "/api/v1/documents?state=deleted",
         "/api/v1/summary",
         "/api/v1/documents/actions",
-        f"/api/v1/images/{ASSET_ID}/srcset?widths=320,640,960,1280",
     ]
-    assert session.methods == ["GET", "GET", "POST", "GET"]
+    assert session.methods == ["GET", "GET", "POST"]
 
 
 def test_the_batch_state_call_is_the_one_untyped_path():
@@ -247,13 +245,11 @@ def test_a_listing_and_a_bulk_action_address_one_collection():
     client.list_assets("documents", "limit=10")
     client.act("images", "delete", ["aaaaaaaaaaaaaaaaaaaa"])
     client.summary()
-    client.srcset("aaaaaaaaaaaaaaaaaaaa")
 
     assert session.paths == [
         "/api/v1/documents?limit=10",
         "/api/v1/images/actions",
         "/api/v1/summary",
-        "/api/v1/images/aaaaaaaaaaaaaaaaaaaa/srcset?widths=320,640,960,1280",
     ]
 
 

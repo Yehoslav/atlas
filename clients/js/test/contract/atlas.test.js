@@ -168,12 +168,10 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
   assert.equal(await atlas.find("image", "a".repeat(18)), null);
   assert.equal((await atlas.list("image", { limit: 10 })).total, 1);
 
-  const sourceSet = await atlas.srcset(image.id);
-  assert.ok(sourceSet.entries.length > 0);
-  assert.ok(sourceSet.entries.every((entry) => entry.width > 0));
+  assert.ok(atlas.buildSrcset(image.renditions).includes(`/media/${image.id}/w`));
   const added = await atlas.renditions(image.id);
   assert.equal(added.id, image.id);
-  assert.ok(added.srcset.entries.length > 0);
+  assert.ok(added.renditions.length > 0);
 
   const states = await atlas.states([image.id, "a".repeat(18)]);
   assert.equal(states.assets.find((entry) => entry.id === image.id)?.state, "active");
@@ -273,7 +271,6 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
     ["/api/v1/images", "post"],
     ["/api/v1/documents", "post"],
     ["/api/v1/uploads/{job_id}", "get"],
-    ["/api/v1/images/{id}/srcset", "get"],
     ["/api/v1/images/{id}/renditions", "post"],
     ["/api/v1/images/re-render", "post"],
     ["/api/v1/images/re-render/{job_id}", "get"],

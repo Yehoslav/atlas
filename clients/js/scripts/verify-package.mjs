@@ -96,7 +96,7 @@ try {
     path.join(consumer, "consumer.js"),
     `import { AtlasClient, ATLAS_API, MIN_ATLAS_VERSION } from "@atlas-media/client";
 import { mediaUrl, buildSrcset } from "@atlas-media/client/media";
-if (ATLAS_API !== 2 || MIN_ATLAS_VERSION !== "0.1.0-alpha.5") process.exit(1);
+if (ATLAS_API !== 3 || MIN_ATLAS_VERSION !== "0.1.0-alpha.5") process.exit(1);
 if (typeof AtlasClient !== "function" || typeof buildSrcset !== "function") process.exit(1);
 if (typeof AtlasClient.prototype.settings !== "function" || typeof AtlasClient.prototype.createToken !== "function") process.exit(1);
 if (mediaUrl({ id: "asset", width: 320 }) !== "/media/asset/w320") process.exit(1);
