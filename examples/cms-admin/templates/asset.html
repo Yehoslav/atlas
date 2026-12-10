@@ -30,7 +30,7 @@
         </tbody></table></div>
         {% if srcset %}
         {% set snippet = '<img src="' ~ srcset.src ~ '" srcset="' ~ srcset.srcset ~ '" sizes="100vw" alt="…">' %}
-        <div class="code-snippet"><div class="code-label">Responsive image · from Atlas srcset</div><code>{{ snippet }}</code><button class="copy-button" data-copy="{{ snippet }}">Copy</button></div>
+        <div class="code-snippet"><div class="code-label">Responsive image · from the renditions</div><code>{{ snippet }}</code><button class="copy-button" data-copy="{{ snippet }}">Copy</button></div>
         {% endif %}
         {% else %}<p class="muted">This asset has no image renditions.</p>{% endif %}
       </section>

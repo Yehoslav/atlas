@@ -141,11 +141,6 @@ impl Atlas {
         Ok((status, asset))
     }
 
-    pub async fn srcset(&self, id: &str) -> Result<SrcsetResponse> {
-        validate_id(id)?;
-        self.get_json(&format!("/api/v1/images/{id}/srcset")).await
-    }
-
     async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
         let response = self
             .client
@@ -388,12 +383,6 @@ pub struct ActionResult {
     pub id: String,
     pub status: String,
     pub error: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct SrcsetResponse {
-    pub src: String,
-    pub srcset: String,
 }
 
 #[cfg(test)]

@@ -7,10 +7,10 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
 use minijinja::{Environment, context};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tower_http::services::ServeDir;
 
-use crate::atlas::{Atlas, ListQuery};
+use crate::atlas::{Atlas, ListQuery, RenditionRow};
 use crate::auth::Auth;
 
 #[derive(Clone)]
@@ -241,13 +241,7 @@ async fn asset_detail(
     match state.atlas.asset(&kind, &id).await {
         Ok(asset) => {
             let srcset = if kind == "images" && asset.state == "active" {
-                state.atlas.srcset(&id).await.ok().map(|mut srcset| {
-                    srcset.src = public_media_url(&state.media_url, &srcset.src);
-                    srcset.srcset = srcset
-                        .srcset
-                        .replace("/media/", &format!("{}/media/", state.media_url));
-                    srcset
-                })
+                responsive_image(&state.media_url, &asset.renditions)
             } else {
                 None
             };
@@ -634,6 +628,39 @@ fn public_media_url(base: &str, path: &str) -> String {
     format!("{}{path}", base.trim_end_matches('/'))
 }
 
+/// The `src` and `srcset` a page can paste for an image.
+#[derive(Debug, PartialEq, Serialize)]
+struct ResponsiveImage {
+    src: String,
+    srcset: String,
+}
+
+/// Build the snippet from the renditions, one candidate per actual width.
+fn responsive_image(media_url: &str, renditions: &[RenditionRow]) -> Option<ResponsiveImage> {
+    let mut candidates: Vec<&RenditionRow> = Vec::new();
+    for rendition in renditions {
+        if !candidates.iter().any(|kept| kept.width == rendition.width) {
+            candidates.push(rendition);
+        }
+    }
+    let widest = candidates.iter().max_by_key(|rendition| rendition.width)?;
+    let srcset = candidates
+        .iter()
+        .map(|rendition| {
+            format!(
+                "{} {}w",
+                public_media_url(media_url, &rendition.url),
+                rendition.width
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(ResponsiveImage {
+        src: public_media_url(media_url, &widest.url),
+        srcset,
+    })
+}
+
 fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
     let mut value = bytes as f64;
@@ -672,10 +699,13 @@ mod tests {
     use axum::routing::get;
     use tower::ServiceExt;
 
-    use crate::atlas::Atlas;
+    use crate::atlas::{Atlas, RenditionRow};
     use crate::auth::Auth;
 
-    use super::{AppState, content_type_for, human_bytes, router, safe_next};
+    use super::{
+        AppState, ResponsiveImage, content_type_for, human_bytes, responsive_image, router,
+        safe_next,
+    };
 
     async fn test_app() -> axum::Router {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -868,6 +898,30 @@ mod tests {
     /// `image/png` reaches the page as `image&#x2f;png`.
     fn escaped(media_type: &str) -> String {
         media_type.replace('/', "&#x2f;")
+    }
+
+    /// Profiles that resolve to the same width share one candidate, and every
+    /// URL points at the public media origin.
+    #[test]
+    fn the_snippet_is_built_from_the_renditions() {
+        let row = |max_width: u32, width: u32| RenditionRow {
+            max_width,
+            width,
+            height: width / 2,
+            url: format!("/media/abc/w{max_width}?g=1"),
+            formats: vec!["webp".to_owned()],
+        };
+        assert_eq!(
+            responsive_image(
+                "https://media.example/",
+                &[row(320, 320), row(640, 500), row(960, 500)]
+            ),
+            Some(ResponsiveImage {
+                src: "https://media.example/media/abc/w640?g=1".to_owned(),
+                srcset: "https://media.example/media/abc/w320?g=1 320w, https://media.example/media/abc/w640?g=1 500w".to_owned(),
+            })
+        );
+        assert_eq!(responsive_image("https://media.example", &[]), None);
     }
 
     #[test]

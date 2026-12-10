@@ -77,8 +77,8 @@ site does with an asset.
 - `GET /api/v1/trash`: the whole Atlas trash, including tombstones. Entries
   carry their `kind`, so restore uses the collection the asset actually lives
   in — a PNG stored as a document is not sent to the images route.
-- `GET /api/v1/images/{id}/srcset`: the detail view copies the srcset Atlas
-  computed.
+- `GET /api/v1/{kind}/{id}`: the detail view builds its copyable `srcset` from
+  the asset's renditions, with the public media origin in front of each URL.
 - `PUT /api/v1/{kind}/{id}/pin`: the only usage signal Atlas acts on.
 
 Atlas cannot answer "what uses this asset?" A CMS must consult its own content
