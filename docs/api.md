@@ -284,24 +284,6 @@ can be stored whole and served untouched instead of being re-encoded.
   `If-Range` is accepted only when it names the strong `ETag`; Atlas sends no
   `Last-Modified`, so a date validator is treated as a mismatch and the full
   representation is returned.
-- `GET /api/v1/images/{id}/srcset` — authenticated ready-made `srcset` for one
-  image, one candidate per distinct actual output width. Each URL is a profile
-  path and each descriptor is the width that was really produced, so a photo
-  narrower than its largest profile is described honestly without duplicate
-  candidates. Without a `widths` parameter it describes the instance's
-  configured widths, so it is the answer a consumer gets without knowing the
-  configuration. The response also carries `entries`, one per candidate, with
-  the profile width, the actual width, and a `bytes` map that gives the stored
-  size of each representation behind the negotiated URL — a string cannot say
-  which format a browser will receive, but a byte budget needs it. Errors on
-  an unknown asset (`404`), a non-image, or a width Atlas does not have. Its
-  URLs name the current generation, which the response also reports as
-  `generation`.
-- `GET /api/v1/animations/{id}/srcset` — the same for an animation, over its
-  animated renditions, with a `poster` object holding the poster's `src`,
-  `srcset` and `entries`, for a reader who asked for less motion. The
-  `poster` object is left out when no poster exists at any of the widths, as
-  after a shallow restore, rather than pointing at the animated original.
 - `POST /api/v1/images/{id}/renditions` — authenticated generation of the
   renditions an asset is missing. The widths and formats an asset has are fixed
   when it is uploaded, so a deployment that configures the wrong widths or a
@@ -320,8 +302,8 @@ can be stored whole and served untouched instead of being re-encoded.
   from the original as a new generation: every profile the asset has, plus
   any configured width it lacks. The old generation's files stay, so every
   URL that names it keeps its bytes; the asset id does not change; and the
-  answer carries the new `generation`, the renditions and the `srcset`, so a
-  consumer that stores a srcset learns the new URLs in the same call. This is
+  answer carries the new `generation` and the renditions, so a consumer that
+  stores a srcset learns the new URLs in the same call. This is
   the way out of an encoding that turned out to be bad. A trashed image is a
   `409`, and an unknown option in the body is a `400`.
 - `POST /api/v1/animations/{id}/renditions` — the same two operations for an
@@ -390,8 +372,8 @@ requests. `GET /api/v1/summary` reports the widths the instance generates, and
 assets against the configuration in one request.
 `POST /api/v1/images/{id}/renditions` generates the widths and formats an asset
 is missing, which is how a deployment that changed either setting repairs its
-assets without re-uploading them. Consuming sites can fetch
-`/api/v1/images/{id}/srcset` and set their own `sizes` value. Atlas does not
+assets without re-uploading them. Consuming sites build their own `srcset`
+from an asset's `renditions` and set their own `sizes` value. Atlas does not
 index media *content* — it filters on filenames, media types and lifecycle
 state, and leaves meaning to the consumer — and it never converts or
 re-encodes on a read.
@@ -402,8 +384,7 @@ representation from `Accept` (or `?format=`), so one number would describe a
 file a given client may never receive; the map gives the stored size of each
 representation instead. The values are recorded when the rendition is
 generated, not read from the filesystem on demand: a row whose file is missing
-is an internal error, never a plausible `0`. The `entries` in a `srcset`
-response carry the same maps.
+is an internal error, never a plausible `0`.
 
 ## How a rendition URL resolves
 
@@ -417,7 +398,10 @@ has no 960-pixel rendition, because Atlas does not upscale, so it is answered
 with its 500-pixel rendition rather than a blank response. Metadata reports the
 two separately: `max_width` is the requested profile, `width` is what was
 actually produced. Describe a stored rendition in `srcset` with `width` — the
-real output width — while keeping the URL pointed at the profile:
+real output width — while keeping the URL pointed at the profile. After a
+configuration change two profiles can list the same `width`; keep one
+candidate per width. Prefix each `url` with the public origin Atlas is served
+from when the page lives on another domain:
 
 ```html
 <!-- A 500-pixel photo stored under profiles 320, 640, 960 and 1280 -->
@@ -517,8 +501,7 @@ API never hands such a URL out, and it is served with the one-hour policy.
 The bare `/media/{id}/w800` serves whichever generation is current and is
 cached for an hour, so a page that still uses it picks up a re-encode soon
 after it happens. The asset id never changes; a consumer that stores a srcset
-refreshes it from the re-encode's answer or from
-`GET /api/v1/images/{id}/srcset`.
+refreshes it from the re-encode's answer or from `GET /api/v1/images/{id}`.
 
 The original file is the other URL that is not immutable: its bytes never
 change, but its download name can be edited, so `/media/{id}/original` is
@@ -838,7 +821,7 @@ leave this on the loopback.
 {
   "ok": true,
   "version": "0.1.0-alpha.5",
-  "api": 2,
+  "api": 3,
   "rendition_widths": [320, 640, 960, 1280],
   "formats": ["jpeg", "png", "webp", "avif", "jxl"],
   "writable": true,
@@ -864,7 +847,7 @@ When the database does not answer, the status is `503` and the body keeps the
 contract, so "down" and "too old" are distinguishable:
 
 ```json
-{"ok":false,"version":"0.1.0-alpha.5","api":2,"reason":"metadata_database_unreachable"}
+{"ok":false,"version":"0.1.0-alpha.5","api":3,"reason":"metadata_database_unreachable"}
 ```
 
 `api` is the compatibility marker. It starts at 1 and is incremented when a
@@ -873,8 +856,12 @@ changes or disappears — never for an additive field or route. It is a promise
 to be honest about breaking changes, not a promise that there are none.
 `version` is the crate version, the same one the image is labelled with.
 
-Current marker: **2**.
+Current marker: **3**.
 
+- `3` — `GET /api/v1/images/{id}/srcset` and
+  `GET /api/v1/animations/{id}/srcset` are removed, and so is the `srcset`
+  field of the `POST .../renditions` answer. Build a `srcset` from the asset's
+  `renditions` (and an animation's `animation.posters`) instead.
 - `2` — `formats` on `/readyz` now names the configured rendition formats this
   instance generates, not every format the build is able to write. Rendition
   negotiation returns `406 not_acceptable` when `Accept` explicitly excludes
