@@ -2685,12 +2685,14 @@ fn refresh_response(
     asset: &StoredAsset,
     added: Vec<u32>,
 ) -> RenditionRefreshResponse {
+    let response = AssetResponse::from(asset);
     RenditionRefreshResponse {
         id: asset.asset.id.to_string(),
         generation: asset.asset.generation,
         widths: state.config().variant_widths.clone(),
         added,
-        renditions: AssetResponse::from(asset).renditions,
+        renditions: response.renditions,
+        animation: response.animation,
     }
 }
 
@@ -4318,6 +4320,9 @@ pub(super) struct RenditionRefreshResponse {
     added: Vec<u32>,
     /// The asset's renditions, as they are now.
     renditions: Vec<RenditionResponse>,
+    /// Present for an animation, with its posters as they are now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    animation: Option<AnimationResponse>,
 }
 
 #[utoipa::path(
@@ -12708,6 +12713,10 @@ mod tests {
         assert_eq!(
             refreshed["renditions"][0]["url"],
             format!("/media/{id}/w32?g=2")
+        );
+        assert_eq!(
+            refreshed["animation"]["posters"][0]["url"],
+            format!("/media/{id}/poster/w32?g=2")
         );
 
         for (url, before) in [

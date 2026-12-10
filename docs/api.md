@@ -308,7 +308,9 @@ can be stored whole and served untouched instead of being re-encoded.
   `409`, and an unknown option in the body is a `400`.
 - `POST /api/v1/animations/{id}/renditions` — the same two operations for an
   animation; a missing poster width is repaired with the rendition width, and
-  a re-encode writes the poster again in the new generation too. The bulk
+  a re-encode writes the poster again in the new generation too. The answer
+  also carries `animation.posters`, so the poster's new URLs come in the same
+  call. The bulk
   `re-render` below stays images-only.
 - `POST /api/v1/images/re-render` — authenticated re-encode of selected images
   or a page of every live image. For a retry-safe targeted batch, send
