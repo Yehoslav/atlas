@@ -365,6 +365,12 @@ can be stored whole and served untouched instead of being re-encoded.
 - `GET /api/v1/images/re-render/{job_id}` — authenticated status of one
   re-render job, as described above. An unknown or malformed id is `404
   job_not_found`.
+- `POST /api/v1/images/prune-renditions` — authenticated removal of
+  superseded generations and of formats no longer configured. A dry run by
+  default; `"dry_run": false` starts a job. See [Pruning old generations and
+  formats](#pruning-old-generations-and-formats).
+- `GET /api/v1/images/prune-renditions/{job_id}` — authenticated status of
+  one prune job. An unknown or malformed id is `404 job_not_found`.
 - `GET /api/v1/uploads/{job_id}` — authenticated status of one async upload:
   `state` (`converting`, `ready`, `failed`), the reserved `id`, on `ready` the
   `asset` a synchronous upload would have answered with, and on `failed` the
@@ -493,7 +499,9 @@ An explicit `?format=` searches the asset's stored renditions, including a
 format that was later removed from the instance's `rendition_formats`.
 Automatic negotiation only considers the configured formats, so removing a
 format makes it unreachable through `Accept` without breaking an explicit URL
-that already names it. Existing files stay until an operator prunes them.
+that already names it. Existing files stay until a caller prunes them; see
+[Pruning old generations and
+formats](#pruning-old-generations-and-formats).
 
 Nothing is created, upscaled or stored: every width was written in the
 configured formats when it was generated, and the parameter only chooses among
@@ -541,8 +549,8 @@ failed IDs after fixing the cause.
 
 An unconditional re-encode is not free or idempotent. Every one writes a new
 copy of the asset's renditions and keeps every older copy until the asset is
-purged, so the disk an image's renditions take grows by one copy per re-encode,
-and the consumer's stored srcsets change each time. For retry safety, send
+purged or a caller prunes it, so the disk an image's renditions take grows by
+one copy per re-encode, and the consumer's stored srcsets change each time. For retry safety, send
 explicit IDs with `expect_generation` set to the desired next generation. If the
 response is lost, retry that batch: assets already at or above that generation
 are returned in `skipped` with their current generation instead of being
@@ -560,6 +568,71 @@ with `"async": true`, get `202` and a `job_id` in milliseconds, and poll
 progress instead of holding a request open. The connection that asked for the
 job has no further say over it; only `GET /api/v1/images/re-render/{job_id}`
 does.
+
+### Pruning old generations and formats
+
+Nothing above reclaims disk by itself: Atlas cannot know whether a consumer
+still holds a `?g=1` URL or an explicit `?format=avif` URL, so pruning is
+explicit, named by the caller, and never automatic.
+
+```sh
+curl -X POST -H "Authorization: Bearer $ATLAS_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"ids":["4f2k9xq7m1b8w3z0pd"],"generations":[1,2],"prune_unconfigured_formats":true}' \
+  http://127.0.0.1:3000/api/v1/images/prune-renditions
+```
+
+- `generations` names superseded generations to remove whole. There is no
+  "everything below the current one": the caller lists them. Naming an
+  image's current generation fails that image with `current_generation`; a
+  generation it never had, or one already pruned, is reported in
+  `skipped_generations` with the reason `not_found` or `already_pruned`.
+- `prune_unconfigured_formats` removes stored formats that are absent from
+  the current `rendition_formats`, in the current generation and in every
+  retained one. A configured format is never selected. A format is kept at a
+  width where it is the only stored rendition, because removing it would make
+  that width's URL fall back to another width's bytes; those renditions are
+  reported in `kept`. Only a format is pruned this way, never a width.
+- At least one of the two is required, or the answer is `400 invalid_target`.
+- Select images with `ids` (at most 100 in a dry run, 1000 when applying), or
+  walk every live image with `after` and `limit` (1 to 100, default 100),
+  passing `next` back as `after` until it is `null`.
+
+`dry_run` defaults to `true`. A dry run changes nothing and answers `200` with
+one result per image: its `outcome` (`would_prune`, `unchanged`, `skipped` or
+`failed`), the `generations` and `formats` it would lose, `kept`,
+`skipped_generations`, the number of `files` and the `bytes` that would be
+freed, and an `error` for a skipped or failed image. The page's `files` and
+`bytes` are the totals.
+
+`"dry_run": false` runs the same selection as a job: the answer is `202` with
+the `job_id` and, for a walk, the `next` cursor. Poll
+`GET /api/v1/images/prune-renditions/{job_id}` for `state`, `progress`
+(`total`, `processed`, `pruned`, `unchanged`, `skipped`, `failed`, `files`,
+`bytes`) and the same per-image `results`, with `pruned` in place of
+`would_prune`. Jobs share the re-render lifecycle: SQLite rows, resumed at
+startup, deleted after the trash retention window. An image whose prune
+finished just before a restart reports `unchanged` when the job resumes.
+
+Pruning only deletes renditions. The original is never touched, and nothing is
+re-encoded or created, so pruning is allowed below the free-space floor.
+Trashed and purged images are skipped; a pinned image is pruned like any
+other. A pruned generation is gone for good: a later re-encode writes a new,
+higher generation instead of reusing its number. Restoring a backup taken
+before the prune brings the data back.
+
+After a prune, a URL that names what was removed answers `410` instead of
+`404`, with `Cache-Control: no-store` and machine-readable `details`:
+
+```json
+{"error":{"code":"generation_pruned","message":"Rendition generation 1 was pruned; the current generation is 3.","details":{"pruned_at":1765400000,"current_generation":3,"available_generations":[2,3],"current_url":"/media/4f2k9xq7m1b8w3z0pd/w960?g=3"}}}
+```
+
+`?format=X` for a pruned format answers `410 rendition_pruned`, with
+`pruned_at`, the `generation`, the `stored_formats` of that generation and
+the `configured_formats`. A generation or format the image never had is still
+a `404`, and the bare URL and the current generation's configured formats are
+unaffected.
 
 ## Asset IDs
 

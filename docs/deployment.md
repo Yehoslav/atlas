@@ -350,8 +350,8 @@ The upgrade that introduces the free-space floor changes what a write does on a
 filling volume. `ATLAS_MIN_FREE_BYTES` defaults to 1 GiB, so an upload — and a
 re-render, which writes new rendition files — is refused with `507
 insufficient_storage` before anything is written when the data volume has less
-free space than that. Reads, deletes, restores and purges keep working below
-the floor, and the service still starts, logging a warning, so a restart onto a
+free space than that. Reads, deletes, restores, purges and rendition prunes
+keep working below the floor, and the service still starts, logging a warning, so a restart onto a
 full disk can be diagnosed and cleaned up. Lower `ATLAS_MIN_FREE_BYTES`, or set
 it to `0` to disable the check, and restart. `GET /api/v1/summary` reports the
 live free and total bytes and the floor itself, so the number the check uses is
@@ -478,6 +478,11 @@ clear it. The `uploads` directory holds the originals of async uploads still
 waiting to convert; back it up with the database if those uploads should
 survive a restore, since a restored job without its original fails instead
 of converting.
+
+A [rendition prune](api.md#pruning-old-generations-and-formats) deletes files
+the snapshot may still name, so do not apply one between the snapshot and the
+end of the file copy. `POST /api/v1/backups` needs no such care: it and a prune
+take turns.
 
 **Restore drill.** Stop Atlas, restore both halves, start it, and check:
 

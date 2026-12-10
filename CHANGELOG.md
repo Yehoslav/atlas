@@ -23,6 +23,16 @@ before this file was added are described by their git tags.
   (24,000,000) and `ATLAS_ANIMATION_PROCESSING_TIMEOUT_SECS` (120), also
   settable through `/api/v1/settings`.
 - `frame_count` and `duration_ms` on rendition rows (migration 0013).
+- `POST /api/v1/images/prune-renditions` removes superseded rendition
+  generations the caller names and stored formats that are no longer
+  configured. It is a dry run unless `"dry_run": false` is sent, which starts
+  a job polled at `GET /api/v1/images/prune-renditions/{job_id}`. The
+  original, the current generation's configured formats and the bare URL are
+  never touched.
+- A pruned generation answers `410 generation_pruned` and a pruned format
+  `410 rendition_pruned`, with `Cache-Control: no-store`. An error body may
+  now carry a `details` object; the field is additive and the compatibility
+  marker stays `2`.
 
 ### Changed
 

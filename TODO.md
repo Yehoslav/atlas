@@ -221,12 +221,12 @@ Placed at `examples/family-album/`.
 
 ### Rendition format narrowing
 
-- [ ] **Prune renditions for formats no longer configured.** Narrowing
+- [x] **Prune renditions for formats no longer configured.** Narrowing
       `rendition_formats` stops new generation but leaves existing files and
-      rows in place, and the media URLs for them keep working. A deliberate
-      pruning operation could reclaim that disk, but it must not silently
-      break a URL that a consumer already holds. The first pass deliberately
-      does not delete anything.
+      rows in place, and the media URLs for them keep working. Done in issue
+      #55: `POST /api/v1/images/prune-renditions` removes unconfigured formats
+      and named superseded generations when the consumer asks, after a dry
+      run, and the pruned URLs answer `410` instead of breaking silently.
 
 ## Things that got through, and why
 
