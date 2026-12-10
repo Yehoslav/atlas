@@ -64,8 +64,7 @@ if (isUploadAccepted(result)) {
   asset = result;
 }
 
-const { entries } = await atlas.srcset(asset.id);
-const srcset = atlas.buildSrcset(entries);
+const srcset = atlas.buildSrcset(asset.renditions);
 ```
 
 `baseUrl` is the Atlas API root. `mediaBaseUrl` is the public base used by the
@@ -133,11 +132,15 @@ const src = mediaUrl({
 });
 
 const original = originalUrl({ id: "asset-id" });
-const srcset = buildSrcset(entries, { mediaBaseUrl: "https://media.example" });
+const srcset = buildSrcset(asset.renditions, {
+  mediaBaseUrl: "https://media.example",
+});
 ```
 
-`buildSrcset()` describes each entry with `width`, the actual output width
-Atlas produced, rather than `max_width`, the requested profile. The authenticated
+`buildSrcset()` takes an asset's `renditions` (or an animation's
+`animation.posters`) and describes each entry with `width`, the actual output
+width Atlas produced, rather than `max_width`, the requested profile. Profiles
+that resolve to the same width share one candidate. The authenticated
 client also exposes `originalUrl()`, `mediaUrl()`, and `buildSrcset()` bound to
 its `mediaBaseUrl`.
 
