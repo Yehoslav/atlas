@@ -193,6 +193,18 @@ Placed at `examples/family-album/`.
       follows. Already-stored originals keep their bytes; a fix is a re-upload
       as a new asset. README, plan and `docs/api.md` say so.
 
+### Animations
+
+- [ ] **Asynchronous animation uploads.** `?async=true` on
+      `POST /api/v1/animations` is a `400 async_not_supported`: the async path
+      inspects and converts as an image. Add it when a consumer uploads
+      animations large enough to time out a request.
+- [ ] **Animations in the bulk re-render walk.** `POST /api/v1/images/re-render`
+      stays images-only; a single animation re-encodes through
+      `POST /api/v1/animations/{id}/renditions`.
+- [ ] **The JavaScript client.** `clients/js/` has no animations methods yet,
+      and its compatibility marker is unchanged.
+
 ### Rendition generations
 
 - [ ] **Record which encoder produced a generation.** Re-render batches can

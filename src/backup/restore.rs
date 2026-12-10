@@ -304,8 +304,10 @@ async fn validate(
     ];
     if manifest.shallow {
         warnings.push(
-            "This is a shallow bundle: renditions were not copied. Restored images have no \
-             renditions until they are regenerated."
+            "This is a shallow bundle: renditions were not copied. Restored images and \
+             animations have no renditions until they are regenerated. \
+             POST /api/v1/images/re-render regenerates the images; it skips animations, \
+             and each one is regenerated with POST /api/v1/animations/{id}/renditions."
                 .to_owned(),
         );
     }

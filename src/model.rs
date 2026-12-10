@@ -14,6 +14,9 @@ use crate::ident::AssetId;
 pub enum Kind {
     Image,
     Document,
+    /// Timed sequences of frames: GIF, animated WebP and animated AVIF, as
+    /// far as this ImageMagick build can prove it reads and writes them.
+    Animation,
 }
 
 impl Kind {
@@ -22,6 +25,7 @@ impl Kind {
         match self {
             Self::Image => "images",
             Self::Document => "documents",
+            Self::Animation => "animations",
         }
     }
 
@@ -29,6 +33,7 @@ impl Kind {
         match self {
             Self::Image => "image",
             Self::Document => "document",
+            Self::Animation => "animation",
         }
     }
 
@@ -36,6 +41,7 @@ impl Kind {
         match value {
             "image" => Some(Self::Image),
             "document" => Some(Self::Document),
+            "animation" => Some(Self::Animation),
             _ => None,
         }
     }
@@ -50,26 +56,35 @@ impl Kind {
         match value {
             "images" | "image" => Some(Self::Image),
             "documents" | "document" => Some(Self::Document),
+            "animations" | "animation" => Some(Self::Animation),
             _ => None,
         }
     }
 
-    /// What this collection accepts.
+    /// What this collection may hold.
     ///
     /// Images are the convertible formats, so they are the ones that can have
     /// renditions. Documents accept the document formats and, deliberately,
     /// images too: storing a picture without converting it is the reason the
     /// collection exists.
+    ///
+    /// GIF belongs to animations alone. It is an animation format, and
+    /// neither of the other collections took it before animations existed.
+    /// Animations take the formats that carry a timed sequence; which of
+    /// them an instance accepts *now* is narrower still, because the startup
+    /// probe decides what its ImageMagick build can round-trip. This is the
+    /// static half: what an animation could ever be stored as.
     pub fn accepts(self, format: SourceFormat) -> bool {
         match self {
-            Self::Image => format.is_image(),
-            Self::Document => true,
+            Self::Image => format.is_image() && format != SourceFormat::Gif,
+            Self::Document => format != SourceFormat::Gif,
+            Self::Animation => format.animation_magick_name().is_some(),
         }
     }
 
     /// Whether uploads into this collection are inspected and converted.
     pub fn generates_renditions(self) -> bool {
-        matches!(self, Self::Image)
+        matches!(self, Self::Image | Self::Animation)
     }
 }
 
@@ -81,6 +96,7 @@ pub enum SourceFormat {
     Avif,
     Jxl,
     Heic,
+    Gif,
     Pdf,
     Doc,
     Docx,
@@ -120,6 +136,7 @@ impl SourceFormat {
             Self::Avif => &["image/avif"],
             Self::Jxl => &["image/jxl"],
             Self::Heic => &["image/heic", "image/heif"],
+            Self::Gif => &["image/gif"],
             Self::Pdf => &["application/pdf"],
             Self::Doc => &["application/msword"],
             Self::Docx => {
@@ -138,6 +155,7 @@ impl SourceFormat {
             "avif" => Some(Self::Avif),
             "jxl" => Some(Self::Jxl),
             "heic" => Some(Self::Heic),
+            "gif" => Some(Self::Gif),
             "pdf" => Some(Self::Pdf),
             "doc" => Some(Self::Doc),
             "docx" => Some(Self::Docx),
@@ -155,6 +173,7 @@ impl SourceFormat {
             Self::Avif => "avif",
             Self::Jxl => "jxl",
             Self::Heic => "heic",
+            Self::Gif => "gif",
             Self::Pdf => "pdf",
             Self::Doc => "doc",
             Self::Docx => "docx",
@@ -171,6 +190,7 @@ impl SourceFormat {
             Self::Avif => "avif",
             Self::Jxl => "jxl",
             Self::Heic => "heic",
+            Self::Gif => "gif",
             Self::Pdf => "pdf",
             Self::Doc => "doc",
             Self::Docx => "docx",
@@ -196,7 +216,33 @@ impl SourceFormat {
             Self::Avif => Some("AVIF"),
             Self::Jxl => Some("JXL"),
             Self::Heic => Some("HEIC"),
+            Self::Gif => Some("GIF"),
             Self::Pdf | Self::Doc | Self::Docx | Self::Mp4 | Self::Webm => None,
+        }
+    }
+
+    /// The ImageMagick coder that reads this format as a timed sequence, for
+    /// the formats an animation may be stored as.
+    ///
+    /// Not always the still coder: ImageMagick's `PNG` reader stops after the
+    /// first frame of an APNG, so an animated PNG is read through `APNG` or
+    /// not at all. Whether a coder really keeps the frames and their timing
+    /// on a given build is for the startup probe to prove; this only names
+    /// the coder it asks.
+    pub fn animation_magick_name(self) -> Option<&'static str> {
+        match self {
+            Self::Gif => Some("GIF"),
+            Self::Webp => Some("WEBP"),
+            Self::Avif => Some("AVIF"),
+            Self::Png => Some("APNG"),
+            Self::Jpeg
+            | Self::Jxl
+            | Self::Heic
+            | Self::Pdf
+            | Self::Doc
+            | Self::Docx
+            | Self::Mp4
+            | Self::Webm => None,
         }
     }
 
@@ -205,13 +251,14 @@ impl SourceFormat {
     /// Queries about what an upload *could* be — "which media types may this
     /// collection contain" — are answered from this list rather than a second
     /// one written beside it, which is how the two start disagreeing.
-    pub const ALL: [SourceFormat; 11] = [
+    pub const ALL: [SourceFormat; 12] = [
         SourceFormat::Jpeg,
         SourceFormat::Png,
         SourceFormat::Webp,
         SourceFormat::Avif,
         SourceFormat::Jxl,
         SourceFormat::Heic,
+        SourceFormat::Gif,
         SourceFormat::Pdf,
         SourceFormat::Doc,
         SourceFormat::Docx,
@@ -222,12 +269,14 @@ impl SourceFormat {
     /// The collection a file of this format belongs in by default.
     ///
     /// This is the format's habit, not a rule: the documents collection also
-    /// accepts images, because a caller may want a picture stored whole.
+    /// accepts images, because a caller may want a picture stored whole, and
+    /// a WebP may be an animation. GIF is only ever an animation.
     pub fn kind(self) -> Kind {
         match self {
             Self::Jpeg | Self::Png | Self::Webp | Self::Avif | Self::Jxl | Self::Heic => {
                 Kind::Image
             }
+            Self::Gif => Kind::Animation,
             Self::Pdf | Self::Doc | Self::Docx | Self::Mp4 | Self::Webm => Kind::Document,
         }
     }
@@ -268,6 +317,21 @@ impl RenditionFormat {
     /// would silently flatten it onto a colour.
     pub fn supports_alpha(self) -> bool {
         !matches!(self, Self::Jpeg)
+    }
+
+    /// The formats an animation's renditions are written in.
+    ///
+    /// An animation's other rendition rows are its poster, the first frame
+    /// as a still, and a poster is only ever JPEG or PNG. The two sets never
+    /// meet, which is what lets one table hold both under its
+    /// `(asset_id, max_width, format)` key, and what tells a row's role from
+    /// its format.
+    pub const ANIMATED: [RenditionFormat; 2] = [Self::Webp, Self::Avif];
+
+    /// Whether this format carries an animation's frames, rather than its
+    /// poster, when the asset is an animation.
+    pub fn is_animated(self) -> bool {
+        Self::ANIMATED.contains(&self)
     }
 
     /// The configured formats in the order their encoders are invoked.
@@ -419,6 +483,17 @@ pub struct RenditionRecord {
     /// File name inside the asset directory, relative to it. Named after the
     /// actual output width, which may be smaller than `max_width`.
     pub file_name: String,
+    /// What the file holds when it is an animation. `None` for a still,
+    /// which is every image rendition and every poster.
+    pub frames: Option<Frames>,
+}
+
+/// The frames an animated file holds, read from its container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Frames {
+    pub count: u32,
+    /// The sum of the frame delays: how long one play of the loop lasts.
+    pub duration_ms: u64,
 }
 
 #[derive(Clone, Debug)]

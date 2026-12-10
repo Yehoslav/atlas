@@ -37,6 +37,12 @@ pub(crate) const SETTINGS_FIELDS: &[(&str, &str)] = &[
         "image_processing_timeout_secs",
         "ATLAS_IMAGE_PROCESSING_TIMEOUT_SECS",
     ),
+    ("max_animation_frames", "ATLAS_MAX_ANIMATION_FRAMES"),
+    ("max_animation_pixels", "ATLAS_MAX_ANIMATION_PIXELS"),
+    (
+        "animation_processing_timeout_secs",
+        "ATLAS_ANIMATION_PROCESSING_TIMEOUT_SECS",
+    ),
     ("conversion_concurrency", "ATLAS_CONVERSION_CONCURRENCY"),
     ("trash_retention_days", "ATLAS_TRASH_RETENTION_DAYS"),
 ];
@@ -73,6 +79,12 @@ pub(crate) struct SettingsFile {
     pub(crate) magick_timeout_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) image_processing_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) max_animation_frames: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) max_animation_pixels: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) animation_processing_timeout_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) conversion_concurrency: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,6 +131,9 @@ impl SettingsFile {
             "rendition_formats" => self.rendition_formats.is_some(),
             "magick_timeout_secs" => self.magick_timeout_secs.is_some(),
             "image_processing_timeout_secs" => self.image_processing_timeout_secs.is_some(),
+            "max_animation_frames" => self.max_animation_frames.is_some(),
+            "max_animation_pixels" => self.max_animation_pixels.is_some(),
+            "animation_processing_timeout_secs" => self.animation_processing_timeout_secs.is_some(),
             "conversion_concurrency" => self.conversion_concurrency.is_some(),
             "trash_retention_days" => self.trash_retention_days.is_some(),
             _ => false,
@@ -150,6 +165,9 @@ impl SettingsFile {
             rendition_formats,
             magick_timeout_secs,
             image_processing_timeout_secs,
+            max_animation_frames,
+            max_animation_pixels,
+            animation_processing_timeout_secs,
             conversion_concurrency,
             trash_retention_days,
         );
@@ -209,6 +227,14 @@ pub struct Config {
     pub magick_bin: String,
     pub magick_timeout: Duration,
     pub image_processing_timeout: Duration,
+    /// How many frames one animation may hold. Counted from the container
+    /// before anything decodes, and again from ImageMagick's report.
+    pub max_animation_frames: u32,
+    /// Frames times canvas pixels: what decoding a whole animation costs.
+    /// The per-frame limits above apply to every frame as well.
+    pub max_animation_pixels: u64,
+    /// The whole conversion of one animation, every width included.
+    pub animation_processing_timeout: Duration,
     pub conversion_concurrency: usize,
     pub trash_retention_days: u32,
 }
@@ -415,6 +441,43 @@ impl Config {
                 )?,
                 "ATLAS_IMAGE_PROCESSING_TIMEOUT_SECS",
             )?),
+            max_animation_frames: {
+                let frames = setting_with(
+                    &file.max_animation_frames,
+                    &managed.max_animation_frames,
+                    "ATLAS_MAX_ANIMATION_FRAMES",
+                    300,
+                    parse_u32,
+                )?;
+                if frames == 0 {
+                    return Err("ATLAS_MAX_ANIMATION_FRAMES must be greater than zero".to_owned());
+                }
+                frames
+            },
+            // Sized to the ImageMagick resource limits every conversion runs
+            // under: coalescing keeps the decoded frames and their coalesced
+            // copies at once, and past roughly 25 million pixels the pixel
+            // cache no longer fits.
+            max_animation_pixels: positive(
+                setting_with(
+                    &file.max_animation_pixels,
+                    &managed.max_animation_pixels,
+                    "ATLAS_MAX_ANIMATION_PIXELS",
+                    24_000_000,
+                    parse_u64,
+                )?,
+                "ATLAS_MAX_ANIMATION_PIXELS",
+            )?,
+            animation_processing_timeout: Duration::from_secs(positive(
+                setting_with(
+                    &file.animation_processing_timeout_secs,
+                    &managed.animation_processing_timeout_secs,
+                    "ATLAS_ANIMATION_PROCESSING_TIMEOUT_SECS",
+                    120,
+                    parse_u64,
+                )?,
+                "ATLAS_ANIMATION_PROCESSING_TIMEOUT_SECS",
+            )?),
             conversion_concurrency: {
                 let concurrency = setting_with(
                     &file.conversion_concurrency,
@@ -482,6 +545,9 @@ struct FileConfig {
     magick_bin: Option<String>,
     magick_timeout_secs: Option<u64>,
     image_processing_timeout_secs: Option<u64>,
+    max_animation_frames: Option<u32>,
+    max_animation_pixels: Option<u64>,
+    animation_processing_timeout_secs: Option<u64>,
     conversion_concurrency: Option<usize>,
     trash_retention_days: Option<u64>,
 }
@@ -767,6 +833,9 @@ mod tests {
             "ATLAS_MAGICK_BIN",
             "ATLAS_MAGICK_TIMEOUT_SECS",
             "ATLAS_IMAGE_PROCESSING_TIMEOUT_SECS",
+            "ATLAS_MAX_ANIMATION_FRAMES",
+            "ATLAS_MAX_ANIMATION_PIXELS",
+            "ATLAS_ANIMATION_PROCESSING_TIMEOUT_SECS",
             "ATLAS_CONVERSION_CONCURRENCY",
             "ATLAS_TRASH_RETENTION_DAYS",
         ] {
@@ -1146,6 +1215,44 @@ mod tests {
             error.contains("settings file") && error.contains(&path.display().to_string()),
             "the startup error should name the corrupt file: {error}"
         );
+    }
+
+    /// The animation caps default to what the ImageMagick resource limits
+    /// can hold, can be tuned per instance, and cannot be zero: a zero cap
+    /// would refuse every animation while looking like a setting.
+    #[test]
+    fn animation_caps_default_conservatively_and_refuse_zero() {
+        let _guard = env_lock();
+        base_env();
+        let config = Config::from_env().unwrap();
+        assert_eq!(config.max_animation_frames, 300);
+        assert_eq!(config.max_animation_pixels, 24_000_000);
+        assert_eq!(
+            config.animation_processing_timeout,
+            std::time::Duration::from_secs(120)
+        );
+
+        set_var("ATLAS_MAX_ANIMATION_FRAMES", "60");
+        set_var("ATLAS_MAX_ANIMATION_PIXELS", "8000000");
+        set_var("ATLAS_ANIMATION_PROCESSING_TIMEOUT_SECS", "30");
+        let config = Config::from_env().unwrap();
+        assert_eq!(config.max_animation_frames, 60);
+        assert_eq!(config.max_animation_pixels, 8_000_000);
+        assert_eq!(
+            config.animation_processing_timeout,
+            std::time::Duration::from_secs(30)
+        );
+
+        for name in [
+            "ATLAS_MAX_ANIMATION_FRAMES",
+            "ATLAS_MAX_ANIMATION_PIXELS",
+            "ATLAS_ANIMATION_PROCESSING_TIMEOUT_SECS",
+        ] {
+            base_env();
+            set_var(name, "0");
+            let error = Config::from_env().unwrap_err();
+            assert!(error.contains(name), "{name}: {error}");
+        }
     }
 
     #[test]

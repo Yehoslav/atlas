@@ -6,6 +6,30 @@ Notable changes to Atlas are recorded here. The format follows
 client under `clients/js/` has its own version and release history. Releases
 before this file was added are described by their git tags.
 
+## [Unreleased]
+
+### Added
+
+- An `animations` collection for GIF, animated WebP and animated AVIF, and
+  APNG where the running ImageMagick reads it: `POST|GET /api/v1/animations`,
+  `GET /api/v1/animations/{id}/srcset` and
+  `POST /api/v1/animations/{id}/renditions`. Each width gets animated WebP and
+  AVIF renditions and a first-frame poster in JPEG or PNG, served at
+  `/media/{id}/poster/w{width}`. A bare animation URL whose `Accept` names no
+  animated format serves the poster.
+- A startup probe that round-trips each animated format through the running
+  ImageMagick; `GET /api/v1/formats` reports what it proved.
+- `ATLAS_MAX_ANIMATION_FRAMES` (300), `ATLAS_MAX_ANIMATION_PIXELS`
+  (24,000,000) and `ATLAS_ANIMATION_PROCESSING_TIMEOUT_SECS` (120), also
+  settable through `/api/v1/settings`.
+- `frame_count` and `duration_ms` on rendition rows (migration 0013).
+
+### Changed
+
+- `422 multi_frame_unsupported` now points to `/api/v1/animations`. GIF is
+  accepted there alone; `images` and `documents` still answer `415`. All of
+  this is additive, so the compatibility marker stays 2.
+
 ## [0.1.0-alpha.5] - 2026-12-06
 
 ### Added

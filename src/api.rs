@@ -251,7 +251,30 @@ pub(super) struct AssetResponse {
     /// Which encoding of the original the rendition URLs name.
     generation: u32,
     original: OriginalResponse,
+    /// For an animation, its animated renditions; the poster is listed
+    /// under `animation`.
     renditions: Vec<RenditionResponse>,
+    /// Present for an animation, and only for one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    animation: Option<AnimationResponse>,
+}
+
+/// What an animation is, beyond its renditions.
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct AnimationResponse {
+    /// How many frames the first animated rendition holds. A WebP rendition
+    /// may hold fewer than the original, because its encoder folds a frame
+    /// that repeats the one before into that frame's time. Null only while
+    /// the asset has no renditions, as after a shallow restore.
+    frame_count: Option<u32>,
+    /// How long one play lasts: the sum of the frame delays. Null when
+    /// `frame_count` is.
+    duration_ms: Option<u64>,
+    /// The first frame as a still, at each width: JPEG for an opaque frame,
+    /// PNG for a transparent one. What a product card shows until it
+    /// animates, a link preview shows instead, and a reader who prefers
+    /// reduced motion gets.
+    posters: Vec<RenditionResponse>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -450,39 +473,60 @@ impl AssetResponse {
     }
 }
 
+/// One entry per profile, each with the formats stored for it.
+fn rendition_entries<'a>(
+    renditions: impl IntoIterator<Item = &'a RenditionRecord>,
+    url: impl Fn(u32) -> String,
+) -> Vec<RenditionResponse> {
+    let mut grouped = BTreeMap::<u32, (u32, u32, BTreeMap<&'static str, u64>)>::new();
+    for rendition in renditions {
+        grouped
+            .entry(rendition.max_width)
+            .or_insert_with(|| (rendition.width, rendition.height, BTreeMap::new()))
+            .2
+            .insert(rendition.format.key(), rendition.bytes);
+    }
+    grouped
+        .into_iter()
+        .map(|(max_width, (width, height, bytes))| {
+            let formats = bytes.keys().copied().collect();
+            RenditionResponse {
+                max_width,
+                width,
+                height,
+                url: url(max_width),
+                formats,
+                bytes,
+            }
+        })
+        .collect()
+}
+
 impl From<&StoredAsset> for AssetResponse {
     fn from(value: &StoredAsset) -> Self {
         let asset = &value.asset;
-        let mut grouped = BTreeMap::<u32, (u32, u32, BTreeMap<&'static str, u64>)>::new();
-        for rendition in &value.renditions {
-            grouped
-                .entry(rendition.max_width)
-                .or_insert_with(|| (rendition.width, rendition.height, BTreeMap::new()))
-                .2
-                .insert(rendition.format.key(), rendition.bytes);
-        }
-
-        let renditions = grouped
-            .into_iter()
-            .map(|(max_width, (width, height, bytes))| {
-                let formats = bytes.keys().copied().collect();
-                RenditionResponse {
-                    max_width,
-                    width,
-                    height,
-                    url: rendition_url(&asset.id, max_width, asset.generation),
-                    formats,
-                    bytes,
-                }
-            })
-            .collect();
+        let kind = asset_kind(value);
+        let (animated, posters) = split_poster(kind, &value.renditions);
+        let renditions = rendition_entries(animated.iter().copied(), |max_width| {
+            rendition_url(&asset.id, max_width, asset.generation)
+        });
+        let animation = (kind == Kind::Animation).then(|| {
+            let frames = animated.iter().find_map(|rendition| rendition.frames);
+            AnimationResponse {
+                frame_count: frames.map(|frames| frames.count),
+                duration_ms: frames.map(|frames| frames.duration_ms),
+                posters: rendition_entries(posters.iter().copied(), |max_width| {
+                    poster_url(&asset.id, max_width, asset.generation)
+                }),
+            }
+        });
 
         Self {
             id: asset.id.to_string(),
             deduplicated: None,
             data: None,
             created_at: asset.created_at,
-            kind: asset.kind.unwrap_or_else(|| asset.source_format.kind()),
+            kind,
             state: asset.state(),
             deleted_at: asset.deleted_at,
             purged_at: asset.purged_at,
@@ -498,8 +542,40 @@ impl From<&StoredAsset> for AssetResponse {
                 height: asset.height,
             },
             renditions,
+            animation,
         }
     }
+}
+
+/// The collection an asset lives in, for a row written before kinds were
+/// recorded as well.
+fn asset_kind(asset: &StoredAsset) -> Kind {
+    asset
+        .asset
+        .kind
+        .unwrap_or_else(|| asset.asset.source_format.kind())
+}
+
+/// Split an asset's rendition rows into the ones its rendition URL serves and
+/// its poster.
+///
+/// Only an animation has a poster: its still rows, which are JPEG or PNG and
+/// so never share a format with its animated ones. Every other asset's rows
+/// are all renditions.
+fn split_poster(
+    kind: Kind,
+    renditions: &[RenditionRecord],
+) -> (Vec<&RenditionRecord>, Vec<&RenditionRecord>) {
+    renditions
+        .iter()
+        .partition(|rendition| kind != Kind::Animation || rendition.format.is_animated())
+}
+
+/// The public URL of an animation's poster at one profile and generation.
+///
+/// Versioned and immutable like a rendition URL, for the same reason.
+fn poster_url(id: &AssetId, max_width: u32, generation: u32) -> String {
+    format!("/media/{id}/poster/w{max_width}?g={generation}")
 }
 
 /// The public URL of one rendition profile at one generation.
@@ -575,6 +651,34 @@ pub(super) async fn upload_document(
     upload_into(state, Kind::Document, request).await
 }
 
+/// Upload into the animations collection.
+///
+/// GIF, animated WebP and animated AVIF, as far as this instance's startup
+/// probe proved its ImageMagick build round-trips them: `GET /api/v1/formats`
+/// lists what it accepts. A still is refused with `422 not_animated`; the
+/// original is stored untouched, and its renditions are animated WebP and
+/// AVIF at the configured widths, plus a poster of the first frame.
+#[utoipa::path(
+    post,
+    path = "/api/v1/animations",
+    request_body(content(("image/*")), description = "The file bytes."),
+    responses((status = 201, description = "Created.", body = AssetResponse),
+        (status = 200, description = "The bytes are already live here; deduplicated.", body = AssetResponse),
+        (status = 400, description = "Invalid request; `async` is not supported here.", body = ErrorResponse),
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
+        (status = 413, description = "The upload is larger than the limit.", body = ErrorResponse),
+        (status = 415, description = "A format this instance does not accept as an animation.", body = ErrorResponse),
+        (status = 422, description = "A single frame, an animation past its caps, or bytes that are not valid media.", body = ErrorResponse),
+        (status = 503, description = "At upload capacity.", body = ErrorResponse),
+        (status = 507, description = "The data volume is below the free-space floor.", body = ErrorResponse))
+)]
+pub(super) async fn upload_animation(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    upload_into(state, Kind::Animation, request).await
+}
+
 /// How many accepted async uploads may wait to convert at once.
 ///
 /// Accepted work is a promise with bytes on disk behind it, so it is bounded
@@ -610,30 +714,53 @@ async fn upload_into(state: AppState, kind: Kind, request: Request) -> Result<Re
         )
     })?;
     let asynchronous = query.asynchronous.unwrap_or(false);
-    if asynchronous && !kind.generates_renditions() {
+    match (asynchronous, kind) {
+        (false, _) | (true, Kind::Image) => {}
         // A document is stored untouched: intake is the whole request, and
         // there is nothing to detach.
-        return Err(ApiError::bad_request(
-            "async_not_supported",
-            "async applies to images only; a document upload has no conversion to detach.",
-        ));
+        (true, Kind::Document) => {
+            return Err(ApiError::bad_request(
+                "async_not_supported",
+                "async applies to images only; a document upload has no conversion to detach.",
+            ));
+        }
+        // An upload job records an image's conversion; an animation converts
+        // while its request waits, under its own time limit.
+        (true, Kind::Animation) => {
+            return Err(ApiError::bad_request(
+                "async_not_supported",
+                "async applies to images only; an animation converts while the upload waits.",
+            ));
+        }
     }
     let headers = request.headers();
     let content_type = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| ApiError::unsupported("Set a supported Content-Type for the file."))?;
+    let accepted = accepted_formats(state, kind);
     let source_format = SourceFormat::parse_content_type(content_type)
-        .filter(|format| kind.accepts(*format))
+        .filter(|format| accepted.contains(format))
         .ok_or_else(|| {
             ApiError::unsupported(match kind {
                 Kind::Image => format!(
                     "The images collection accepts {}. GET /api/v1/formats lists them.",
-                    list_sentence(&accepted_media_types(&accepted_formats(kind)))
+                    list_sentence(&accepted_media_types(&accepted))
                 ),
                 Kind::Document => {
                     "This file type is not accepted. GET /api/v1/formats lists what is.".to_owned()
                 }
+                Kind::Animation if accepted.is_empty() => {
+                    "This instance accepts no animations: its ImageMagick build round-trips no \
+                     animated format, or no configured rendition format (webp, avif) can hold \
+                     one. GET /api/v1/formats lists what it accepts."
+                        .to_owned()
+                }
+                Kind::Animation => format!(
+                    "The animations collection accepts {} on this instance. \
+                     GET /api/v1/formats lists them.",
+                    list_sentence(&accepted_media_types(&accepted))
+                ),
             })
         })?;
     // The byte limit follows the format, not the collection: an image stored as
@@ -800,19 +927,30 @@ async fn create_asset(
         ));
     }
 
-    // Multi-frame input is refused on the bytes, before anything decodes
-    // them: the scan reads frame counts out of the container, so a
-    // thousand-frame animation is told no without spending any of the
-    // conversion budget. ImageMagick's per-frame report answers the same
-    // question again inside `inspect`. Only image formats are scanned: a
-    // large video must never be read into memory for a check that cannot
-    // apply to it.
-    if source_format.is_image() {
+    // An animation is checked on the bytes the same way, in the other
+    // direction: the container must declare more than one frame, and its
+    // frame count and canvas must fit the animation caps, before anything
+    // decodes it. `inspect_animation` asks ImageMagick again.
+    if kind == Kind::Animation {
+        let stored = fs::read(&upload_path).await.map_err(ApiError::internal)?;
+        state
+            .image_processor()
+            .declared_animation(source_format, &stored)
+            .map_err(|error| map_media_error(error, kind))?;
+    } else if source_format.is_image() {
+        // Multi-frame input is refused on the bytes, before anything decodes
+        // them: the scan reads frame counts out of the container, so a
+        // thousand-frame animation is told no without spending any of the
+        // conversion budget. ImageMagick's per-frame report answers the same
+        // question again inside `inspect`. Only image formats are scanned: a
+        // large video must never be read into memory for a check that cannot
+        // apply to it.
         let stored = fs::read(&upload_path).await.map_err(ApiError::internal)?;
         if let Some(evidence) = detect_multiframe(source_format, &stored) {
             return Err(ApiError::multi_frame(format!(
                 "The file is multi-frame: {evidence}. Atlas refuses multi-frame input \
-                 instead of flattening it to the first frame; upload a single-frame image."
+                 instead of flattening it to the first frame; upload a single-frame image, \
+                 or upload a GIF, animated WebP or animated AVIF to /api/v1/animations."
             )));
         }
     }
@@ -871,7 +1009,7 @@ async fn create_asset(
 
     let (dimensions, renditions) = if kind.generates_renditions() {
         let (dimensions, renditions) =
-            convert_original(state, &original_path, source_format, staging_dir).await?;
+            convert_original(state, kind, &original_path, source_format, staging_dir).await?;
         (Some(dimensions), renditions)
     } else {
         (None, Vec::new())
@@ -966,6 +1104,7 @@ async fn create_asset(
 /// of bounds.
 async fn convert_original(
     state: &AppState,
+    kind: Kind,
     original_path: &std::path::Path,
     source_format: SourceFormat,
     staging_dir: &std::path::Path,
@@ -976,11 +1115,9 @@ async fn convert_original(
         .acquire_owned()
         .await
         .map_err(ApiError::internal)?;
-    tokio::time::timeout(state.config().image_processing_timeout, async {
-        let dimensions = state
-            .image_processor()
-            .inspect(original_path, source_format, staging_dir)
-            .await?;
+    tokio::time::timeout(processing_timeout(state, kind), async {
+        let dimensions =
+            inspect_original(state, kind, original_path, source_format, staging_dir).await?;
         let renditions = state
             .image_processor()
             .generate(
@@ -995,8 +1132,48 @@ async fn convert_original(
         Ok::<_, MediaError>((dimensions, renditions))
     })
     .await
-    .map_err(|_| ApiError::invalid("Image processing exceeded its time limit."))?
-    .map_err(map_media_error)
+    .map_err(|_| processing_timed_out(kind))?
+    .map_err(|error| map_media_error(error, kind))
+}
+
+/// Inspect an original the way its collection reads it: a still must be one
+/// frame, an animation more than one.
+async fn inspect_original(
+    state: &AppState,
+    kind: Kind,
+    original_path: &std::path::Path,
+    source_format: SourceFormat,
+    staging_dir: &std::path::Path,
+) -> Result<ImageDimensions, MediaError> {
+    let processor = state.image_processor();
+    match kind {
+        Kind::Animation => {
+            processor
+                .inspect_animation(original_path, source_format, staging_dir)
+                .await
+        }
+        Kind::Image | Kind::Document => {
+            processor
+                .inspect(original_path, source_format, staging_dir)
+                .await
+        }
+    }
+}
+
+/// How long one asset's whole conversion may take. An animation decodes
+/// every frame at every width, so it has its own limit.
+fn processing_timeout(state: &AppState, kind: Kind) -> std::time::Duration {
+    match kind {
+        Kind::Animation => state.config().animation_processing_timeout,
+        Kind::Image | Kind::Document => state.config().image_processing_timeout,
+    }
+}
+
+fn processing_timed_out(kind: Kind) -> ApiError {
+    ApiError::invalid(match kind {
+        Kind::Animation => "Animation processing exceeded its time limit.",
+        Kind::Image | Kind::Document => "Image processing exceeded its time limit.",
+    })
 }
 
 /// Sweep expired trash in the background. There is no scheduler, so an upload is
@@ -1465,7 +1642,10 @@ pub(super) async fn assets_by_hash(
     let kind = match body.kind.as_deref() {
         None => None,
         Some(value) => Some(Kind::from_slug(value).ok_or_else(|| {
-            ApiError::bad_request("invalid_kind", "kind must be `image` or `document`.")
+            ApiError::bad_request(
+                "invalid_kind",
+                "kind must be `image`, `document` or `animation`.",
+            )
         })?),
     };
 
@@ -1506,7 +1686,7 @@ pub(super) async fn assets_by_hash(
 
     let kinds = match kind {
         Some(kind) => vec![kind],
-        None => vec![Kind::Image, Kind::Document],
+        None => vec![Kind::Image, Kind::Document, Kind::Animation],
     };
     let hashes = hashes
         .into_iter()
@@ -1570,7 +1750,23 @@ pub(super) async fn list_documents(
     list_collection(state, Kind::Document, headers, params).await
 }
 
-/// The listing itself, shared by both collections.
+#[utoipa::path(
+    get,
+    path = "/api/v1/animations",
+    params(ListParams),
+    responses((status = 200, description = "A page of the collection.", body = ListResponse),
+        (status = 400, description = "Invalid filter.", body = ErrorResponse),
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse))
+)]
+pub(super) async fn list_animations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<ListParams>,
+) -> Result<Json<ListResponse>, ApiError> {
+    list_collection(state, Kind::Animation, headers, params).await
+}
+
+/// The listing itself, shared by every collection.
 async fn list_collection(
     state: AppState,
     kind: Kind,
@@ -1864,13 +2060,15 @@ pub(super) async fn summary(
     };
     let images = for_kind(Kind::Image);
     let documents = for_kind(Kind::Document);
+    let animations = for_kind(Kind::Animation);
     let total = CollectionSummary {
-        count: images.count + documents.count,
-        bytes: images.bytes + documents.bytes,
+        count: images.count + documents.count + animations.count,
+        bytes: images.bytes + documents.bytes + animations.bytes,
     };
     Ok(Json(SummaryResponse {
         images,
         documents,
+        animations,
         total,
         rendition_widths: state.config().variant_widths.clone(),
         data_dir_free_bytes: free_bytes,
@@ -1920,12 +2118,26 @@ pub(super) struct CollectionSummary {
 
 /// The formats a collection accepts, in the order they are advertised.
 ///
-/// One list, asked for in two places: the endpoint that tells a consumer what
-/// it may send, and the error that tells one what it may not.
-fn accepted_formats(kind: Kind) -> Vec<SourceFormat> {
+/// One list, asked for in three places: the upload that checks a file
+/// against it, the endpoint that tells a consumer what it may send, and the
+/// error that tells one what it may not.
+///
+/// For animations it is what this instance can actually produce: the formats
+/// the startup probe proved this ImageMagick build round-trips, and nothing
+/// at all when no configured rendition format can hold an animation. Every
+/// format accepted is one the running build can turn into renditions.
+fn accepted_formats(state: &AppState, kind: Kind) -> Vec<SourceFormat> {
+    let processor = state.image_processor();
+    let support = processor.animation_support();
+    let can_render_animations = RenditionFormat::ANIMATED.iter().any(|format| {
+        state.config().rendition_formats.contains(format) && support.renditions.contains(format)
+    });
     SourceFormat::ALL
         .into_iter()
         .filter(|format| kind.accepts(*format))
+        .filter(|format| {
+            kind != Kind::Animation || (can_render_animations && support.sources.contains(format))
+        })
         .collect()
 }
 
@@ -1952,7 +2164,7 @@ pub(super) async fn list_formats(
 ) -> Result<Json<FormatsResponse>, ApiError> {
     authorize(&state, &headers).await?;
     let for_kind = |kind: Kind| -> AcceptedFormats {
-        let formats = accepted_formats(kind);
+        let formats = accepted_formats(&state, kind);
         // The groups a `mime` filter may name for this collection: the type
         // prefixes that actually appear among the formats above.
         let mut groups = formats
@@ -1972,6 +2184,7 @@ pub(super) async fn list_formats(
     Ok(Json(FormatsResponse {
         images: for_kind(Kind::Image),
         documents: for_kind(Kind::Document),
+        animations: for_kind(Kind::Animation),
     }))
 }
 
@@ -1991,12 +2204,17 @@ pub(super) struct AcceptedFormats {
 pub(super) struct FormatsResponse {
     images: AcceptedFormats,
     documents: AcceptedFormats,
+    /// What this instance's startup probe proved its ImageMagick build reads
+    /// and writes as timed sequences, and can render: an empty list when no
+    /// configured rendition format holds an animation.
+    animations: AcceptedFormats,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct SummaryResponse {
     images: CollectionSummary,
     documents: CollectionSummary,
+    animations: CollectionSummary,
     total: CollectionSummary,
     /// The widths this instance generates renditions at.
     ///
@@ -2181,9 +2399,42 @@ pub(super) async fn get_srcset(
     Path(id): Path<String>,
     Query(params): Query<SrcsetParams>,
 ) -> Result<Json<SrcsetResponse>, ApiError> {
-    authorize(&state, &headers).await?;
-    let id = parse_id(&id)?;
-    let asset = load_asset(&state, &id, Some(Kind::Image)).await?;
+    srcset_of_kind(&state, &headers, &id, &params, Kind::Image).await
+}
+
+/// The `src` and `srcset` a consumer can paste, for the animations
+/// collection, with the same for its poster.
+///
+/// The same contract as an image's: descriptors carry actual widths, URLs
+/// keep their profiles and name the current generation.
+#[utoipa::path(
+    get,
+    path = "/api/v1/animations/{id}/srcset",
+    params(("id" = String, Path), SrcsetParams),
+    responses((status = 200, description = "The srcset for the requested widths.", body = SrcsetResponse),
+        (status = 400, description = "Invalid widths.", body = ErrorResponse),
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
+        (status = 404, description = "No such animation.", body = ErrorResponse))
+)]
+pub(super) async fn get_animation_srcset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(params): Query<SrcsetParams>,
+) -> Result<Json<SrcsetResponse>, ApiError> {
+    srcset_of_kind(&state, &headers, &id, &params, Kind::Animation).await
+}
+
+async fn srcset_of_kind(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &str,
+    params: &SrcsetParams,
+    kind: Kind,
+) -> Result<Json<SrcsetResponse>, ApiError> {
+    authorize(state, headers).await?;
+    let id = parse_id(id)?;
+    let asset = load_asset(state, &id, Some(kind)).await?;
     // Without a `widths` parameter the answer is the instance's own set of
     // widths. The hardcoded default this used to carry was the *default
     // configuration* leaking into the place where the *configuration*
@@ -2196,11 +2447,57 @@ pub(super) async fn get_srcset(
 }
 
 /// The `src` and `srcset` for some widths of an asset's current generation.
+///
+/// An animation's describe its animated renditions, and its poster's are
+/// described beside them, so a page can offer the still to a reader who
+/// asked for less motion.
 fn srcset_for(
     asset: &StoredAsset,
     widths: Vec<u32>,
     use_configured_widths: bool,
 ) -> SrcsetResponse {
+    let kind = asset_kind(asset);
+    let (renditions, posters) = split_poster(kind, &asset.renditions);
+    let (src, srcset, entries) = srcset_among(
+        asset,
+        &renditions,
+        &widths,
+        use_configured_widths,
+        rendition_url,
+    );
+    // Without a poster at any of the widths — no poster rows at all, as after
+    // a shallow restore, or widths that match none — there is no poster to
+    // describe. The fallback `src` would be the original, which is the
+    // animation itself, and a reader who asked for less motion would get it.
+    let poster = (kind == Kind::Animation)
+        .then(|| srcset_among(asset, &posters, &widths, use_configured_widths, poster_url))
+        .and_then(|(src, srcset, entries)| {
+            srcset.is_some().then(|| {
+                Box::new(PosterSrcsetResponse {
+                    src,
+                    srcset,
+                    entries,
+                })
+            })
+        });
+    SrcsetResponse {
+        src,
+        srcset,
+        entries,
+        generation: asset.asset.generation,
+        poster,
+    }
+}
+
+/// `src`, `srcset` and its entries among some of an asset's rendition rows,
+/// with the URL each profile is reached at.
+fn srcset_among(
+    asset: &StoredAsset,
+    renditions: &[&RenditionRecord],
+    widths: &[u32],
+    use_configured_widths: bool,
+    url_of: fn(&AssetId, u32, u32) -> String,
+) -> (String, Option<String>, Vec<SrcsetEntryResponse>) {
     let id = &asset.asset.id;
     let generation = asset.asset.generation;
     // One entry per actual width: each stored rendition has one row per
@@ -2210,10 +2507,10 @@ fn srcset_for(
     // not an empty srcset, and repeated actual widths have only one useful
     // descriptor.
     let mut chosen: Vec<(u32, &RenditionRecord)> = Vec::new();
-    for width in widths {
-        let exact = asset
-            .renditions
+    for &width in widths {
+        let exact = renditions
             .iter()
+            .copied()
             .find(|rendition| rendition.max_width == width);
         let (profile, rendition) = match exact {
             Some(rendition) => (width, rendition),
@@ -2221,8 +2518,7 @@ fn srcset_for(
                 if !use_configured_widths {
                     continue;
                 }
-                let Some(actual) = asset
-                    .renditions
+                let Some(actual) = renditions
                     .iter()
                     .filter(|rendition| rendition.width <= width)
                     .map(|rendition| rendition.width)
@@ -2230,9 +2526,9 @@ fn srcset_for(
                 else {
                     continue;
                 };
-                let Some(rendition) = asset
-                    .renditions
+                let Some(rendition) = renditions
                     .iter()
+                    .copied()
                     .find(|rendition| rendition.width == actual)
                 else {
                     continue;
@@ -2266,7 +2562,7 @@ fn srcset_for(
     // The fallback `src` is the widest width that was asked for and exists, or
     // the original when none of the requested widths were generated.
     let src = match chosen.last() {
-        Some((requested, _)) => rendition_url(id, *requested, generation),
+        Some((requested, _)) => url_of(id, *requested, generation),
         None => format!("/media/{id}/original"),
     };
 
@@ -2276,7 +2572,7 @@ fn srcset_for(
             .map(|(requested, rendition)| {
                 format!(
                     "{} {}w",
-                    rendition_url(id, *requested, generation),
+                    url_of(id, *requested, generation),
                     rendition.width
                 )
             })
@@ -2290,9 +2586,8 @@ fn srcset_for(
             max_width: *requested,
             width: rendition.width,
             height: rendition.height,
-            url: rendition_url(id, *requested, generation),
-            bytes: asset
-                .renditions
+            url: url_of(id, *requested, generation),
+            bytes: renditions
                 .iter()
                 .filter(|stored| stored.max_width == rendition.max_width)
                 .map(|stored| (stored.format.key(), stored.bytes))
@@ -2300,12 +2595,7 @@ fn srcset_for(
         })
         .collect();
 
-    SrcsetResponse {
-        src,
-        srcset,
-        entries,
-        generation,
-    }
+    (src, srcset, entries)
 }
 
 #[derive(Deserialize, utoipa::ToSchema, utoipa::IntoParams)]
@@ -2356,6 +2646,20 @@ pub(super) struct SrcsetResponse {
     entries: Vec<SrcsetEntryResponse>,
     /// The generation every URL here names.
     generation: u32,
+    /// An animation's poster, described the same way. Only animations have
+    /// one, and only when a poster exists at one of the widths: never the
+    /// original, which is the animation itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    poster: Option<Box<PosterSrcsetResponse>>,
+}
+
+/// The `src` and `srcset` of an animation's poster.
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct PosterSrcsetResponse {
+    src: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    srcset: Option<String>,
+    entries: Vec<SrcsetEntryResponse>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -2406,17 +2710,54 @@ pub(super) async fn refresh_renditions(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<RenditionRefreshResponse>, ApiError> {
-    authorize(&state, &headers).await?;
-    let request: RenditionsRequest = optional_json(&body)?;
-    let id = parse_id(&id)?;
+    refresh_kind(state, &headers, &id, &body, Kind::Image).await
+}
+
+/// Generate the renditions and poster widths an animation is missing, or
+/// re-encode them all as a new generation.
+///
+/// The same operation as an image's: existing representations never change
+/// their bytes, and a re-encode keeps the previous generation's files and
+/// rows for the URLs that name it.
+#[utoipa::path(
+    post,
+    path = "/api/v1/animations/{id}/renditions",
+    params(("id" = String, Path)),
+    request_body = RenditionsRequest,
+    responses((status = 200, description = "The renditions as they are now.", body = RenditionRefreshResponse),
+        (status = 400, description = "Invalid body.", body = ErrorResponse),
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
+        (status = 404, description = "No such animation.", body = ErrorResponse),
+        (status = 409, description = "The asset changed or is retired.", body = ErrorResponse),
+        (status = 507, description = "The data volume is below the free-space floor.", body = ErrorResponse))
+)]
+pub(super) async fn refresh_animation_renditions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<RenditionRefreshResponse>, ApiError> {
+    refresh_kind(state, &headers, &id, &body, Kind::Animation).await
+}
+
+async fn refresh_kind(
+    state: AppState,
+    headers: &HeaderMap,
+    id: &str,
+    body: &[u8],
+    kind: Kind,
+) -> Result<Json<RenditionRefreshResponse>, ApiError> {
+    authorize(&state, headers).await?;
+    let request: RenditionsRequest = optional_json(body)?;
+    let id = parse_id(id)?;
     // Reject an unknown id before waiting behind another conversion.
-    load_asset(&state, &id, Some(Kind::Image)).await?;
+    load_asset(&state, &id, Some(kind)).await?;
     // A re-render writes new rendition files, so it sits behind the same floor
     // as an upload. Checked once before the conversion starts; a disk that
     // fills mid-run still produces a clean error per file.
     ensure_free_space(&state)?;
     if request.re_encode {
-        return re_encode(&state, &id).await.map(Json);
+        return re_encode(&state, &id, kind).await.map(Json);
     }
     // Serialize work on this asset: the output paths are named after actual
     // widths, and two requests must not share a staging directory or promote
@@ -2431,7 +2772,7 @@ pub(super) async fn refresh_renditions(
 
     // Reload after waiting for the conversion slot: another re-render may
     // have added the profiles while this request was queued.
-    let asset = load_asset(&state, &id, Some(Kind::Image)).await?;
+    let asset = load_asset(&state, &id, Some(kind)).await?;
     if asset.asset.state() != AssetState::Active {
         // The bytes of a retired asset are in the trash, and a rendition is
         // something an asset has while it is alive.
@@ -2451,15 +2792,12 @@ pub(super) async fn refresh_renditions(
     // it is private temporary data, so clear it before beginning this run.
     let staging = fresh_staging_dir(&state, &id).await?;
 
-    let dimensions = match state
-        .image_processor()
-        .inspect(&original, source_format, &staging)
-        .await
+    let dimensions = match inspect_original(&state, kind, &original, source_format, &staging).await
     {
         Ok(dimensions) => dimensions,
         Err(error) => {
             let _ = fs::remove_dir_all(&staging).await;
-            return Err(map_media_error(error));
+            return Err(map_media_error(error, kind));
         }
     };
 
@@ -2469,16 +2807,18 @@ pub(super) async fn refresh_renditions(
     // representations reuse their existing files; only a representation that
     // is genuinely absent goes through ImageMagick.
     let wanted = implied_widths(&state.config().variant_widths, dimensions.width);
-    let generation_formats =
-        RenditionFormat::generation_order(&state.config().rendition_formats, dimensions.opaque);
-    if generation_formats.is_empty() {
-        let _ = fs::remove_dir_all(&staging).await;
-        return Err(map_media_error(MediaError::Invalid(
-            "The image has transparency, and the configured rendition formats cannot \
-             store it. Configure png, webp, avif or jxl."
-                .to_owned(),
-        )));
-    }
+    // An animation's formats include its poster's, so a poster width it is
+    // missing is repaired like a rendition width.
+    let generation_formats = match state
+        .image_processor()
+        .output_formats(&state.config().rendition_formats, &dimensions)
+    {
+        Ok(formats) => formats,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging).await;
+            return Err(map_media_error(error, kind));
+        }
+    };
     let present: HashSet<(u32, RenditionFormat)> = asset
         .renditions
         .iter()
@@ -2519,7 +2859,7 @@ pub(super) async fn refresh_renditions(
             Vec::new()
         } else {
             match tokio::time::timeout(
-                state.config().image_processing_timeout,
+                processing_timeout(&state, kind),
                 state.image_processor().generate(
                     &original,
                     source_format,
@@ -2534,13 +2874,11 @@ pub(super) async fn refresh_renditions(
                 Ok(Ok(records)) => records,
                 Ok(Err(error)) => {
                     let _ = fs::remove_dir_all(&staging).await;
-                    return Err(map_media_error(error));
+                    return Err(map_media_error(error, kind));
                 }
                 Err(_) => {
                     let _ = fs::remove_dir_all(&staging).await;
-                    return Err(ApiError::invalid(
-                        "Image processing exceeded its time limit.",
-                    ));
+                    return Err(processing_timed_out(kind));
                 }
             }
         };
@@ -2632,7 +2970,7 @@ pub(super) async fn refresh_renditions(
     // but there is no reason to leave it behind in the meantime.
     let _ = fs::remove_dir_all(&staging).await;
 
-    let asset = load_asset(&state, &id, Some(Kind::Image)).await?;
+    let asset = load_asset(&state, &id, Some(kind)).await?;
     Ok(Json(refresh_response(&state, &asset, added)))
 }
 
@@ -2713,8 +3051,12 @@ async fn name_for_generation(
 /// original today. Bounded by the conversion slot like every other
 /// conversion, and staged then promoted, so a failure leaves the current
 /// generation exactly as it was.
-async fn re_encode(state: &AppState, id: &AssetId) -> Result<RenditionRefreshResponse, ApiError> {
-    match re_encode_conditionally(state, id, None).await? {
+async fn re_encode(
+    state: &AppState,
+    id: &AssetId,
+    kind: Kind,
+) -> Result<RenditionRefreshResponse, ApiError> {
+    match re_encode_conditionally(state, id, None, kind).await? {
         ReEncodeOutcome::ReEncoded(response) => Ok(response),
         ReEncodeOutcome::Skipped(_) => unreachable!("an unconditional re-encode cannot skip"),
     }
@@ -2729,6 +3071,7 @@ async fn re_encode_conditionally(
     state: &AppState,
     id: &AssetId,
     expect_generation: Option<u32>,
+    kind: Kind,
 ) -> Result<ReEncodeOutcome, ApiError> {
     // The asset guard is held from this load through the promotion below, so
     // nothing about this asset can interleave: the generation read here
@@ -2739,7 +3082,7 @@ async fn re_encode_conditionally(
     // one long conversion at the default concurrency of one would stall an
     // entire retry batch of already-done assets behind it.
     let _asset_guard = state.lock_asset_conversion(id).await;
-    let asset = load_asset(state, id, Some(Kind::Image)).await?;
+    let asset = load_asset(state, id, Some(kind)).await?;
     if asset.asset.state() != AssetState::Active {
         return Err(ApiError::conflict(
             "asset_retired",
@@ -2765,7 +3108,7 @@ async fn re_encode_conditionally(
     let _ = fs::remove_dir_all(&staging).await;
     let added = result?;
 
-    let asset = load_asset(state, id, Some(Kind::Image)).await?;
+    let asset = load_asset(state, id, Some(kind)).await?;
     Ok(ReEncodeOutcome::ReEncoded(refresh_response(
         state, &asset, added,
     )))
@@ -2794,12 +3137,11 @@ async fn re_encode_staged(
     profiles.sort_unstable();
     profiles.dedup();
 
+    let kind = asset_kind(asset);
     let (dimensions, mut generated) =
-        tokio::time::timeout(state.config().image_processing_timeout, async {
-            let dimensions = state
-                .image_processor()
-                .inspect(&original, source_format, staging)
-                .await?;
+        tokio::time::timeout(processing_timeout(state, kind), async {
+            let dimensions =
+                inspect_original(state, kind, &original, source_format, staging).await?;
             let generated = state
                 .image_processor()
                 .generate(
@@ -2814,8 +3156,8 @@ async fn re_encode_staged(
             Ok::<_, MediaError>((dimensions, generated))
         })
         .await
-        .map_err(|_| ApiError::invalid("Image processing exceeded its time limit."))?
-        .map_err(map_media_error)?;
+        .map_err(|_| processing_timed_out(kind))?
+        .map_err(|error| map_media_error(error, kind))?;
     name_for_generation(staging, &mut generated, generation)
         .await
         .map_err(ApiError::internal)?;
@@ -3204,7 +3546,7 @@ async fn process_re_render_items(
     let concurrency = state.config().conversion_concurrency;
     let mut outcomes = futures_util::stream::iter(items)
         .map(|(id, expect_generation)| async move {
-            let result = re_encode_conditionally(state, &id, expect_generation).await;
+            let result = re_encode_conditionally(state, &id, expect_generation, Kind::Image).await;
             (id, result)
         })
         .buffer_unordered(concurrency)
@@ -3457,7 +3799,8 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                 if restore_replaced(&state, epoch) {
                     return JobItemDone::Cancelled;
                 }
-                let outcome = re_encode_conditionally(&state, &id, expect_generation).await;
+                let outcome =
+                    re_encode_conditionally(&state, &id, expect_generation, Kind::Image).await;
                 if restore_replaced(&state, epoch) {
                     return JobItemDone::Cancelled;
                 }
@@ -4031,7 +4374,14 @@ async fn convert_and_promote(
         fs::hard_link(&original, &staged_original)
             .await
             .map_err(ApiError::internal)?;
-        convert_original(state, &staged_original, job.source_format, &staging_dir).await
+        convert_original(
+            state,
+            Kind::Image,
+            &staged_original,
+            job.source_format,
+            &staging_dir,
+        )
+        .await
     }
     .await;
     let (dimensions, renditions) = match staged {
@@ -4401,19 +4751,69 @@ pub(super) async fn get_rendition(
     Path((id, name)): Path<(String, String)>,
     Query(query): Query<RenditionQuery>,
 ) -> Result<Response, ApiError> {
-    let id = parse_id(&id)?;
+    serve_profile(&state, &headers, &id, &name, &query, Profile::Rendition).await
+}
+
+/// An animation's poster: its first frame, as a still.
+///
+/// Resolved like a rendition URL — the profile width, the generation, a
+/// named format — but among the poster's rows alone, so a still is never
+/// what an animated rendition URL means and the poster is never what this
+/// one does.
+#[utoipa::path(
+    get,
+    path = "/media/{id}/poster/{rendition}",
+    security(()),
+    params(("id" = String, Path), ("rendition" = String, Path, description = "The poster width, e.g. w320."), RenditionQuery),
+    responses((status = 200, description = "The poster at that width.", content_type = "application/octet-stream"),
+        (status = 404, description = "No such asset, an asset that is not an animation, or no poster at that width.", body = ErrorResponse),
+        (status = 406, description = "No stored format matches the request.", body = ErrorResponse))
+)]
+pub(super) async fn get_poster(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, name)): Path<(String, String)>,
+    Query(query): Query<RenditionQuery>,
+) -> Result<Response, ApiError> {
+    serve_profile(&state, &headers, &id, &name, &query, Profile::Poster).await
+}
+
+/// Which of an asset's rendition rows a public URL resolves among.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Profile {
+    /// `/media/{id}/w{width}`: the renditions, and for an animation its
+    /// animated ones, with the poster as the last resort of negotiation.
+    Rendition,
+    /// `/media/{id}/poster/w{width}`: an animation's poster.
+    Poster,
+}
+
+/// Serve one profile width of an asset's renditions or poster.
+async fn serve_profile(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &str,
+    name: &str,
+    query: &RenditionQuery,
+    profile: Profile,
+) -> Result<Response, ApiError> {
+    let id = parse_id(id)?;
     let max_width = name
         .strip_prefix('w')
         .and_then(|value| value.parse::<u32>().ok())
         .ok_or_else(ApiError::not_found)?;
-    let asset = load_asset(&state, &id, None).await?;
+    let asset = load_asset(state, &id, None).await?;
     let requested = query
         .format
         .as_deref()
         .map(parse_rendition_format)
         .transpose()?;
     let generation = query.g.as_deref().map(parse_generation).transpose()?;
-    if let Some(response) = serve_placeholder_if_retired(&headers, &asset) {
+    let kind = asset_kind(&asset);
+    if profile == Profile::Poster && kind != Kind::Animation {
+        return Err(ApiError::poster_not_found());
+    }
+    if let Some(response) = serve_placeholder_if_retired(headers, &asset) {
         return Ok(response);
     }
 
@@ -4440,18 +4840,28 @@ pub(super) async fn get_rendition(
         _ => &asset.renditions,
     };
 
+    // An animation's rendition URL serves its animated rows. Its poster is
+    // what a client whose `Accept` names no animated format gets instead,
+    // because a page must not break on a client Atlas cannot classify. A
+    // format named in the URL is never answered with the poster.
+    let (animated, posters) = split_poster(kind, renditions);
+    let (candidates, stills) = match profile {
+        Profile::Rendition => (animated, posters),
+        Profile::Poster => (posters, Vec::new()),
+    };
     let (selected, path, settled) = resolve_rendition(
-        &state,
+        state,
         &asset.asset.id,
-        renditions,
+        &candidates,
+        &stills,
         asset.asset.width,
-        &headers,
+        headers,
         max_width,
         requested,
     )?;
     let etag = format!("\"{}\"", selected.sha256);
     serve_file(
-        &headers,
+        headers,
         &path,
         selected.bytes,
         &etag,
@@ -4532,59 +4942,95 @@ fn parse_rendition_format(value: &str) -> Result<RenditionFormat, ApiError> {
 /// accepts, not the newest one the server has.
 ///
 /// Also answers whether the choice is final; see [`is_settled`].
+///
+/// `stills` is an animation's poster, served when the `Accept` header names
+/// no stored representation outright: a missing header or a wildcard gets
+/// the poster too; see [`select_named_format`]. Empty for every other asset,
+/// which answers `406` instead.
+#[allow(clippy::too_many_arguments)]
 fn resolve_rendition<'a>(
     state: &AppState,
     id: &AssetId,
-    renditions: &'a [RenditionRecord],
+    renditions: &[&'a RenditionRecord],
+    stills: &[&'a RenditionRecord],
     source_width: Option<u32>,
     headers: &HeaderMap,
     max_width: u32,
     requested: Option<RenditionFormat>,
 ) -> Result<(&'a RenditionRecord, std::path::PathBuf, bool), ApiError> {
-    let exact: Vec<_> = renditions
-        .iter()
-        .filter(|rendition| rendition.max_width == max_width)
-        .collect();
-    let is_exact = !exact.is_empty();
-    let group: Vec<&RenditionRecord> = {
-        if is_exact {
-            exact
-        } else {
-            let widest = renditions
-                .iter()
-                .filter(|rendition| rendition.width <= max_width)
-                .map(|rendition| rendition.width)
-                .max();
-            let Some(widest) = widest else {
-                let mut available: Vec<u32> = renditions
-                    .iter()
-                    .map(|rendition| rendition.max_width)
-                    .collect();
-                available.sort_unstable();
-                available.dedup();
-                return Err(ApiError::rendition_not_found(max_width, &available));
-            };
-            // Every stored representation of that one width, so format
-            // negotiation still chooses between them.
-            renditions
-                .iter()
-                .filter(|rendition| rendition.width == widest)
-                .collect()
-        }
-    };
+    let (group, is_exact) = width_group(renditions, max_width)?;
+    let configured = &state.config().rendition_formats;
 
-    let selected = match requested {
-        Some(format) => group
-            .iter()
-            .copied()
-            .find(|rendition| rendition.format == format)
-            .ok_or_else(|| ApiError::format_not_found(format, &group))?,
-        None => select_format(headers, &group, &state.config().rendition_formats)
-            .ok_or_else(ApiError::not_acceptable)?,
+    let (selected, is_exact) = match requested {
+        Some(format) => (
+            group
+                .iter()
+                .copied()
+                .find(|rendition| rendition.format == format)
+                .ok_or_else(|| ApiError::format_not_found(format, &group))?,
+            is_exact,
+        ),
+        None => match if stills.is_empty() {
+            select_format(headers, &group, configured)
+        } else {
+            select_named_format(headers, &group, configured)
+        } {
+            Some(selected) => (selected, is_exact),
+            None if stills.is_empty() => return Err(ApiError::not_acceptable()),
+            // The poster at the same profile, by the same width rules, and
+            // without asking `Accept` again: it is the answer of last resort.
+            None => {
+                let (stills, is_exact) = width_group(stills, max_width)?;
+                (
+                    fallback_choice(&stills, configured).ok_or_else(ApiError::not_acceptable)?,
+                    is_exact,
+                )
+            }
+        },
     };
     let path = state.asset_dir(id).join(&selected.file_name);
     let settled = is_settled(max_width, selected.width, is_exact, source_width);
     Ok((selected, path, settled))
+}
+
+/// The stored representations a `/w{max_width}` request chooses between,
+/// and whether they are the profile's own; see [`resolve_rendition`].
+fn width_group<'a>(
+    renditions: &[&'a RenditionRecord],
+    max_width: u32,
+) -> Result<(Vec<&'a RenditionRecord>, bool), ApiError> {
+    let exact: Vec<&RenditionRecord> = renditions
+        .iter()
+        .copied()
+        .filter(|rendition| rendition.max_width == max_width)
+        .collect();
+    if !exact.is_empty() {
+        return Ok((exact, true));
+    }
+    let widest = renditions
+        .iter()
+        .filter(|rendition| rendition.width <= max_width)
+        .map(|rendition| rendition.width)
+        .max();
+    let Some(widest) = widest else {
+        let mut available: Vec<u32> = renditions
+            .iter()
+            .map(|rendition| rendition.max_width)
+            .collect();
+        available.sort_unstable();
+        available.dedup();
+        return Err(ApiError::rendition_not_found(max_width, &available));
+    };
+    // Every stored representation of that one width, so format negotiation
+    // still chooses between them.
+    Ok((
+        renditions
+            .iter()
+            .copied()
+            .filter(|rendition| rendition.width == widest)
+            .collect(),
+        false,
+    ))
 }
 
 /// Whether what a profile resolves to is final within its generation.
@@ -4610,7 +5056,7 @@ fn disposition_for(source_format: SourceFormat, kind: Kind) -> &'static str {
         // collection's other formats are downloads.
         (_, SourceFormat::Pdf | SourceFormat::Mp4 | SourceFormat::Webm) => "inline",
         (Kind::Document, _) => "attachment",
-        (Kind::Image, _) => "inline",
+        (Kind::Image | Kind::Animation, _) => "inline",
     }
 }
 
@@ -4706,12 +5152,17 @@ fn parse_id(value: &str) -> Result<AssetId, ApiError> {
     AssetId::parse(value).map_err(|_| ApiError::not_found())
 }
 
-fn map_media_error(error: MediaError) -> ApiError {
+/// What a client is told when ImageMagick fails on an asset of `kind`.
+fn map_media_error(error: MediaError, kind: Kind) -> ApiError {
     match error {
         MediaError::Invalid(detail) => ApiError::invalid(detail),
         MediaError::MultiFrame(detail) => ApiError::multi_frame(detail),
+        MediaError::NotAnimated(detail) => ApiError::not_animated(detail),
+        MediaError::AnimationLimit(detail) => ApiError::animation_limit(detail),
         MediaError::LimitExceeded => ApiError::too_large(),
-        MediaError::TimedOut => ApiError::invalid("Image processing exceeded its time limit."),
+        // ImageMagick's own time limit is the one its run was given, so the
+        // message names the same setting the outer timeout does.
+        MediaError::TimedOut => processing_timed_out(kind),
         MediaError::ProcessUnavailable(error) => {
             tracing::error!(%error, "could not start ImageMagick");
             ApiError::unavailable("The image processor is not available.")
@@ -4733,21 +5184,8 @@ fn select_format<'a>(
     choices: &[&'a RenditionRecord],
     configured: &[RenditionFormat],
 ) -> Option<&'a RenditionRecord> {
-    // A stored format that is no longer configured is still served: a
-    // configuration change does not invalidate an existing URL. Negotiation
-    // prefers the configured set, and only falls back to the whole set when
-    // an old asset has nothing from it at this width.
-    let configured_choices: Vec<&RenditionRecord> = choices
-        .iter()
-        .copied()
-        .filter(|choice| configured.contains(&choice.format))
-        .collect();
-    let candidates: &[&RenditionRecord] = if configured_choices.is_empty() {
-        choices
-    } else {
-        &configured_choices
-    };
-    let fallback = fallback_choice(candidates, configured);
+    let candidates = configured_candidates(choices, configured);
+    let fallback = fallback_choice(&candidates, configured);
     let accept = headers.get(ACCEPT).and_then(|value| value.to_str().ok());
     let Some(accept) = accept else {
         return fallback;
@@ -4756,21 +5194,7 @@ fn select_format<'a>(
     // Honour a format the caller names outright, by quality. A wildcard does
     // not pick between encodings; it says only that some image is acceptable,
     // and then the conventional fallback is the useful answer.
-    let mut selected: Option<(f32, usize, &RenditionRecord)> = None;
-    for choice in candidates {
-        let Some(quality) =
-            accepted_quality(accept, choice.format.mime_type()).filter(|quality| *quality > 0.0)
-        else {
-            continue;
-        };
-        let rank = negotiation_rank(choice.format);
-        if selected.is_none_or(|(best_quality, best_rank, _)| {
-            quality > best_quality || (quality == best_quality && rank < best_rank)
-        }) {
-            selected = Some((quality, rank, choice));
-        }
-    }
-    if let Some((_, _, choice)) = selected {
+    if let Some(choice) = named_choice(accept, &candidates) {
         return Some(choice);
     }
 
@@ -4790,6 +5214,66 @@ fn select_format<'a>(
     }
 
     None
+}
+
+/// Choose an animated rendition only by a format the `Accept` header names
+/// outright, with a quality above zero.
+///
+/// A missing header or a wildcard selects nothing, and the caller serves the
+/// poster: `image/*` is what an old browser that cannot play animated WebP
+/// or AVIF sends, and every browser that can play one names it.
+fn select_named_format<'a>(
+    headers: &HeaderMap,
+    choices: &[&'a RenditionRecord],
+    configured: &[RenditionFormat],
+) -> Option<&'a RenditionRecord> {
+    let accept = headers.get(ACCEPT).and_then(|value| value.to_str().ok())?;
+    named_choice(accept, &configured_candidates(choices, configured))
+}
+
+/// The stored representations negotiation chooses between.
+///
+/// A stored format that is no longer configured is still served: a
+/// configuration change does not invalidate an existing URL. Negotiation
+/// prefers the configured set, and only falls back to the whole set when an
+/// old asset has nothing from it at this width.
+fn configured_candidates<'a>(
+    choices: &[&'a RenditionRecord],
+    configured: &[RenditionFormat],
+) -> Vec<&'a RenditionRecord> {
+    let configured_choices: Vec<&RenditionRecord> = choices
+        .iter()
+        .copied()
+        .filter(|choice| configured.contains(&choice.format))
+        .collect();
+    if configured_choices.is_empty() {
+        choices.to_vec()
+    } else {
+        configured_choices
+    }
+}
+
+/// The candidate whose format `accept` names outright with the highest
+/// quality, ties going to the more modern format.
+fn named_choice<'a>(
+    accept: &str,
+    candidates: &[&'a RenditionRecord],
+) -> Option<&'a RenditionRecord> {
+    let mut selected: Option<(f32, usize, &RenditionRecord)> = None;
+    for choice in candidates.iter().copied() {
+        let Some(quality) =
+            accepted_quality(accept, choice.format.mime_type()).filter(|quality| *quality > 0.0)
+        else {
+            continue;
+        };
+        let rank = negotiation_rank(choice.format);
+        if selected.is_none_or(|(best_quality, best_rank, _)| {
+            quality > best_quality || (quality == best_quality && rank < best_rank)
+        }) {
+            selected = Some((quality, rank, choice));
+        }
+    }
+    selected.map(|(_, _, choice)| choice)
 }
 
 /// The conventional answer when the caller does not name a format.
@@ -5137,6 +5621,7 @@ mod tests {
             bytes: 1024,
             sha256: "deadbeef".to_owned(),
             file_name: "w640.jpg".to_owned(),
+            frames: None,
         }
     }
 
@@ -5357,6 +5842,9 @@ mod tests {
             magick_bin: "magick".to_owned(),
             magick_timeout: Duration::from_secs(45),
             image_processing_timeout: Duration::from_secs(120),
+            max_animation_frames: 300,
+            max_animation_pixels: 24_000_000,
+            animation_processing_timeout: Duration::from_secs(120),
             conversion_concurrency: 1,
             trash_retention_days: 30,
         }
@@ -7216,13 +7704,16 @@ mod tests {
         assert_eq!(body["images"]["groups"], json!(["image/*"]));
         assert_eq!(body["images"]["generates_renditions"], json!(true));
 
-        // Documents take everything, which is the point of the collection.
+        // Documents take everything, which is the point of the collection,
+        // except GIF: it is an animation format, and only animations take it.
         let documents = body["documents"]["formats"].as_array().unwrap();
-        assert_eq!(documents.len(), SourceFormat::ALL.len());
+        assert_eq!(documents.len(), SourceFormat::ALL.len() - 1);
+        assert!(!documents.contains(&json!("image/gif")));
         assert_eq!(
             body["documents"]["media_types"].as_array().unwrap().len(),
             SourceFormat::ALL
                 .iter()
+                .filter(|format| **format != SourceFormat::Gif)
                 .map(|format| format.accepted_content_types().len())
                 .sum::<usize>()
         );
@@ -8075,6 +8566,9 @@ mod tests {
         let mut expected = vec![
             "/api/v1/assets/by-hash",
             "/api/v1/assets/state",
+            "/api/v1/animations",
+            "/api/v1/animations/{id}/renditions",
+            "/api/v1/animations/{id}/srcset",
             "/api/v1/backups",
             "/api/v1/backups/restore",
             "/api/v1/backups/restore/{upload_id}/apply",
@@ -8102,6 +8596,7 @@ mod tests {
             "/api/v1/{kind}/{id}/restore",
             "/healthz",
             "/media/{id}/original",
+            "/media/{id}/poster/{rendition}",
             "/media/{id}/{rendition}",
             "/readyz",
         ];
@@ -12019,5 +12514,798 @@ mod tests {
             );
             assert_eq!(headers["vary"], "Accept");
         }
+    }
+
+    /// An animation ImageMagick builds: one 64x48 frame per colour, each
+    /// shown for `delay` hundredths of a second, played `plays` times (`0`
+    /// is forever).
+    fn write_animation(
+        path: &std::path::Path,
+        coder: &str,
+        colours: &[&str],
+        delay: u32,
+        plays: u32,
+    ) -> Vec<u8> {
+        let mut command = Command::new("magick");
+        command.args(["-size", "64x48", "-delay", &delay.to_string()]);
+        for colour in colours {
+            command.arg(format!("xc:{colour}"));
+        }
+        let output = command
+            .args(["-loop", &plays.to_string()])
+            .arg(format!("{coder}:{}", path.display()))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "could not build a {coder} animation: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read(path).unwrap()
+    }
+
+    fn animation_upload(content_type: &str, body: Vec<u8>) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/animations")
+            .header("authorization", "Bearer prototype-test-token")
+            .header("content-type", content_type)
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    /// The media types the animations collection accepts on this instance.
+    async fn accepted_animations(router: &Router) -> Vec<String> {
+        let (status, body) = send(router, authorized("GET", "/api/v1/formats")).await;
+        assert_eq!(status, StatusCode::OK);
+        body["animations"]["formats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|format| format.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// What a served animated file's container holds.
+    fn held(format: SourceFormat, bytes: &[u8]) -> crate::media::ContainerAnimation {
+        crate::media::scan_animation(format, bytes).unwrap()
+    }
+
+    /// Every format the probe admits round-trips: uploaded, it comes back as
+    /// animated renditions with its frames, its timing and its canvas, and a
+    /// rendition downloaded from one asset uploads again as another. A
+    /// format the probe refused is a `415`, so the accepted list and the
+    /// upload cannot disagree on any build.
+    #[tokio::test]
+    async fn every_accepted_animation_format_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let router = app(AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap());
+        let accepted = accepted_animations(&router).await;
+        // Any ImageMagick round-trips these two; a probe that refused them
+        // would make every other assertion here vacuous.
+        assert!(
+            accepted.contains(&"image/gif".to_owned())
+                && accepted.contains(&"image/webp".to_owned()),
+            "{accepted:?}"
+        );
+
+        let candidates = [
+            (SourceFormat::Gif, ["red", "lime", "blue"]),
+            (SourceFormat::Webp, ["red", "yellow", "blue"]),
+            (SourceFormat::Avif, ["red", "lime", "navy"]),
+        ];
+        for (format, colours) in candidates {
+            let bytes = write_animation(
+                &directory
+                    .path()
+                    .join(format!("source.{}", format.extension())),
+                format.animation_magick_name().unwrap(),
+                &colours,
+                10,
+                0,
+            );
+            let (status, body) = send(&router, animation_upload(format.mime_type(), bytes)).await;
+            if !accepted
+                .iter()
+                .any(|accepted| accepted == format.mime_type())
+            {
+                assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{body}");
+                continue;
+            }
+            assert_eq!(status, StatusCode::CREATED, "{format:?}: {body}");
+            assert_eq!(body["kind"], "animation");
+            assert_eq!(body["original"]["width"], 64);
+            assert_eq!(body["original"]["height"], 48);
+            assert_eq!(body["animation"]["frame_count"], 3, "{body}");
+            assert_eq!(body["animation"]["duration_ms"], 300, "{body}");
+
+            let renditions = body["renditions"].as_array().unwrap();
+            assert!(!renditions.is_empty());
+            for rendition in renditions {
+                let formats = rendition["formats"].as_array().unwrap();
+                assert!(!formats.is_empty());
+                for served in formats {
+                    let served = served.as_str().unwrap();
+                    assert!(matches!(served, "webp" | "avif"), "{body}");
+                    let url = format!("{}&format={served}", rendition["url"].as_str().unwrap());
+                    let (status, headers, bytes) = fetch(&router, &url).await;
+                    assert_eq!(status, StatusCode::OK, "{url}");
+                    assert_eq!(headers["content-type"], format!("image/{served}"));
+                    let source = SourceFormat::from_database(served).unwrap();
+                    let held = held(source, &bytes);
+                    assert_eq!(held.frames, 3, "{url}");
+                    assert_eq!(held.duration_ms, 300, "{url}");
+                    assert_eq!(held.width, 64, "{url}");
+                    assert_eq!(held.height, 48, "{url}");
+
+                    // A downloaded rendition is an upload like any other.
+                    let (status, again) = send(
+                        &router,
+                        animation_upload(&format!("image/{served}"), bytes.clone()),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::CREATED, "{url}: {again}");
+                    assert_eq!(again["animation"]["frame_count"], 3);
+                }
+            }
+            for poster in body["animation"]["posters"].as_array().unwrap() {
+                assert_eq!(poster["formats"], json!(["jpeg"]), "{body}");
+                assert!(poster["url"].as_str().unwrap().contains("/poster/w"));
+            }
+        }
+    }
+
+    /// An animation that stops after a fixed number of plays keeps that
+    /// number. Only the formats whose round trip kept it may carry it, so an
+    /// AVIF sequence, which has no field for it, is left out rather than
+    /// turning a banner that plays three times into one that never stops.
+    #[tokio::test]
+    async fn a_fixed_play_count_survives_or_its_format_is_left_out() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        let support = state.image_processor().animation_support().clone();
+        let router = app(state);
+
+        for (plays, colours) in [(3, ["red", "lime"]), (0, ["red", "blue"])] {
+            let bytes = write_animation(
+                &directory.path().join(format!("plays{plays}.gif")),
+                "GIF",
+                &colours,
+                10,
+                plays,
+            );
+            let (status, body) = send(&router, animation_upload("image/gif", bytes)).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let expected: Vec<&str> = RenditionFormat::ANIMATED
+                .into_iter()
+                .filter(|format| support.renditions.contains(format))
+                .filter(|format| plays == 0 || support.keeps_loop_count.contains(format))
+                .map(RenditionFormat::key)
+                .collect();
+            let mut formats: Vec<&str> = body["renditions"][0]["formats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|format| format.as_str().unwrap())
+                .collect();
+            formats.sort_unstable();
+            let mut expected = expected;
+            expected.sort_unstable();
+            assert_eq!(formats, expected, "plays {plays}: {body}");
+
+            let url = format!(
+                "{}&format=webp",
+                body["renditions"][0]["url"].as_str().unwrap()
+            );
+            let (status, _, bytes) = fetch(&router, &url).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                held(SourceFormat::Webp, &bytes).loop_count,
+                Some(plays),
+                "plays {plays}"
+            );
+        }
+    }
+
+    /// The collection is the caller's choice and the bytes are checked
+    /// against it in both directions: a still is not an animation, and an
+    /// animation is not an image. Formats v1 does not take as animations
+    /// stay refused whatever they hold.
+    #[tokio::test]
+    async fn the_animations_collection_and_the_others_refuse_each_others_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        let support = state.image_processor().animation_support().clone();
+        let router = app(state);
+        let path = |name: &str| directory.path().join(name);
+
+        // A still into animations.
+        for (content_type, coder, name) in [
+            ("image/gif", "GIF", "still.gif"),
+            ("image/webp", "WEBP", "still.webp"),
+        ] {
+            let still = write_animation(&path(name), coder, &["red"], 10, 0);
+            let (status, body) = send(&router, animation_upload(content_type, still)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(body["error"]["code"], "not_animated");
+        }
+
+        // An animation into images: a GIF is not an image format at all, and
+        // an animated WebP is turned away with a pointer to where it belongs.
+        let gif = write_animation(&path("moving.gif"), "GIF", &["red", "blue"], 10, 0);
+        let (status, _) = send(&router, upload_request("image/gif", gif.clone())).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let document = Request::builder()
+            .method("POST")
+            .uri("/api/v1/documents")
+            .header("authorization", "Bearer prototype-test-token")
+            .header("content-type", "image/gif")
+            .body(Body::from(gif))
+            .unwrap();
+        let (status, _) = send(&router, document).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let webp = write_animation(&path("moving.webp"), "WEBP", &["red", "blue"], 10, 0);
+        let (status, body) = send(&router, upload_request("image/webp", webp)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"]["code"], "multi_frame_unsupported");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("/api/v1/animations"),
+            "{body}"
+        );
+
+        // JPEG XL and HEIC are not animation formats in v1, whatever the
+        // bytes hold.
+        for (content_type, still) in [
+            (
+                "image/jxl",
+                write_test_image_as(&path("x.jxl"), "8x8", "JXL"),
+            ),
+            (
+                "image/heic",
+                write_test_image_as(&path("x.heic"), "8x8", "HEIC"),
+            ),
+        ] {
+            let (status, _) = send(&router, animation_upload(content_type, still)).await;
+            assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{content_type}");
+        }
+
+        // APNG is taken exactly when the probe proved this build reads it.
+        if let Some(apng) =
+            write_test_animation(&path("moving.png"), "8x8", "APNG", SourceFormat::Png)
+        {
+            let (status, body) = send(&router, animation_upload("image/png", apng)).await;
+            if support.sources.contains(&SourceFormat::Png) {
+                assert_eq!(status, StatusCode::CREATED, "{body}");
+            } else {
+                assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{body}");
+            }
+        }
+
+        // An animation converts while its upload waits.
+        let gif = write_animation(&path("async.gif"), "GIF", &["red", "lime"], 10, 0);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/animations?async=true")
+            .header("authorization", "Bearer prototype-test-token")
+            .header("content-type", "image/gif")
+            .body(Body::from(gif))
+            .unwrap();
+        let (status, body) = send(&router, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "async_not_supported");
+    }
+
+    /// Every animation cap is enforced, and the refusal names the cap, since
+    /// each one is a separate setting.
+    #[tokio::test]
+    async fn an_animation_past_its_caps_is_refused_and_told_which() {
+        let directory = tempfile::tempdir().unwrap();
+        let gif = write_animation(
+            &directory.path().join("three.gif"),
+            "GIF",
+            &["red", "lime", "blue"],
+            10,
+            0,
+        );
+        for (name, adjust, said) in [
+            (
+                "frames",
+                (|config: &mut Config| config.max_animation_frames = 2) as fn(&mut Config),
+                "3 frames",
+            ),
+            (
+                "pixels",
+                |config: &mut Config| config.max_animation_pixels = 64 * 48 * 2,
+                "pixels",
+            ),
+            (
+                "dimension",
+                |config: &mut Config| config.max_image_dimension = 60,
+                "64x48",
+            ),
+        ] {
+            let mut config = test_config(directory.path().join(format!("atlas-{name}")));
+            adjust(&mut config);
+            let router = app(AppState::new(config).await.unwrap());
+            let (status, body) = send(&router, animation_upload("image/gif", gif.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {body}");
+            assert_eq!(body["error"]["code"], "animation_limit_exceeded", "{name}");
+            assert!(
+                body["error"]["message"].as_str().unwrap().contains(said),
+                "{name}: {body}"
+            );
+        }
+    }
+
+    /// The poster is the first frame, at each width, in JPEG for an opaque
+    /// frame and PNG for a transparent one. It has its own URL; an asset
+    /// that is not an animation has none.
+    #[tokio::test]
+    async fn the_poster_is_the_first_frame_in_a_format_every_client_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let router = app(AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap());
+
+        let opaque = write_animation(
+            &directory.path().join("opaque.gif"),
+            "GIF",
+            &["red", "blue"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", opaque)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let poster = &body["animation"]["posters"][0];
+        assert_eq!(poster["formats"], json!(["jpeg"]));
+        assert_eq!(poster["width"], 64);
+        assert_eq!(poster["height"], 48);
+        let (status, headers, bytes) = fetch(&router, poster["url"].as_str().unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/jpeg");
+        assert_eq!(
+            headers["cache-control"],
+            "public, max-age=31536000, immutable"
+        );
+        let served = directory.path().join("poster.jpg");
+        std::fs::write(&served, &bytes).unwrap();
+        let pixel = Command::new("magick")
+            .arg(format!("JPEG:{}", served.display()))
+            .args([
+                "-format",
+                "%[fx:int(255*p{0,0}.r)] %[fx:int(255*p{0,0}.b)]",
+                "info:",
+            ])
+            .output()
+            .unwrap();
+        let pixel = String::from_utf8(pixel.stdout).unwrap();
+        let (red, blue) = pixel.trim().split_once(' ').unwrap();
+        assert!(
+            red.parse::<i32>().unwrap() > 200 && blue.parse::<i32>().unwrap() < 60,
+            "the poster is the first, red frame: {pixel}"
+        );
+
+        let transparent = write_animation(
+            &directory.path().join("transparent.gif"),
+            "GIF",
+            &["none", "blue"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", transparent)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let poster = &body["animation"]["posters"][0];
+        assert_eq!(poster["formats"], json!(["png"]), "{body}");
+        let (status, headers, _) = fetch(&router, poster["url"].as_str().unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/png");
+
+        let image = upload_image(
+            &router,
+            &write_test_image(&directory.path().join("still.png"), "64x48"),
+        )
+        .await;
+        let (status, error) = fetch_error(&router, &format!("/media/{image}/poster/w320")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error["error"]["code"], "poster_not_found");
+    }
+
+    /// ImageMagick's own time limit is reported with the setting of the
+    /// asset's kind, as the outer timeout is.
+    #[tokio::test]
+    async fn an_imagemagick_timeout_names_the_kind_it_ran_for() {
+        use axum::response::IntoResponse;
+
+        use crate::{media::MediaError, model::Kind};
+
+        for (kind, message) in [
+            (
+                Kind::Animation,
+                "Animation processing exceeded its time limit.",
+            ),
+            (Kind::Image, "Image processing exceeded its time limit."),
+        ] {
+            let response = super::map_media_error(MediaError::TimedOut, kind).into_response();
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["message"], message, "{kind:?}");
+        }
+    }
+
+    /// A pause drawn as repeated frames uploads: WebP folds the repeats into
+    /// one longer frame, so it holds fewer frames for the same play, and
+    /// AVIF keeps them all.
+    #[tokio::test]
+    async fn an_animation_with_repeated_frames_uploads() {
+        let directory = tempfile::tempdir().unwrap();
+        let router = app(AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap());
+        let gif = write_animation(
+            &directory.path().join("pause.gif"),
+            "GIF",
+            &["red", "red", "red", "blue"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", gif)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        for rendition in body["renditions"].as_array().unwrap() {
+            for served in rendition["formats"].as_array().unwrap() {
+                let served = served.as_str().unwrap();
+                let url = format!("{}&format={served}", rendition["url"].as_str().unwrap());
+                let (status, _, bytes) = fetch(&router, &url).await;
+                assert_eq!(status, StatusCode::OK, "{url}");
+                let held = held(SourceFormat::from_database(served).unwrap(), &bytes);
+                let frames = if served == "webp" { 2 } else { 4 };
+                assert_eq!(held.frames, frames, "{url}");
+                assert_eq!(held.duration_ms, 400, "{url}");
+            }
+        }
+    }
+
+    /// The bare URL negotiates among the animated renditions. A client whose
+    /// `Accept` names none of them outright — no header, a wildcard, or only
+    /// formats Atlas does not have — gets the poster rather than a `406` or
+    /// a format it may not play, so a page never breaks on a client Atlas
+    /// cannot classify. A named format
+    /// keeps its meaning: another representation of this animation, and a
+    /// `404` for one it does not have, the poster's included.
+    #[tokio::test]
+    async fn an_animation_url_negotiates_and_falls_back_to_the_poster() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        // Animated AVIF depends on the ImageMagick build: the more modern
+        // format wins a tie only where the probe admitted it.
+        let modern = if state
+            .image_processor()
+            .animation_support()
+            .renditions
+            .contains(&RenditionFormat::Avif)
+        {
+            "image/avif"
+        } else {
+            "image/webp"
+        };
+        let router = app(state);
+        let gif = write_animation(
+            &directory.path().join("loop.gif"),
+            "GIF",
+            &["red", "blue"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", gif)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["id"].as_str().unwrap();
+        let url = format!("/media/{id}/w320");
+
+        for (accept, served) in [
+            (None, "image/jpeg"),
+            (Some("*/*"), "image/jpeg"),
+            (Some("image/*"), "image/jpeg"),
+            (
+                Some("image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5"),
+                "image/jpeg",
+            ),
+            (Some("image/webp;q=0,*/*"), "image/jpeg"),
+            (Some("image/webp,image/*;q=0.8"), "image/webp"),
+            (Some("image/avif,image/webp,*/*;q=0.8"), modern),
+            (Some("image/png,image/jpeg"), "image/jpeg"),
+            (Some("image/gif"), "image/jpeg"),
+            (Some("text/html"), "image/jpeg"),
+        ] {
+            let (status, headers, _) = fetch_with(&router, &url, accept).await;
+            assert_eq!(status, StatusCode::OK, "Accept: {accept:?}");
+            assert_eq!(headers["content-type"], served, "Accept: {accept:?}");
+            assert_eq!(headers["vary"], "Accept", "Accept: {accept:?}");
+        }
+
+        let (status, headers, _) = fetch(&router, &format!("{url}?format=webp")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/webp");
+        for format in ["jpeg", "png", "jxl"] {
+            let (status, error) = fetch_error(&router, &format!("{url}?format={format}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{format}");
+            assert_eq!(error["error"]["code"], "rendition_format_not_found");
+        }
+    }
+
+    /// The shared routes treat an animation like any other asset of its
+    /// collection: it is listed, counted, looked up by hash, deduplicated on
+    /// `(sha256, kind)`, and invisible through the other collections' routes.
+    #[tokio::test]
+    async fn an_animation_lives_in_its_own_collection() {
+        let directory = tempfile::tempdir().unwrap();
+        let router = app(AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap());
+        let gif = write_animation(
+            &directory.path().join("own.gif"),
+            "GIF",
+            &["red", "lime"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", gif.clone())).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = body["id"].as_str().unwrap().to_owned();
+        let sha256 = body["original"]["sha256"].as_str().unwrap().to_owned();
+
+        let (status, again) = send(&router, animation_upload("image/gif", gif)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(again["id"], id.as_str());
+        assert_eq!(again["deduplicated"], true);
+
+        let (status, read) = send(&router, authorized("GET", &asset_uri("animations", &id))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read["animation"]["frame_count"], 2);
+        let (status, _) = send(&router, authorized("GET", &asset_uri("images", &id))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, page) = send(&router, authorized("GET", "/api/v1/animations")).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(ids_of(&page), vec![id.clone()]);
+        assert!(ids_of(&listing(&router, "").await).is_empty());
+
+        let (status, summary) = send(&router, authorized("GET", "/api/v1/summary")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(summary["animations"]["count"], 1);
+        assert_eq!(summary["total"]["count"], 1);
+
+        let (status, found) = send(&router, hash_request(&[&sha256], Some("animation"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(found["hashes"][0]["matches"][0]["id"], id.as_str());
+        assert_eq!(found["hashes"][0]["matches"][0]["kind"], "animation");
+
+        place_in_trash(&router, "animations", &id).await;
+        let (status, headers, _) = fetch(&router, &format!("/media/{id}/poster/w320")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers["cache-control"], "public, max-age=60",
+            "a retired animation's poster URL serves the placeholder"
+        );
+    }
+
+    fn animation_renditions_request(id: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/animations/{id}/renditions"))
+            .header("authorization", "Bearer prototype-test-token")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+
+    /// An animation's srcset has the images contract, over its animated
+    /// renditions alone, and describes its poster beside it.
+    #[tokio::test]
+    async fn an_animation_srcset_describes_its_renditions_and_its_poster() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = test_config(directory.path().join("atlas"));
+        config.variant_widths = vec![32, 320];
+        let router = app(AppState::new(config).await.unwrap());
+        let gif = write_animation(
+            &directory.path().join("srcset.gif"),
+            "GIF",
+            &["red", "blue"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", gif)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["id"].as_str().unwrap();
+
+        let (status, srcset) = send(
+            &router,
+            authorized("GET", &format!("/api/v1/animations/{id}/srcset")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{srcset}");
+        assert_eq!(
+            srcset["srcset"],
+            format!("/media/{id}/w32?g=1 32w, /media/{id}/w320?g=1 64w")
+        );
+        assert_eq!(srcset["src"], format!("/media/{id}/w320?g=1"));
+        for entry in srcset["entries"].as_array().unwrap() {
+            for format in entry["bytes"].as_object().unwrap().keys() {
+                assert!(matches!(format.as_str(), "webp" | "avif"), "{srcset}");
+            }
+        }
+        assert_eq!(
+            srcset["poster"]["srcset"],
+            format!("/media/{id}/poster/w32?g=1 32w, /media/{id}/poster/w320?g=1 64w")
+        );
+        assert_eq!(
+            srcset["poster"]["entries"][0]["bytes"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["jpeg"]
+        );
+
+        // Widths that match no poster describe no poster, rather than the
+        // original, which is the animation itself.
+        let (status, srcset) = send(
+            &router,
+            authorized("GET", &format!("/api/v1/animations/{id}/srcset?widths=100")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{srcset}");
+        assert!(srcset.get("poster").is_none(), "{srcset}");
+
+        // The images route does not answer for an animation, and an image's
+        // srcset has no poster.
+        let (status, _) = send(
+            &router,
+            authorized("GET", &format!("/api/v1/images/{id}/srcset")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let image = upload_image(
+            &router,
+            &write_test_image(&directory.path().join("still.png"), "64x48"),
+        )
+        .await;
+        let (status, srcset) = send(
+            &router,
+            authorized("GET", &format!("/api/v1/images/{image}/srcset")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(srcset.get("poster").is_none(), "{srcset}");
+    }
+
+    /// A re-encode writes every animated rendition and poster width again as
+    /// the next generation from the original. The URLs that name the old
+    /// generation keep their bytes, and the new ones are still animations.
+    #[tokio::test]
+    async fn an_animation_re_encode_keeps_every_handed_out_url_byte_stable() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = test_config(directory.path().join("atlas"));
+        config.variant_widths = vec![32];
+        let router = app(AppState::new(config).await.unwrap());
+        let gif = write_animation(
+            &directory.path().join("stable.gif"),
+            "GIF",
+            &["red", "lime", "blue"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", gif)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["id"].as_str().unwrap().to_owned();
+        let before_animation = fetch(&router, &format!("/media/{id}/w32?g=1&format=webp")).await;
+        let before_poster = fetch(&router, &format!("/media/{id}/poster/w32?g=1")).await;
+        assert_eq!(before_animation.0, StatusCode::OK);
+        assert_eq!(before_poster.0, StatusCode::OK);
+
+        // The images route does not re-encode an animation.
+        let (status, _) = send(&router, re_encode_request(&id)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, refreshed) = send(
+            &router,
+            animation_renditions_request(&id, r#"{"re_encode": true}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{refreshed}");
+        assert_eq!(refreshed["generation"], 2);
+        assert_eq!(
+            refreshed["srcset"]["poster"]["srcset"],
+            format!("/media/{id}/poster/w32?g=2 32w")
+        );
+
+        for (url, before) in [
+            (
+                format!("/media/{id}/w32?g=1&format=webp"),
+                &before_animation,
+            ),
+            (format!("/media/{id}/poster/w32?g=1"), &before_poster),
+        ] {
+            let (status, headers, bytes) = fetch(&router, &url).await;
+            assert_eq!(status, StatusCode::OK, "{url}");
+            assert_eq!(bytes, before.2, "{url} changed its bytes");
+            assert_eq!(
+                headers["cache-control"],
+                "public, max-age=31536000, immutable"
+            );
+        }
+        let (status, _, bytes) = fetch(&router, &format!("/media/{id}/w32?g=2&format=webp")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(held(SourceFormat::Webp, &bytes).frames, 3);
+        let (status, headers, _) = fetch(&router, &format!("/media/{id}/poster/w32?g=2")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/jpeg");
+    }
+
+    /// A width the configuration gained is added to an animation, poster
+    /// included, by the same repair that adds one to an image.
+    #[tokio::test]
+    async fn a_missing_animation_width_is_repaired_with_its_poster() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("atlas");
+        let mut config = test_config(data_dir.clone());
+        config.variant_widths = vec![32];
+        let router = app(AppState::new(config).await.unwrap());
+        let gif = write_animation(
+            &directory.path().join("repair.gif"),
+            "GIF",
+            &["red", "blue"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", gif)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["id"].as_str().unwrap().to_owned();
+        drop(router);
+
+        let mut config = test_config(data_dir);
+        config.variant_widths = vec![32, 48];
+        let router = app(AppState::new(config).await.unwrap());
+        let (status, refreshed) = send(&router, animation_renditions_request(&id, "")).await;
+        assert_eq!(status, StatusCode::OK, "{refreshed}");
+        assert_eq!(refreshed["generation"], 1);
+        assert_eq!(refreshed["added"], json!([48]));
+
+        let (status, read) = send(&router, authorized("GET", &asset_uri("animations", &id))).await;
+        assert_eq!(status, StatusCode::OK);
+        let widths = |list: &serde_json::Value| -> Vec<u64> {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["max_width"].as_u64().unwrap())
+                .collect()
+        };
+        assert_eq!(widths(&read["renditions"]), vec![32, 48], "{read}");
+        assert_eq!(
+            widths(&read["animation"]["posters"]),
+            vec![32, 48],
+            "{read}"
+        );
+        let (status, _, bytes) = fetch(&router, &format!("/media/{id}/w48?g=1&format=webp")).await;
+        assert_eq!(status, StatusCode::OK);
+        let held = held(SourceFormat::Webp, &bytes);
+        assert_eq!((held.frames, held.width), (2, 48));
+        let (status, headers, _) = fetch(&router, &format!("/media/{id}/poster/w48?g=1")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/jpeg");
+
+        // Asked again, there is nothing left to add.
+        let (status, again) = send(&router, animation_renditions_request(&id, "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(again["added"], json!([]));
     }
 }

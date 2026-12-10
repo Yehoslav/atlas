@@ -156,6 +156,20 @@ impl AppState {
             .verify_formats(&config.rendition_formats)
             .await?;
         image_processor.verify_colour_management().await?;
+        // Which animated formats this build really round-trips is proven
+        // here, not read from its format listing; see `probe_animation`.
+        let animation_support = image_processor
+            .probe_animation(&config.data_dir.join("staging"))
+            .await;
+        tracing::info!(
+            sources = ?animation_support.sources.iter().map(|format| format.key()).collect::<Vec<_>>(),
+            renditions = ?animation_support.renditions.iter().map(|format| format.key()).collect::<Vec<_>>(),
+            keeps_loop_count = ?animation_support.keeps_loop_count.iter().map(|format| format.key()).collect::<Vec<_>>(),
+            "animated formats this ImageMagick build round-trips"
+        );
+        let image_processor = image_processor
+            .with_animation_limits(animation_limits(&config))
+            .with_animation_support(animation_support);
 
         let conversion_concurrency = config.conversion_concurrency;
         let state = Self {
@@ -408,6 +422,15 @@ impl AppState {
     }
 }
 
+/// The animation caps a configuration sets for the image processor.
+pub(crate) fn animation_limits(config: &Config) -> media::AnimationLimits {
+    media::AnimationLimits {
+        max_frames: config.max_animation_frames,
+        max_pixels: config.max_animation_pixels,
+        timeout: config.animation_processing_timeout,
+    }
+}
+
 pub(crate) fn unix_now() -> Result<i64, Box<dyn Error + Send + Sync>> {
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH)?;
     Ok(elapsed.as_secs() as i64)
@@ -601,6 +624,9 @@ pub fn app(state: AppState) -> Router {
         .routes(routes!(api::openapi))
         .routes(routes!(api::upload_image, api::list_images))
         .routes(routes!(api::upload_document, api::list_documents))
+        .routes(routes!(api::upload_animation, api::list_animations))
+        .routes(routes!(api::get_animation_srcset))
+        .routes(routes!(api::refresh_animation_renditions))
         .routes(routes!(api::get_asset, api::delete_asset))
         .routes(routes!(api::restore_asset))
         .routes(routes!(api::set_pin))
@@ -626,6 +652,7 @@ pub fn app(state: AppState) -> Router {
         .routes(routes!(api::list_trash))
         .routes(routes!(api::get_original))
         .routes(routes!(api::get_rendition))
+        .routes(routes!(api::get_poster))
         .routes(routes!(backup::create_backup, backup::list_backups))
         .routes(routes!(backup::download_backup, backup::delete_backup))
         .routes(routes!(backup::upload_restore))

@@ -1,11 +1,13 @@
 use std::{
+    collections::HashMap,
     fmt,
     path::{Path, PathBuf},
     process::{Output, Stdio},
+    sync::{LazyLock, Mutex},
     time::Duration,
 };
 
-use crate::model::{RenditionFormat, RenditionRecord, SourceFormat};
+use crate::model::{Frames, Kind, RenditionFormat, RenditionRecord, SourceFormat};
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
@@ -25,6 +27,14 @@ pub enum MediaError {
     /// to its first frame while the upload was confirmed with a `201`.
     /// Refusing says so instead.
     MultiFrame(String),
+    /// Uploaded as an animation, but the file holds a single frame. The
+    /// mirror image of [`MediaError::MultiFrame`]: the bytes decide the
+    /// classification in both directions.
+    NotAnimated(String),
+    /// An animation past one of its own caps: frames, decoded pixels, or
+    /// the size of a frame. Says which, because the caps are configurable
+    /// and the operator needs to know which one to raise.
+    AnimationLimit(String),
     LimitExceeded,
     TimedOut,
     ProcessUnavailable(std::io::Error),
@@ -36,7 +46,9 @@ impl fmt::Display for MediaError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(message) => formatter.write_str(message),
-            Self::MultiFrame(detail) => formatter.write_str(detail),
+            Self::MultiFrame(detail) | Self::NotAnimated(detail) | Self::AnimationLimit(detail) => {
+                formatter.write_str(detail)
+            }
             Self::LimitExceeded => formatter.write_str("image dimensions exceed configured limits"),
             Self::TimedOut => formatter.write_str("ImageMagick exceeded the configured time limit"),
             Self::ProcessUnavailable(error) | Self::Io(error) => error.fmt(formatter),
@@ -60,14 +72,85 @@ pub struct ImageProcessor {
     max_pixels: u64,
     max_dimension: u32,
     timeout: Duration,
+    animation_limits: AnimationLimits,
+    animation_support: AnimationSupport,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct ImageDimensions {
     pub width: u32,
     pub height: u32,
+    /// For an animation, whether its *first frame* is opaque: that frame is
+    /// the poster, and the poster's format follows it.
     pub opaque: bool,
+    /// Set when the source is an animation. Its renditions are then
+    /// animations too, plus a poster.
+    pub animation: Option<SourceAnimation>,
 }
+
+/// What an animated source holds, as its conversion needs it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SourceAnimation {
+    /// From ImageMagick's per-frame report. An animated rendition holds
+    /// this many frames, or fewer in WebP; see [`holds_the_frames`].
+    pub frames: u32,
+    /// How many times the animation plays, in ImageMagick's terms: `0` is
+    /// forever. `None` when the container has no field for it, which
+    /// ImageMagick reads as forever as well.
+    pub loop_count: Option<u32>,
+}
+
+impl SourceAnimation {
+    /// Whether the animation stops after a fixed number of plays. Only a
+    /// rendition format that keeps that number may carry it.
+    fn plays_a_fixed_number_of_times(self) -> bool {
+        self.loop_count.is_some_and(|plays| plays > 0)
+    }
+}
+
+/// The caps an animation has on top of the per-frame limits every image
+/// has.
+#[derive(Clone, Copy, Debug)]
+pub struct AnimationLimits {
+    pub max_frames: u32,
+    /// Frames times canvas pixels: what decoding the whole animation costs.
+    pub max_pixels: u64,
+    /// One ImageMagick run on an animation. The whole conversion is bounded
+    /// by the caller, with the same number.
+    pub timeout: Duration,
+}
+
+impl Default for AnimationLimits {
+    fn default() -> Self {
+        Self {
+            max_frames: 300,
+            max_pixels: 24_000_000,
+            timeout: Duration::from_secs(120),
+        }
+    }
+}
+
+/// Which animated formats this ImageMagick build round-trips, as the
+/// startup probe proved them.
+///
+/// Not read from `magick -list format`: its mode letter promises a sequence
+/// for formats whose coder flattens one, or drops its timing, or writes
+/// numbered files instead of the path it was given.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AnimationSupport {
+    /// The formats an animated original may arrive in.
+    pub sources: Vec<SourceFormat>,
+    /// The formats an animated rendition may be written in.
+    pub renditions: Vec<RenditionFormat>,
+    /// The rendition formats whose round trip kept a fixed play count. An
+    /// animation that stops after a few plays is written only in these.
+    pub keeps_loop_count: Vec<RenditionFormat>,
+}
+
+/// Probe results by executable. The build behind a path does not change
+/// while the process runs, and a test suite starts hundreds of instances.
+static ANIMATION_PROBES: LazyLock<Mutex<HashMap<String, AnimationSupport>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 impl ImageProcessor {
     pub fn new(
@@ -83,7 +166,23 @@ impl ImageProcessor {
             max_pixels,
             max_dimension,
             timeout,
+            animation_limits: AnimationLimits::default(),
+            animation_support: AnimationSupport::default(),
         }
+    }
+
+    pub fn with_animation_limits(mut self, limits: AnimationLimits) -> Self {
+        self.animation_limits = limits;
+        self
+    }
+
+    pub fn with_animation_support(mut self, support: AnimationSupport) -> Self {
+        self.animation_support = support;
+        self
+    }
+
+    pub fn animation_support(&self) -> &AnimationSupport {
+        &self.animation_support
     }
 
     pub async fn inspect(
@@ -159,6 +258,12 @@ impl ImageProcessor {
             }
         }
         for source in SourceFormat::ALL {
+            // An animation format is accepted as far as the animation probe
+            // proves it, not required of the build: an instance whose GIF
+            // coder fails the round trip still serves every image.
+            if source.kind() == Kind::Animation {
+                continue;
+            }
             let Some(required) = source.magick_name() else {
                 continue;
             };
@@ -336,18 +441,24 @@ impl ImageProcessor {
         formats: &[RenditionFormat],
         staging_dir: &Path,
     ) -> Result<Vec<RenditionRecord>, MediaError> {
+        if let Some(animation) = dimensions.animation {
+            return self
+                .generate_animation(
+                    input_path,
+                    source_format,
+                    dimensions,
+                    animation,
+                    widths,
+                    formats,
+                    staging_dir,
+                )
+                .await;
+        }
         let magick_format = source_format
             .magick_name()
             .ok_or_else(|| MediaError::Invalid("The file is not an image.".to_owned()))?;
         let input = format!("{magick_format}:{}", input_path.display());
-        let formats = Self::generation_formats(formats, dimensions.opaque);
-        if formats.is_empty() {
-            return Err(MediaError::Invalid(
-                "The image has transparency, and the configured rendition formats cannot \
-                 store it. Configure png, webp, avif or jxl."
-                    .to_owned(),
-            ));
-        }
+        let formats = self.output_formats(formats, &dimensions)?;
         let mut records = Vec::new();
         let mut previous_width = 0;
 
@@ -380,6 +491,7 @@ impl ImageProcessor {
                     bytes,
                     sha256,
                     file_name,
+                    frames: None,
                 });
             }
         }
@@ -388,6 +500,20 @@ impl ImageProcessor {
     }
 
     async fn run<I>(&self, args: I, staging_dir: &Path) -> Result<Output, MediaError>
+    where
+        I: IntoIterator<Item = String>,
+    {
+        self.run_for(args, staging_dir, self.timeout).await
+    }
+
+    /// One ImageMagick run, bounded by `time_limit` both inside ImageMagick
+    /// and around the process.
+    async fn run_for<I>(
+        &self,
+        args: I,
+        staging_dir: &Path,
+        time_limit: Duration,
+    ) -> Result<Output, MediaError>
     where
         I: IntoIterator<Item = String>,
     {
@@ -414,14 +540,14 @@ impl ImageProcessor {
                 &self.max_dimension.to_string(),
                 "-limit",
                 "time",
-                &self.timeout.as_secs().to_string(),
+                &time_limit.as_secs().to_string(),
             ])
             .args(args)
             .env("MAGICK_TEMPORARY_PATH", staging_dir)
             .stderr(Stdio::null())
             .kill_on_drop(true);
 
-        let output = timeout(self.timeout, command.output())
+        let output = timeout(time_limit, command.output())
             .await
             .map_err(|_| MediaError::TimedOut)?
             .map_err(MediaError::ProcessUnavailable)?;
@@ -431,6 +557,636 @@ impl ImageProcessor {
         }
         Ok(output)
     }
+}
+
+/// What an animated original is made of and how it is converted.
+impl ImageProcessor {
+    /// The formats one source's renditions are written in, in the order the
+    /// encoders are invoked.
+    ///
+    /// A still is written in the configured formats that can hold it. An
+    /// animation is written in the configured animated formats this build
+    /// round-trips, plus its poster: the first frame, as JPEG when that frame
+    /// is opaque and as PNG when it is not, whatever the configuration says.
+    /// A poster is what link previews, product cards and reduced-motion
+    /// readers display, and those need the formats every client reads.
+    ///
+    /// An animation that stops after a fixed number of plays is written only
+    /// in the formats whose round trip kept that number: an AVIF sequence
+    /// has no field for it, and a banner that plays once must not become one
+    /// that never stops.
+    pub fn output_formats(
+        &self,
+        configured: &[RenditionFormat],
+        dimensions: &ImageDimensions,
+    ) -> Result<Vec<RenditionFormat>, MediaError> {
+        let Some(animation) = dimensions.animation else {
+            let formats = Self::generation_formats(configured, dimensions.opaque);
+            if formats.is_empty() {
+                return Err(MediaError::Invalid(
+                    "The image has transparency, and the configured rendition formats cannot \
+                     store it. Configure png, webp, avif or jxl."
+                        .to_owned(),
+                ));
+            }
+            return Ok(formats);
+        };
+        let support = &self.animation_support;
+        let animated: Vec<RenditionFormat> = RenditionFormat::ANIMATED
+            .into_iter()
+            .filter(|format| configured.contains(format) && support.renditions.contains(format))
+            .collect();
+        if animated.is_empty() {
+            return Err(MediaError::Invalid(
+                "No configured rendition format can hold an animation on this instance. \
+                 Configure webp or avif."
+                    .to_owned(),
+            ));
+        }
+        let mut formats: Vec<RenditionFormat> = animated
+            .iter()
+            .copied()
+            .filter(|format| {
+                !animation.plays_a_fixed_number_of_times()
+                    || support.keeps_loop_count.contains(format)
+            })
+            .collect();
+        if formats.is_empty() {
+            return Err(MediaError::Invalid(format!(
+                "The animation plays a fixed number of times, and {} cannot keep that number \
+                 on this instance. Configure webp.",
+                animated
+                    .iter()
+                    .map(|format| format.key())
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            )));
+        }
+        formats.push(if dimensions.opaque {
+            RenditionFormat::Jpeg
+        } else {
+            RenditionFormat::Png
+        });
+        Ok(formats)
+    }
+
+    /// Check what an animated file's container declares against the
+    /// animation caps, before anything decodes it.
+    ///
+    /// A hostile frame count or canvas never buys decoding time: the counts
+    /// come straight out of the container. A still is refused here too, the
+    /// mirror image of the multi-frame refusal on the other collections.
+    /// [`ImageProcessor::inspect_animation`] asks ImageMagick the same
+    /// questions again, as the authoritative check.
+    pub fn declared_animation(
+        &self,
+        format: SourceFormat,
+        bytes: &[u8],
+    ) -> Result<ContainerAnimation, MediaError> {
+        let declared = scan_animation(format, bytes)
+            .filter(|declared| declared.frames > 1)
+            .ok_or_else(|| {
+                MediaError::NotAnimated(
+                    "The file holds a single frame. Upload a still to the images collection."
+                        .to_owned(),
+                )
+            })?;
+        self.check_animation(declared.frames, declared.width, declared.height)?;
+        Ok(declared)
+    }
+
+    /// The animation caps, for a frame count and a canvas.
+    ///
+    /// A canvas the container does not state is left to ImageMagick's report,
+    /// which states every frame's.
+    fn check_animation(&self, frames: u32, width: u32, height: u32) -> Result<(), MediaError> {
+        let limits = self.animation_limits;
+        if frames > limits.max_frames {
+            return Err(MediaError::AnimationLimit(format!(
+                "The animation has {frames} frames; this instance accepts at most {}.",
+                limits.max_frames
+            )));
+        }
+        if width > self.max_dimension || height > self.max_dimension {
+            return Err(MediaError::AnimationLimit(format!(
+                "The animation is {width}x{height}; this instance accepts frames at most {} \
+                 pixels on a side.",
+                self.max_dimension
+            )));
+        }
+        let frame_pixels = u64::from(width) * u64::from(height);
+        if frame_pixels > self.max_pixels {
+            return Err(MediaError::AnimationLimit(format!(
+                "Each frame is {frame_pixels} pixels; this instance accepts at most {}.",
+                self.max_pixels
+            )));
+        }
+        let total = frame_pixels.saturating_mul(u64::from(frames));
+        if total > limits.max_pixels {
+            return Err(MediaError::AnimationLimit(format!(
+                "The animation decodes to {total} pixels ({frames} frames of {width}x{height}); \
+                 this instance accepts at most {}.",
+                limits.max_pixels
+            )));
+        }
+        Ok(())
+    }
+
+    /// Inspect an animated original: its canvas, its first frame's opacity,
+    /// and its frames, as ImageMagick decodes them.
+    ///
+    /// The container is checked against the caps first, so a file that lies
+    /// about being small is refused before it is decoded. The frames are
+    /// coalesced before they are reported, because a GIF frame may cover
+    /// only part of the canvas, and what a rendition shows is the canvas.
+    pub async fn inspect_animation(
+        &self,
+        input_path: &Path,
+        input_format: SourceFormat,
+        staging_dir: &Path,
+    ) -> Result<ImageDimensions, MediaError> {
+        let magick_format = input_format.animation_magick_name().ok_or_else(|| {
+            MediaError::Invalid("The file is not an animation format.".to_owned())
+        })?;
+        let declared =
+            self.declared_animation(input_format, &tokio::fs::read(input_path).await?)?;
+        let output = self
+            .run_for(
+                [
+                    format!("{magick_format}:{}", input_path.display()),
+                    "-coalesce".to_owned(),
+                    "-auto-orient".to_owned(),
+                    "-format".to_owned(),
+                    "%w %h %[opaque] %T\n".to_owned(),
+                    "info:".to_owned(),
+                ],
+                staging_dir,
+                self.animation_limits.timeout,
+            )
+            .await?;
+        let report = parse_animation_report(&output.stdout)?;
+        if report.frames < 2 {
+            return Err(MediaError::NotAnimated(
+                "ImageMagick reads a single frame. Upload a still to the images collection."
+                    .to_owned(),
+            ));
+        }
+        self.check_animation(report.frames, report.width, report.height)?;
+        Ok(ImageDimensions {
+            width: report.width,
+            height: report.height,
+            opaque: report.first_opaque,
+            animation: Some(SourceAnimation {
+                frames: report.frames,
+                loop_count: declared.loop_count,
+            }),
+        })
+    }
+
+    /// Write an animation's renditions and its poster at each width.
+    ///
+    /// One ImageMagick run per width, like a still: the frames are
+    /// coalesced, converted and resized once, the first of them is written
+    /// as the poster, and the whole sequence is written in each animated
+    /// format. Every output is then checked where it lies: the exact path
+    /// must exist, no numbered sibling may have appeared beside it — a coder
+    /// that cannot write a sequence to one file writes `w640-0.png` and
+    /// friends instead, exits 0, and leaves the target missing — and every
+    /// animated file must hold the source's frames; see [`holds_the_frames`].
+    #[allow(clippy::too_many_arguments)]
+    async fn generate_animation(
+        &self,
+        input_path: &Path,
+        source_format: SourceFormat,
+        dimensions: ImageDimensions,
+        animation: SourceAnimation,
+        widths: &[u32],
+        configured: &[RenditionFormat],
+        staging_dir: &Path,
+    ) -> Result<Vec<RenditionRecord>, MediaError> {
+        let magick_format = source_format.animation_magick_name().ok_or_else(|| {
+            MediaError::Invalid("The file is not an animation format.".to_owned())
+        })?;
+        let input = format!("{magick_format}:{}", input_path.display());
+        let formats = self.output_formats(configured, &dimensions)?;
+        let mut records = Vec::new();
+        let mut previous_width = 0;
+
+        for max_width in widths.iter().copied() {
+            let width = max_width.min(dimensions.width);
+            if width == previous_width {
+                continue;
+            }
+            previous_width = width;
+            let height = ((u64::from(dimensions.height) * u64::from(width)
+                + u64::from(dimensions.width) / 2)
+                / u64::from(dimensions.width)) as u32;
+
+            let outputs = Self::output_paths(staging_dir, width, &formats);
+            let args = self.animation_args(&input, width, animation.loop_count, &outputs);
+            self.run_for(args, staging_dir, self.animation_limits.timeout)
+                .await?;
+            ensure_exact_outputs(staging_dir, width, &outputs).await?;
+
+            for (format, path, file_name) in outputs {
+                let bytes = tokio::fs::metadata(&path).await?.len();
+                if bytes == 0 {
+                    return Err(MediaError::ProcessFailed);
+                }
+                let frames = if format.is_animated() {
+                    let written = tokio::fs::read(&path).await?;
+                    let source = written_rendition_source(format);
+                    let held = scan_animation(source, &written)
+                        .filter(|held| holds_the_frames(format, held.frames, animation.frames))
+                        .ok_or_else(|| {
+                            tracing::warn!(
+                                format = format.key(),
+                                expected = animation.frames,
+                                "an animated rendition does not hold the source's frames"
+                            );
+                            MediaError::ProcessFailed
+                        })?;
+                    Some(Frames {
+                        count: held.frames,
+                        duration_ms: held.duration_ms,
+                    })
+                } else {
+                    None
+                };
+                let sha256 = sha256_file(&path).await?;
+                records.push(RenditionRecord {
+                    max_width,
+                    width,
+                    height,
+                    format,
+                    bytes,
+                    sha256,
+                    file_name,
+                    frames,
+                });
+            }
+        }
+
+        Ok(records)
+    }
+
+    /// The ImageMagick arguments that write one width of an animation.
+    ///
+    /// The poster is written from a clone of the first coalesced frame, so
+    /// it is the frame a viewer sees first, at the canvas size. A known play
+    /// count is set explicitly rather than trusted to survive the pipeline.
+    fn animation_args(
+        &self,
+        input: &str,
+        width: u32,
+        loop_count: Option<u32>,
+        outputs: &[(RenditionFormat, PathBuf, String)],
+    ) -> Vec<String> {
+        let mut args = vec![
+            input.to_owned(),
+            "-coalesce".to_owned(),
+            "-auto-orient".to_owned(),
+            // Converted through the embedded profile before it is stripped,
+            // exactly as a still is; see `base_args`.
+            "-profile".to_owned(),
+            format!("ICC:{}", self.srgb_profile.display()),
+            "-colorspace".to_owned(),
+            "sRGB".to_owned(),
+            "-resize".to_owned(),
+            format!("{width}x>"),
+            "-strip".to_owned(),
+        ];
+        if let Some(loop_count) = loop_count {
+            args.extend(["-loop".to_owned(), loop_count.to_string()]);
+        }
+        for (format, path, _) in outputs
+            .iter()
+            .filter(|(format, _, _)| !format.is_animated())
+        {
+            let target = format!("{}:{}", format.magick_name(), path.display());
+            args.extend(["(".to_owned(), "-clone".to_owned(), "0".to_owned()]);
+            match format {
+                RenditionFormat::Jpeg => {
+                    args.extend(["-quality".to_owned(), "85".to_owned()]);
+                }
+                _ => args.extend(["-define".to_owned(), "png:compression-level=8".to_owned()]),
+            }
+            args.extend([
+                "-write".to_owned(),
+                target,
+                "+delete".to_owned(),
+                ")".to_owned(),
+            ]);
+        }
+        for (format, path, _) in outputs.iter().filter(|(format, _, _)| format.is_animated()) {
+            let target = format!("{}:{}", format.magick_name(), path.display());
+            match format {
+                RenditionFormat::Webp => args.extend([
+                    "-quality".to_owned(),
+                    "80".to_owned(),
+                    "-define".to_owned(),
+                    "webp:method=4".to_owned(),
+                ]),
+                _ => args.extend([
+                    "-quality".to_owned(),
+                    "55".to_owned(),
+                    "-define".to_owned(),
+                    "heic:speed=8".to_owned(),
+                ]),
+            }
+            args.extend(["-write".to_owned(), target]);
+        }
+        args.push("null:".to_owned());
+        args
+    }
+
+    /// Prove which animated formats this build reads and writes as timed
+    /// sequences.
+    ///
+    /// Each candidate is written as a tiny two-frame fixture with a fixed
+    /// play count, at the exact path asked for, and read back: the frame
+    /// count and nonzero delays must survive, and the play count is noted
+    /// where it does. A format that fails is refused for animations on this
+    /// build, exactly as a build without a JPEG XL writer cannot be
+    /// configured to write JPEG XL. The answer is remembered per executable
+    /// only when it is definite: a run that failed, timed out or could not
+    /// start may have failed for a passing reason — a busy host, a full
+    /// disk — so that answer is used once and the next settings apply
+    /// probes again.
+    pub async fn probe_animation(&self, scratch_dir: &Path) -> AnimationSupport {
+        if let Some(known) = ANIMATION_PROBES
+            .lock()
+            .expect("the probe cache is never poisoned")
+            .get(&self.executable)
+        {
+            return known.clone();
+        }
+        let directory = scratch_dir.join("animation-probe");
+        let _ = tokio::fs::remove_dir_all(&directory).await;
+        let mut support = AnimationSupport::default();
+        let mut definite = true;
+        if let Err(error) = tokio::fs::create_dir_all(&directory).await {
+            tracing::error!(%error, "cannot create a directory for the animation probe; no animated format is accepted");
+            return support;
+        }
+        for format in SourceFormat::ALL {
+            if !Kind::Animation.accepts(format) {
+                continue;
+            }
+            match self.round_trip(format, &directory).await {
+                Ok(keeps_loop_count) => {
+                    support.sources.push(format);
+                    if let Some(rendition) = RenditionFormat::from_key(format.key())
+                        .filter(|rendition| rendition.is_animated())
+                    {
+                        support.renditions.push(rendition);
+                        if keeps_loop_count {
+                            support.keeps_loop_count.push(rendition);
+                        }
+                    }
+                }
+                Err(ProbeFailure::Definite(reason)) => tracing::info!(
+                    format = format.key(),
+                    %reason,
+                    "this ImageMagick build does not round-trip the format as an animation"
+                ),
+                Err(ProbeFailure::Passing(reason)) => {
+                    definite = false;
+                    tracing::warn!(
+                        format = format.key(),
+                        %reason,
+                        "the animation probe could not finish a round trip; the format is \
+                         refused until the next settings apply probes again"
+                    );
+                }
+            }
+        }
+        let _ = tokio::fs::remove_dir_all(&directory).await;
+        if definite {
+            ANIMATION_PROBES
+                .lock()
+                .expect("the probe cache is never poisoned")
+                .insert(self.executable.clone(), support.clone());
+        }
+        support
+    }
+
+    /// One candidate's round trip: whether the play count survived, or why
+    /// the format failed.
+    async fn round_trip(
+        &self,
+        format: SourceFormat,
+        directory: &Path,
+    ) -> Result<bool, ProbeFailure> {
+        const PLAYS: u32 = 2;
+        let definite = |reason: &str| ProbeFailure::Definite(reason.to_owned());
+        let coder = format
+            .animation_magick_name()
+            .ok_or_else(|| definite("no animation coder"))?;
+        let path = directory.join(format!("probe.{}", format.extension()));
+        self.run(
+            ["-size", "4x4", "-delay", "10", "xc:red", "xc:blue", "-loop"]
+                .map(str::to_owned)
+                .into_iter()
+                .chain([PLAYS.to_string(), format!("{coder}:{}", path.display())]),
+            directory,
+        )
+        .await
+        .map_err(|error| ProbeFailure::Passing(format!("writing failed: {error}")))?;
+        let bytes = tokio::fs::read(&path).await.map_err(|error| {
+            let reason = format!("the exact path was not written: {error}");
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ProbeFailure::Definite(reason)
+            } else {
+                ProbeFailure::Passing(reason)
+            }
+        })?;
+        let report = self
+            .run(
+                [
+                    format!("{coder}:{}", path.display()),
+                    "-format".to_owned(),
+                    "%T\n".to_owned(),
+                    "info:".to_owned(),
+                ],
+                directory,
+            )
+            .await
+            .map_err(|error| ProbeFailure::Passing(format!("reading failed: {error}")))?;
+        let delays: Vec<&str> = std::str::from_utf8(&report.stdout)
+            .map_err(|_| definite("unreadable report"))?
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        if delays.len() != 2 {
+            return Err(ProbeFailure::Definite(format!(
+                "{} frames came back instead of 2",
+                delays.len()
+            )));
+        }
+        if !delays
+            .iter()
+            .all(|delay| delay.trim().parse::<u64>().is_ok_and(|delay| delay > 0))
+        {
+            return Err(definite("the frame delays did not survive"));
+        }
+        let held = scan_animation(format, &bytes)
+            .ok_or_else(|| definite("the container states no frames"))?;
+        if held.frames != 2 {
+            return Err(ProbeFailure::Definite(format!(
+                "the container states {} frames",
+                held.frames
+            )));
+        }
+        Ok(held.loop_count == Some(PLAYS))
+    }
+}
+
+/// Why one candidate failed the animation probe.
+enum ProbeFailure {
+    /// The build answered, and the answer is no: a file came back with the
+    /// wrong frames or timing, or never reached the exact path.
+    Definite(String),
+    /// A run failed, timed out or could not start. ImageMagick's own time
+    /// limit exits nonzero like a missing coder does, so a failed run is
+    /// never taken as the build's answer.
+    Passing(String),
+}
+
+/// Whether an animated rendition holds the frames its source has.
+///
+/// AVIF holds exactly the source's frames. WebP may hold fewer: libwebp's
+/// animation encoder folds a frame that repeats the one before it, exactly
+/// or nearly in a lossy encode, into that frame's time, so a pause drawn as
+/// three identical frames is written as one longer frame. It never holds
+/// more, and never none.
+fn holds_the_frames(format: RenditionFormat, held: u32, source: u32) -> bool {
+    match format {
+        RenditionFormat::Webp => (1..=source).contains(&held),
+        _ => held == source,
+    }
+}
+
+/// The source format whose container scan reads a rendition format's file.
+fn written_rendition_source(format: RenditionFormat) -> SourceFormat {
+    match format {
+        RenditionFormat::Jpeg => SourceFormat::Jpeg,
+        RenditionFormat::Png => SourceFormat::Png,
+        RenditionFormat::Webp => SourceFormat::Webp,
+        RenditionFormat::Avif => SourceFormat::Avif,
+        RenditionFormat::Jxl => SourceFormat::Jxl,
+    }
+}
+
+/// Make sure one width's run wrote exactly the files it was asked for.
+///
+/// Writing a sequence to a coder that holds one image exits 0 and writes
+/// numbered files — `w640-0.png`, `w640-1.png` — instead of the target. A
+/// missing target or a numbered stray means the run did not do what it was
+/// told, so the strays are removed and the run fails.
+async fn ensure_exact_outputs(
+    staging_dir: &Path,
+    width: u32,
+    outputs: &[(RenditionFormat, PathBuf, String)],
+) -> Result<(), MediaError> {
+    let mut strays = Vec::new();
+    let mut entries = tokio::fs::read_dir(staging_dir).await?;
+    let prefix = format!("w{width}-");
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let numbered = name.strip_prefix(&prefix).is_some_and(|rest| {
+            rest.split_once('.').is_some_and(|(number, extension)| {
+                !number.is_empty()
+                    && number.bytes().all(|byte| byte.is_ascii_digit())
+                    && outputs
+                        .iter()
+                        .any(|(format, _, _)| format.extension() == extension)
+            })
+        });
+        if numbered {
+            strays.push(entry.path());
+        }
+    }
+    let mut missing = false;
+    for (_, path, _) in outputs {
+        if tokio::fs::metadata(path).await.is_err() {
+            missing = true;
+        }
+    }
+    if strays.is_empty() && !missing {
+        return Ok(());
+    }
+    tracing::warn!(
+        width,
+        strays = strays.len(),
+        missing,
+        "ImageMagick did not write the exact rendition paths"
+    );
+    for stray in strays {
+        let _ = tokio::fs::remove_file(stray).await;
+    }
+    Err(MediaError::ProcessFailed)
+}
+
+/// ImageMagick's report on a coalesced animation.
+#[derive(Debug, Eq, PartialEq)]
+struct AnimationReport {
+    frames: u32,
+    width: u32,
+    height: u32,
+    first_opaque: bool,
+}
+
+/// Read `-coalesce -format "%w %h %[opaque] %T\n" info:`, one line a frame.
+///
+/// Coalesced frames all have the canvas size; a frame that does not is a
+/// decoder this code does not understand, and is refused rather than
+/// guessed at.
+fn parse_animation_report(bytes: &[u8]) -> Result<AnimationReport, MediaError> {
+    let unreadable = || MediaError::Invalid("The animation's frames could not be read.".to_owned());
+    let output = std::str::from_utf8(bytes).map_err(|_| unreadable())?;
+    let mut report: Option<AnimationReport> = None;
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        let mut parts = line.split_whitespace();
+        let width: u32 = parts
+            .next()
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(unreadable)?;
+        let height: u32 = parts
+            .next()
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(unreadable)?;
+        let opaque = match parts.next() {
+            Some(value) if value.eq_ignore_ascii_case("true") => true,
+            Some(value) if value.eq_ignore_ascii_case("false") => false,
+            _ => return Err(unreadable()),
+        };
+        if width == 0 || height == 0 {
+            return Err(MediaError::Invalid(
+                "The animation has invalid dimensions.".to_owned(),
+            ));
+        }
+        match &mut report {
+            None => {
+                report = Some(AnimationReport {
+                    frames: 1,
+                    width,
+                    height,
+                    first_opaque: opaque,
+                });
+            }
+            Some(report) => {
+                if (width, height) != (report.width, report.height) {
+                    return Err(unreadable());
+                }
+                report.frames = report.frames.saturating_add(1);
+            }
+        }
+    }
+    report.ok_or_else(unreadable)
 }
 
 /// The formats ImageMagick can read, from `magick -list format`.
@@ -514,6 +1270,7 @@ pub fn validate_signature(format: SourceFormat, prefix: &[u8]) -> bool {
                 "heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs",
             ],
         ),
+        SourceFormat::Gif => prefix.starts_with(b"GIF87a") || prefix.starts_with(b"GIF89a"),
         SourceFormat::Pdf => prefix
             .windows(5)
             .take(1024)
@@ -657,10 +1414,14 @@ fn iso_brand(prefix: &[u8], brands: &[&str]) -> bool {
 /// authority, which covers anything this container walk cannot see. JPEG has
 /// no multi-frame serialisation in scope and JPEG XL's animation lives in a
 /// codestream rather than a container, so neither is scanned here and both
-/// lean on that report. GIF never reaches this: it is not an accepted format
-/// at all, and stays out until a kind owns frames.
+/// lean on that report. GIF belongs to the animations collection alone, which
+/// asks the opposite question through [`scan_animation`]; it is scanned here
+/// too, so a collection that refuses frames cannot be handed any.
 pub fn detect_multiframe(format: SourceFormat, bytes: &[u8]) -> Option<String> {
     match format {
+        SourceFormat::Gif => gif_frames(bytes)
+            .filter(|held| held.frames > 1)
+            .map(|held| format!("{} image descriptors make it an animated GIF", held.frames)),
         SourceFormat::Webp => webp_animation(bytes),
         SourceFormat::Png => apng_frames(bytes),
         SourceFormat::Avif | SourceFormat::Heic => isobmff_frames(bytes),
@@ -823,6 +1584,479 @@ fn box_range(
     None
 }
 
+/// What an animated file's container says about it, read without decoding a
+/// pixel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContainerAnimation {
+    /// How many frames the container holds. One for a still.
+    pub frames: u32,
+    /// The canvas every frame is drawn on, grown in a GIF to cover a frame
+    /// that reaches past it. Zero when the container does not state it,
+    /// which leaves the canvas to ImageMagick's report.
+    pub width: u32,
+    pub height: u32,
+    /// The sum of the frame delays.
+    pub duration_ms: u64,
+    /// How many times the animation plays, in ImageMagick's terms: `0` is
+    /// forever, and a GIF without a looping extension plays once. `None`
+    /// when the container has no field for it.
+    pub loop_count: Option<u32>,
+}
+
+/// Read an animation's frame count, canvas, timing and play count from its
+/// container.
+///
+/// The same pre-decode discipline as [`detect_multiframe`]: GIF image
+/// descriptors, WebP `ANMF` chunks, APNG `acTL` and `fcTL` chunks and the
+/// sample table of an AVIF sequence's picture track are counted, not
+/// decoded, so a hostile frame count is refused for the cost of a scan.
+/// `None` for a format that cannot hold an animation, and for a container
+/// too malformed to say anything; a still answers with one frame. A
+/// container that stops early answers with what it held up to there, and
+/// ImageMagick's report is the check behind it either way.
+pub fn scan_animation(format: SourceFormat, bytes: &[u8]) -> Option<ContainerAnimation> {
+    match format {
+        SourceFormat::Gif => gif_frames(bytes),
+        SourceFormat::Webp => webp_frames(bytes),
+        SourceFormat::Avif => avif_frames(bytes),
+        SourceFormat::Png => png_frames(bytes),
+        SourceFormat::Jpeg
+        | SourceFormat::Jxl
+        | SourceFormat::Heic
+        | SourceFormat::Pdf
+        | SourceFormat::Doc
+        | SourceFormat::Docx
+        | SourceFormat::Mp4
+        | SourceFormat::Webm => None,
+    }
+}
+
+/// A GIF's frames: one image descriptor each, timed by the graphic control
+/// extension before it, looped by a `NETSCAPE2.0` application extension
+/// that counts the repeats after the first play.
+///
+/// The canvas is the logical screen grown to cover every frame: each image
+/// descriptor states its own position and size, and a decoder allocates the
+/// frame it states, however small a screen the header claims. A 1x1 screen
+/// holding 4000x4000 frames is measured as 4000x4000.
+fn gif_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
+    if bytes.len() < 13 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let mut width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let mut height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    let mut offset = 13 + gif_color_table(bytes[10]);
+    let mut frames = 0_u32;
+    let mut centiseconds = 0_u64;
+    let mut delay = 0_u64;
+    // No looping extension means one play; ImageMagick reads it the same way.
+    let mut loop_count = Some(1);
+    // Each step answers the offset after one block, or `None` when the file
+    // ends inside it; the walk then stops with what it has counted.
+    let mut step = |offset: usize| -> Option<Option<usize>> {
+        match *bytes.get(offset)? {
+            // An image descriptor: position, size and flags, then an optional
+            // local colour table and the image data's sub-blocks.
+            0x2c => {
+                let field = |at: usize| -> Option<u32> {
+                    Some(u32::from(u16::from_le_bytes([
+                        *bytes.get(offset + at)?,
+                        *bytes.get(offset + at + 1)?,
+                    ])))
+                };
+                width = width.max(field(1)? + field(5)?);
+                height = height.max(field(3)? + field(7)?);
+                let flags = *bytes.get(offset + 9)?;
+                let next = gif_skip_blocks(bytes, offset + 10 + gif_color_table(flags) + 1)?;
+                frames = frames.saturating_add(1);
+                centiseconds += delay;
+                delay = 0;
+                Some(Some(next))
+            }
+            0x21 => {
+                let label = *bytes.get(offset + 1)?;
+                let body = offset + 2;
+                match label {
+                    0xf9 if bytes.get(body).is_some_and(|size| *size >= 4) => {
+                        delay = u64::from(u16::from_le_bytes([
+                            *bytes.get(body + 2)?,
+                            *bytes.get(body + 3)?,
+                        ]));
+                    }
+                    0xff if bytes.get(body) == Some(&11)
+                        && bytes
+                            .get(body + 1..body + 12)
+                            .is_some_and(|id| id == b"NETSCAPE2.0" || id == b"ANIMEXTS1.0") =>
+                    {
+                        let data = body + 12;
+                        if bytes.get(data) == Some(&3) && bytes.get(data + 1) == Some(&1) {
+                            // The field counts repeats after the first play,
+                            // with zero for forever: ImageMagick writes a
+                            // play count of three as two, and reads it back
+                            // as three.
+                            let repeats =
+                                u16::from_le_bytes([*bytes.get(data + 2)?, *bytes.get(data + 3)?]);
+                            loop_count = Some(match repeats {
+                                0 => 0,
+                                repeats => u32::from(repeats) + 1,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                Some(Some(gif_skip_blocks(bytes, body)?))
+            }
+            // The trailer, or something that is not GIF: either way the walk
+            // ends with what it has counted.
+            _ => Some(None),
+        }
+    };
+    while let Some(Some(next)) = step(offset) {
+        offset = next;
+    }
+    (frames > 0).then_some(ContainerAnimation {
+        frames,
+        width,
+        height,
+        duration_ms: centiseconds * 10,
+        loop_count,
+    })
+}
+
+/// The size of the colour table a GIF flags byte declares.
+fn gif_color_table(flags: u8) -> usize {
+    if flags & 0x80 == 0 {
+        0
+    } else {
+        3 << ((flags & 0x07) + 1)
+    }
+}
+
+/// Skip a chain of GIF sub-blocks, each a size byte and that many bytes,
+/// ended by a zero size. `None` when the file ends inside the chain.
+fn gif_skip_blocks(bytes: &[u8], mut offset: usize) -> Option<usize> {
+    loop {
+        let size = usize::from(*bytes.get(offset)?);
+        offset += 1;
+        if size == 0 {
+            return Some(offset);
+        }
+        offset += size;
+    }
+}
+
+/// A WebP's frames: `ANMF` chunks, with the canvas in `VP8X` and the play
+/// count in `ANIM`. A WebP with no `ANMF` chunk is one still frame.
+///
+/// The canvas is `VP8X`'s grown to cover every frame, as in a GIF: each
+/// `ANMF` states its own offset and size, and the `VP8 ` or `VP8L`
+/// bitstream inside it states the size the decoder allocates. A 1x1 canvas
+/// holding 4000x4000 frames is measured as 4000x4000.
+fn webp_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
+    if bytes.len() < 12 || !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let u24 = |at: usize| -> Option<u32> {
+        let field = bytes.get(at..at + 3)?;
+        Some(u32::from_le_bytes([field[0], field[1], field[2], 0]))
+    };
+    let mut held = ContainerAnimation {
+        frames: 0,
+        width: 0,
+        height: 0,
+        duration_ms: 0,
+        loop_count: None,
+    };
+    let mut still = false;
+    let mut offset = 12;
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().ok()?) as usize;
+        let payload = offset + 8;
+        let end = payload.saturating_add(size);
+        if end > bytes.len() {
+            break;
+        }
+        match id {
+            b"VP8X" if size >= 10 => {
+                held.width = u24(payload + 4)? + 1;
+                held.height = u24(payload + 7)? + 1;
+            }
+            b"ANIM" if size >= 6 => {
+                held.loop_count = Some(u32::from(u16::from_le_bytes([
+                    bytes[payload + 4],
+                    bytes[payload + 5],
+                ])));
+            }
+            b"ANMF" if size >= 16 => {
+                held.frames = held.frames.saturating_add(1);
+                held.duration_ms += u64::from(u24(payload + 12)?);
+                // Offsets are stored halved, sizes minus one.
+                let x = u24(payload)? * 2;
+                let y = u24(payload + 3)? * 2;
+                let mut width = u24(payload + 6)? + 1;
+                let mut height = u24(payload + 9)? + 1;
+                if let Some((coded_width, coded_height)) = webp_coded_size(bytes, payload + 16, end)
+                {
+                    width = width.max(coded_width);
+                    height = height.max(coded_height);
+                }
+                held.width = held.width.max(x + width);
+                held.height = held.height.max(y + height);
+            }
+            b"VP8 " | b"VP8L" => {
+                still = true;
+                if let Some((width, height)) = webp_coded_size(bytes, offset, end) {
+                    held.width = held.width.max(width);
+                    held.height = held.height.max(height);
+                }
+            }
+            _ => {}
+        }
+        offset = end + (size & 1);
+    }
+    if held.frames == 0 {
+        if !still {
+            return None;
+        }
+        held.frames = 1;
+    }
+    Some(held)
+}
+
+/// The size a `VP8 ` or `VP8L` bitstream codes, from the first such chunk
+/// between `start` and `end`; the header a decoder reads before it
+/// allocates. `None` when there is no bitstream chunk or its header is cut
+/// short.
+fn webp_coded_size(bytes: &[u8], start: usize, end: usize) -> Option<(u32, u32)> {
+    let mut offset = start;
+    while end.saturating_sub(offset) >= 8 {
+        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().ok()?) as usize;
+        let payload = offset + 8;
+        let header = &bytes[payload..payload.saturating_add(size).min(end)];
+        match &bytes[offset..offset + 4] {
+            // A key frame's tag, the start code, then 14-bit sides.
+            b"VP8 " if header.len() >= 10 && header[3..6] == [0x9d, 0x01, 0x2a] => {
+                let width = u16::from_le_bytes([header[6], header[7]]) & 0x3fff;
+                let height = u16::from_le_bytes([header[8], header[9]]) & 0x3fff;
+                return Some((u32::from(width), u32::from(height)));
+            }
+            // The signature, then 14-bit sides minus one.
+            b"VP8L" if header.len() >= 5 && header[0] == 0x2f => {
+                let bits = u32::from_le_bytes(header[1..5].try_into().ok()?);
+                return Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1));
+            }
+            b"VP8 " | b"VP8L" => return None,
+            _ => {}
+        }
+        offset = payload.saturating_add(size).saturating_add(size & 1);
+    }
+    None
+}
+
+/// An APNG's frames: `acTL` declares the count and the plays, each frame
+/// has an `fcTL` with its delay, and `IHDR` is the canvas. A PNG without an
+/// `acTL` is one still frame, whatever `fcTL` chunks it carries, as decoders
+/// read it.
+///
+/// In an APNG the canvas is `IHDR`'s grown to cover every frame, as in a
+/// GIF: each `fcTL` states its own offset and size, and the frame's data is
+/// decoded at that size, however small a canvas `IHDR` claims.
+fn png_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let u32_at = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    let mut held = ContainerAnimation {
+        frames: 1,
+        width: 0,
+        height: 0,
+        duration_ms: 0,
+        loop_count: None,
+    };
+    let mut declared = None;
+    let mut controls = 0_u32;
+    let (mut reach_width, mut reach_height) = (0_u32, 0_u32);
+    let mut offset = 8;
+    while offset + 12 <= bytes.len() {
+        let size = u32_at(offset)? as usize;
+        let payload = offset + 8;
+        let end = offset.saturating_add(12 + size);
+        if end > bytes.len() {
+            break;
+        }
+        match &bytes[offset + 4..offset + 8] {
+            b"IHDR" if size >= 8 => {
+                held.width = u32_at(payload)?;
+                held.height = u32_at(payload + 4)?;
+            }
+            b"acTL" if size >= 8 => {
+                declared = Some(u32_at(payload)?);
+                held.loop_count = Some(u32_at(payload + 4)?);
+            }
+            b"fcTL" if size >= 26 => {
+                controls = controls.saturating_add(1);
+                reach_width =
+                    reach_width.max(u32_at(payload + 12)?.saturating_add(u32_at(payload + 4)?));
+                reach_height =
+                    reach_height.max(u32_at(payload + 16)?.saturating_add(u32_at(payload + 8)?));
+                let numerator = u64::from(u16::from_be_bytes([
+                    bytes[payload + 20],
+                    bytes[payload + 21],
+                ]));
+                let denominator =
+                    match u16::from_be_bytes([bytes[payload + 22], bytes[payload + 23]]) {
+                        0 => 100,
+                        denominator => u64::from(denominator),
+                    };
+                held.duration_ms += numerator * 1000 / denominator;
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        offset = end;
+    }
+    match declared {
+        // The larger of the declaration and the frames actually present: a
+        // lying header is exactly what the scan is for.
+        Some(declared) => {
+            held.frames = declared.max(controls).max(1);
+            held.width = held.width.max(reach_width);
+            held.height = held.height.max(reach_height);
+        }
+        None => {
+            held.duration_ms = 0;
+            held.loop_count = None;
+        }
+    }
+    Some(held)
+}
+
+/// An AVIF sequence's frames: the samples of its picture track, timed by the
+/// track's `stts` in its `mdhd` timescale. An AVIF without a movie track is
+/// one still item. A sequence has no field for a play count that this
+/// reads, so `loop_count` is `None`.
+///
+/// The canvas covers every visual track, the alpha track's too, as each
+/// track's `tkhd` and each of its sample entries state it: a decoder
+/// allocates the size the sample entry codes, however small a track header
+/// claims. The frame count is the largest any of those tracks holds.
+fn avif_frames(bytes: &[u8]) -> Option<ContainerAnimation> {
+    if !validate_signature(SourceFormat::Avif, bytes) {
+        return None;
+    }
+    let still = ContainerAnimation {
+        frames: 1,
+        width: 0,
+        height: 0,
+        duration_ms: 0,
+        loop_count: None,
+    };
+    let Some(moov) = box_range(bytes, 0, bytes.len(), b"moov") else {
+        return Some(still);
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    let (mut frames, mut width, mut height) = (0_u32, 0_u32, 0_u32);
+    let mut duration_ms = None;
+    let mut scan = moov.start;
+    while let Some(trak) = box_range(bytes, scan, moov.end, b"trak") {
+        scan = trak.end;
+        let Some(mdia) = box_range(bytes, trak.start, trak.end, b"mdia") else {
+            continue;
+        };
+        let handler = box_range(bytes, mdia.start, mdia.end, b"hdlr")
+            .filter(|hdlr| hdlr.end - hdlr.start >= 12)
+            .map(|hdlr| &bytes[hdlr.start + 8..hdlr.start + 12]);
+        let picture = matches!(handler, Some(b"pict" | b"vide"));
+        if !picture && handler != Some(b"auxv") {
+            continue;
+        }
+        let tkhd = box_range(bytes, trak.start, trak.end, b"tkhd")?;
+        // Width and height close the box as 16.16 fixed point, whatever
+        // its version.
+        if tkhd.end - tkhd.start < 8 {
+            return None;
+        }
+        width = width.max(u32_at(tkhd.end - 8)? >> 16);
+        height = height.max(u32_at(tkhd.end - 4)? >> 16);
+        let minf = box_range(bytes, mdia.start, mdia.end, b"minf")?;
+        let stbl = box_range(bytes, minf.start, minf.end, b"stbl")?;
+        if let Some(stsd) = box_range(bytes, stbl.start, stbl.end, b"stsd") {
+            let (coded_width, coded_height) = sample_entries_size(bytes, stsd);
+            width = width.max(coded_width);
+            height = height.max(coded_height);
+        }
+        let stsz = box_range(bytes, stbl.start, stbl.end, b"stsz")?;
+        frames = frames.max(u32_at(stsz.start + 8)?);
+        if !picture || duration_ms.is_some() {
+            continue;
+        }
+        let mdhd = box_range(bytes, mdia.start, mdia.end, b"mdhd")?;
+        let timescale = match bytes.get(mdhd.start)? {
+            0 => u32_at(mdhd.start + 12)?,
+            _ => u32_at(mdhd.start + 20)?,
+        };
+        let mut ticks = 0_u64;
+        if let Some(stts) = box_range(bytes, stbl.start, stbl.end, b"stts") {
+            let entries = u32_at(stts.start + 4)? as usize;
+            let mut at = stts.start + 8;
+            for _ in 0..entries {
+                if at + 8 > stts.end {
+                    break;
+                }
+                ticks = ticks.saturating_add(u64::from(u32_at(at)?) * u64::from(u32_at(at + 4)?));
+                at += 8;
+            }
+        }
+        duration_ms = Some(if timescale == 0 {
+            0
+        } else {
+            ticks.saturating_mul(1000) / u64::from(timescale)
+        });
+    }
+    let Some(duration_ms) = duration_ms else {
+        return Some(still);
+    };
+    Some(ContainerAnimation {
+        frames: frames.max(1),
+        width,
+        height,
+        duration_ms,
+        loop_count: None,
+    })
+}
+
+/// The largest size the sample entries of an `stsd` box code. A visual
+/// sample entry's width and height follow its box header and 24 bytes of
+/// fixed fields; an entry too short to hold them is skipped.
+fn sample_entries_size(bytes: &[u8], stsd: std::ops::Range<usize>) -> (u32, u32) {
+    let u16_at = |at: usize| u32::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]));
+    let (mut width, mut height) = (0, 0);
+    // The full box's version and flags, then the entry count.
+    let mut offset = stsd.start + 8;
+    while offset + 8 <= stsd.end {
+        let size = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        if size < 8 || offset + size > stsd.end {
+            break;
+        }
+        if size >= 36 {
+            width = width.max(u16_at(offset + 32));
+            height = height.max(u16_at(offset + 34));
+        }
+        offset += size;
+    }
+    (width, height)
+}
+
 pub async fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
     let mut file = tokio::fs::File::open(path).await?;
     let mut hasher = Sha256::new();
@@ -884,6 +2118,7 @@ fn parse_dimensions(bytes: &[u8]) -> Result<ImageDimensions, MediaError> {
             width,
             height,
             opaque,
+            animation: None,
         });
     }
     if frames > 1 {
@@ -906,8 +2141,10 @@ fn has_delegate(configure: &str, wanted: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        ImageProcessor, MediaError, SRGB_PROFILE, detect_multiframe, has_delegate,
-        parse_dimensions, read_formats, read_write_formats, validate_signature,
+        AnimationLimits, AnimationReport, AnimationSupport, ContainerAnimation, ImageDimensions,
+        ImageProcessor, MediaError, SRGB_PROFILE, SourceAnimation, detect_multiframe,
+        ensure_exact_outputs, has_delegate, parse_animation_report, parse_dimensions, read_formats,
+        read_write_formats, scan_animation, validate_signature,
     };
     use crate::model::{RenditionFormat, RenditionRecord, SourceFormat};
     use std::path::Path;
@@ -1828,5 +3065,896 @@ pub(crate) mod tests {
             available,
             "ImageMagick is required for the fidelity test; run the tests inside `nix develop`"
         );
+    }
+
+    /// A real ImageMagick processor writing into `directory`.
+    fn real_processor(directory: &Path) -> ImageProcessor {
+        let profile = directory.join("sRGB.icc");
+        std::fs::write(&profile, SRGB_PROFILE).unwrap();
+        ImageProcessor::new(
+            "magick".to_owned(),
+            profile,
+            40_000_000,
+            12_000,
+            Duration::from_secs(45),
+        )
+    }
+
+    /// A GIF built byte by byte: a 4x2 canvas without a global colour table,
+    /// an optional looping extension, then one graphic control extension and
+    /// one image descriptor per delay.
+    fn gif_with(repeats: Option<u16>, delays: &[u16]) -> Vec<u8> {
+        let mut bytes = b"GIF89a".to_vec();
+        bytes.extend_from_slice(&[4, 0, 2, 0, 0, 0, 0]);
+        if let Some(repeats) = repeats {
+            bytes.extend_from_slice(&[0x21, 0xff, 11]);
+            bytes.extend_from_slice(b"NETSCAPE2.0");
+            bytes.extend_from_slice(&[3, 1]);
+            bytes.extend_from_slice(&repeats.to_le_bytes());
+            bytes.push(0);
+        }
+        for delay in delays {
+            bytes.extend_from_slice(&[0x21, 0xf9, 4, 0]);
+            bytes.extend_from_slice(&delay.to_le_bytes());
+            bytes.extend_from_slice(&[0, 0]);
+            // A descriptor with a two-entry local colour table, then one
+            // data sub-block and the terminator.
+            bytes.extend_from_slice(&[0x2c, 0, 0, 0, 0, 4, 0, 2, 0, 0x80]);
+            bytes.extend_from_slice(&[0; 6]);
+            bytes.extend_from_slice(&[2, 2, 0x4c, 0x01, 0]);
+        }
+        bytes.push(0x3b);
+        bytes
+    }
+
+    #[test]
+    fn a_gif_is_counted_timed_and_looped_from_its_blocks() {
+        let held = scan_animation(SourceFormat::Gif, &gif_with(Some(0), &[10, 20, 30])).unwrap();
+        assert_eq!(
+            held,
+            ContainerAnimation {
+                frames: 3,
+                width: 4,
+                height: 2,
+                duration_ms: 600,
+                loop_count: Some(0),
+            }
+        );
+        // The looping field counts repeats after the first play.
+        let held = scan_animation(SourceFormat::Gif, &gif_with(Some(2), &[10, 10])).unwrap();
+        assert_eq!(held.loop_count, Some(3));
+        // No looping extension: one play.
+        let held = scan_animation(SourceFormat::Gif, &gif_with(None, &[10])).unwrap();
+        assert_eq!((held.frames, held.loop_count), (1, Some(1)));
+        // A file that stops early answers with the frames it held.
+        let mut truncated = gif_with(Some(0), &[10, 10, 10]);
+        truncated.truncate(truncated.len() - 8);
+        assert_eq!(
+            scan_animation(SourceFormat::Gif, &truncated)
+                .unwrap()
+                .frames,
+            2
+        );
+        assert!(scan_animation(SourceFormat::Gif, b"GIF89a").is_none());
+        assert!(scan_animation(SourceFormat::Gif, b"not a gif at all").is_none());
+    }
+
+    /// A RIFF chunk: id, little-endian size, payload, pad byte.
+    fn riff_chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut chunk = id.to_vec();
+        chunk.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            chunk.push(0);
+        }
+        chunk
+    }
+
+    fn webp_of(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let body: Vec<u8> = chunks.concat();
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend(body);
+        bytes
+    }
+
+    fn anmf(duration_ms: u32) -> Vec<u8> {
+        let mut payload = vec![0; 12];
+        payload.extend_from_slice(&duration_ms.to_le_bytes()[..3]);
+        payload.push(0);
+        riff_chunk(b"ANMF", &payload)
+    }
+
+    #[test]
+    fn a_webp_is_counted_timed_and_looped_from_its_chunks() {
+        // A 640x480 canvas: each side is stored minus one, in 24 bits.
+        let vp8x = riff_chunk(b"VP8X", &[0x02, 0, 0, 0, 0x7f, 0x02, 0, 0xdf, 0x01, 0]);
+        let anim = riff_chunk(b"ANIM", &[0, 0, 0, 0, 5, 0]);
+        let held = scan_animation(
+            SourceFormat::Webp,
+            &webp_of(&[vp8x, anim, anmf(40), anmf(60), anmf(100)]),
+        )
+        .unwrap();
+        assert_eq!(
+            held,
+            ContainerAnimation {
+                frames: 3,
+                width: 640,
+                height: 480,
+                duration_ms: 200,
+                loop_count: Some(5),
+            }
+        );
+        let still = scan_animation(
+            SourceFormat::Webp,
+            &webp_of(&[riff_chunk(b"VP8L", &[0; 5])]),
+        )
+        .unwrap();
+        assert_eq!(still.frames, 1);
+        assert!(scan_animation(SourceFormat::Webp, &webp_of(&[])).is_none());
+    }
+
+    /// A PNG chunk: big-endian length, type, payload and a CRC nobody checks.
+    fn png_chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut chunk = (payload.len() as u32).to_be_bytes().to_vec();
+        chunk.extend_from_slice(kind);
+        chunk.extend_from_slice(payload);
+        chunk.extend_from_slice(&[0; 4]);
+        chunk
+    }
+
+    fn fctl(numerator: u16, denominator: u16) -> Vec<u8> {
+        let mut payload = vec![0; 20];
+        payload.extend_from_slice(&numerator.to_be_bytes());
+        payload.extend_from_slice(&denominator.to_be_bytes());
+        payload.extend_from_slice(&[0, 0]);
+        png_chunk(b"fcTL", &payload)
+    }
+
+    #[test]
+    fn an_apng_is_counted_timed_and_looped_from_its_chunks() {
+        let mut ihdr = 32_u32.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&16_u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut actl = 2_u32.to_be_bytes().to_vec();
+        actl.extend_from_slice(&4_u32.to_be_bytes());
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        for chunk in [
+            png_chunk(b"IHDR", &ihdr),
+            png_chunk(b"acTL", &actl),
+            // A zero denominator means hundredths.
+            fctl(25, 0),
+            fctl(1, 4),
+            png_chunk(b"IEND", &[]),
+        ] {
+            bytes.extend(chunk);
+        }
+        assert_eq!(
+            scan_animation(SourceFormat::Png, &bytes).unwrap(),
+            ContainerAnimation {
+                frames: 2,
+                width: 32,
+                height: 16,
+                duration_ms: 500,
+                loop_count: Some(4),
+            }
+        );
+
+        // Without an animation header it is one still picture, whatever else
+        // it carries.
+        let mut still = b"\x89PNG\r\n\x1a\n".to_vec();
+        still.extend(png_chunk(b"IHDR", &ihdr));
+        still.extend(fctl(10, 100));
+        still.extend(fctl(10, 100));
+        let held = scan_animation(SourceFormat::Png, &still).unwrap();
+        assert_eq!(
+            (held.frames, held.duration_ms, held.loop_count),
+            (1, 0, None)
+        );
+    }
+
+    /// An ISOBMFF box: big-endian size, type, body.
+    fn iso_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut bytes = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(kind);
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    #[test]
+    fn an_avif_sequence_is_counted_and_timed_from_its_picture_track() {
+        let mut tkhd = vec![0; 76];
+        tkhd.extend_from_slice(&(320_u32 << 16).to_be_bytes());
+        tkhd.extend_from_slice(&(240_u32 << 16).to_be_bytes());
+        let mut mdhd = vec![0; 12];
+        mdhd.extend_from_slice(&1000_u32.to_be_bytes());
+        mdhd.extend_from_slice(&[0; 8]);
+        let mut hdlr = vec![0; 8];
+        hdlr.extend_from_slice(b"pict");
+        hdlr.extend_from_slice(&[0; 12]);
+        let mut stts = vec![0, 0, 0, 0];
+        stts.extend_from_slice(&2_u32.to_be_bytes());
+        for (count, delta) in [(2_u32, 100_u32), (1, 250)] {
+            stts.extend_from_slice(&count.to_be_bytes());
+            stts.extend_from_slice(&delta.to_be_bytes());
+        }
+        let mut stsz = vec![0; 8];
+        stsz.extend_from_slice(&3_u32.to_be_bytes());
+        let stbl = iso_box(
+            b"stbl",
+            &[iso_box(b"stts", &stts), iso_box(b"stsz", &stsz)].concat(),
+        );
+        let minf = iso_box(b"minf", &stbl);
+        let mdia = iso_box(
+            b"mdia",
+            &[iso_box(b"mdhd", &mdhd), iso_box(b"hdlr", &hdlr), minf].concat(),
+        );
+        let trak = iso_box(b"trak", &[iso_box(b"tkhd", &tkhd), mdia].concat());
+        let mut bytes = iso_box(b"ftyp", b"avis\0\0\0\0avismif1");
+        bytes.extend(iso_box(b"moov", &trak));
+
+        assert_eq!(
+            scan_animation(SourceFormat::Avif, &bytes).unwrap(),
+            ContainerAnimation {
+                frames: 3,
+                width: 320,
+                height: 240,
+                duration_ms: 450,
+                loop_count: None,
+            }
+        );
+        let still = iso_box(b"ftyp", b"avif\0\0\0\0avifmif1");
+        assert_eq!(
+            scan_animation(SourceFormat::Avif, &still).unwrap().frames,
+            1
+        );
+    }
+
+    /// An `ANMF` chunk placed at `(x, y)` with the given size, holding a
+    /// `VP8L` bitstream header that codes `coded`.
+    fn anmf_at(x: u32, y: u32, size: (u32, u32), coded: (u32, u32)) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for field in [x / 2, y / 2, size.0 - 1, size.1 - 1, 100] {
+            payload.extend_from_slice(&field.to_le_bytes()[..3]);
+        }
+        payload.push(0);
+        let bits = (coded.0 - 1) | ((coded.1 - 1) << 14);
+        let mut vp8l = vec![0x2f];
+        vp8l.extend_from_slice(&bits.to_le_bytes());
+        payload.extend(riff_chunk(b"VP8L", &vp8l));
+        riff_chunk(b"ANMF", &payload)
+    }
+
+    #[test]
+    fn a_webp_canvas_covers_every_frame_and_its_bitstream() {
+        // A 1x1 canvas.
+        let vp8x = riff_chunk(b"VP8X", &[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // A frame placed past the canvas grows it by its offset and size.
+        let held = scan_animation(
+            SourceFormat::Webp,
+            &webp_of(&[
+                vp8x.clone(),
+                anmf_at(0, 0, (1, 1), (1, 1)),
+                anmf_at(100, 50, (4000, 3000), (4000, 3000)),
+            ]),
+        )
+        .unwrap();
+        assert_eq!((held.frames, held.width, held.height), (2, 4100, 3050));
+        // A bitstream that codes more than its frame states is measured as
+        // the bitstream.
+        let held = scan_animation(
+            SourceFormat::Webp,
+            &webp_of(&[
+                vp8x,
+                anmf_at(0, 0, (1, 1), (1, 1)),
+                anmf_at(2, 0, (1, 1), (4000, 4000)),
+            ]),
+        )
+        .unwrap();
+        assert_eq!((held.width, held.height), (4002, 4000));
+        // A lossy key frame states its sides after the start code.
+        let mut vp8 = vec![0, 0, 0, 0x9d, 0x01, 0x2a];
+        vp8.extend_from_slice(&3000_u16.to_le_bytes());
+        vp8.extend_from_slice(&2000_u16.to_le_bytes());
+        let still =
+            scan_animation(SourceFormat::Webp, &webp_of(&[riff_chunk(b"VP8 ", &vp8)])).unwrap();
+        assert_eq!((still.frames, still.width, still.height), (1, 3000, 2000));
+    }
+
+    fn fctl_at(x: u32, y: u32, width: u32, height: u32) -> Vec<u8> {
+        let mut payload = 0_u32.to_be_bytes().to_vec();
+        for field in [width, height, x, y] {
+            payload.extend_from_slice(&field.to_be_bytes());
+        }
+        payload.extend_from_slice(&[0, 10, 0, 100, 0, 0]);
+        png_chunk(b"fcTL", &payload)
+    }
+
+    #[test]
+    fn an_apng_canvas_covers_every_frame() {
+        let mut ihdr = 1_u32.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&1_u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut actl = 2_u32.to_be_bytes().to_vec();
+        actl.extend_from_slice(&0_u32.to_be_bytes());
+        let png = |chunks: &[Vec<u8>]| {
+            let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+            bytes.extend(png_chunk(b"IHDR", &ihdr));
+            bytes.extend(chunks.concat());
+            bytes.extend(png_chunk(b"IEND", &[]));
+            bytes
+        };
+        let held = scan_animation(
+            SourceFormat::Png,
+            &png(&[
+                png_chunk(b"acTL", &actl),
+                fctl_at(0, 0, 1, 1),
+                fctl_at(10, 20, 4000, 3000),
+            ]),
+        )
+        .unwrap();
+        assert_eq!((held.frames, held.width, held.height), (2, 4010, 3020));
+        // A side that does not fit 32 bits is measured as the largest that
+        // does, which no cap admits.
+        let held = scan_animation(
+            SourceFormat::Png,
+            &png(&[png_chunk(b"acTL", &actl), fctl_at(u32::MAX, 0, 2, 1)]),
+        )
+        .unwrap();
+        assert_eq!(held.width, u32::MAX);
+        // A still's frame controls are not read, so they do not grow it.
+        let held = scan_animation(SourceFormat::Png, &png(&[fctl_at(0, 0, 4000, 4000)])).unwrap();
+        assert_eq!((held.frames, held.width, held.height), (1, 1, 1));
+    }
+
+    /// One track of [`avif_sequence`]: handler, declared sides, coded sides
+    /// and sample count.
+    type AvifTrack<'a> = (&'a [u8; 4], (u32, u32), (u16, u16), u32);
+
+    /// An AVIF sequence with one track per handler, each declaring `tkhd`
+    /// sides and holding one `av01` sample entry that codes `coded`, and
+    /// `samples` samples timed by `stts`.
+    fn avif_sequence(tracks: &[AvifTrack], stts: &[(u32, u32)]) -> Vec<u8> {
+        let traks: Vec<u8> = tracks
+            .iter()
+            .flat_map(|(handler, declared, coded, samples)| {
+                let mut tkhd = vec![0; 76];
+                tkhd.extend_from_slice(&(declared.0 << 16).to_be_bytes());
+                tkhd.extend_from_slice(&(declared.1 << 16).to_be_bytes());
+                let mut mdhd = vec![0; 12];
+                mdhd.extend_from_slice(&1000_u32.to_be_bytes());
+                mdhd.extend_from_slice(&[0; 8]);
+                let mut hdlr = vec![0; 8];
+                hdlr.extend_from_slice(*handler);
+                hdlr.extend_from_slice(&[0; 12]);
+                let mut entry = vec![0; 24];
+                entry.extend_from_slice(&coded.0.to_be_bytes());
+                entry.extend_from_slice(&coded.1.to_be_bytes());
+                entry.extend_from_slice(&[0; 50]);
+                let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
+                stsd.extend(iso_box(b"av01", &entry));
+                let mut table = vec![0, 0, 0, 0];
+                table.extend_from_slice(&(stts.len() as u32).to_be_bytes());
+                for (count, delta) in stts {
+                    table.extend_from_slice(&count.to_be_bytes());
+                    table.extend_from_slice(&delta.to_be_bytes());
+                }
+                let mut stsz = vec![0; 8];
+                stsz.extend_from_slice(&samples.to_be_bytes());
+                let stbl = iso_box(
+                    b"stbl",
+                    &[
+                        iso_box(b"stsd", &stsd),
+                        iso_box(b"stts", &table),
+                        iso_box(b"stsz", &stsz),
+                    ]
+                    .concat(),
+                );
+                let mdia = iso_box(
+                    b"mdia",
+                    &[
+                        iso_box(b"mdhd", &mdhd),
+                        iso_box(b"hdlr", &hdlr),
+                        iso_box(b"minf", &stbl),
+                    ]
+                    .concat(),
+                );
+                iso_box(b"trak", &[iso_box(b"tkhd", &tkhd), mdia].concat())
+            })
+            .collect();
+        let mut bytes = iso_box(b"ftyp", b"avis\0\0\0\0avismif1");
+        bytes.extend(iso_box(b"moov", &traks));
+        bytes
+    }
+
+    #[test]
+    fn an_avif_canvas_covers_every_sample_entry_and_visual_track() {
+        // A sample entry that codes more than its track header states is
+        // measured as the sample entry.
+        let held = scan_animation(
+            SourceFormat::Avif,
+            &avif_sequence(&[(b"pict", (1, 1), (4000, 3000), 2)], &[(2, 100)]),
+        )
+        .unwrap();
+        assert_eq!(
+            held,
+            ContainerAnimation {
+                frames: 2,
+                width: 4000,
+                height: 3000,
+                duration_ms: 200,
+                loop_count: None,
+            }
+        );
+        // An alpha track is decoded too, so its size and samples count.
+        let held = scan_animation(
+            SourceFormat::Avif,
+            &avif_sequence(
+                &[
+                    (b"pict", (8, 8), (8, 8), 2),
+                    (b"auxv", (5000, 10), (10, 5000), 400),
+                ],
+                &[(2, 100)],
+            ),
+        )
+        .unwrap();
+        assert_eq!((held.frames, held.width, held.height), (400, 5000, 5000));
+        assert_eq!(held.duration_ms, 200);
+        // Timing large enough to overflow is held at the largest duration.
+        let held = scan_animation(
+            SourceFormat::Avif,
+            &avif_sequence(
+                &[(b"pict", (8, 8), (8, 8), 2)],
+                &[(u32::MAX, u32::MAX), (u32::MAX, u32::MAX)],
+            ),
+        )
+        .unwrap();
+        assert_eq!(held.duration_ms, u64::MAX / 1000);
+    }
+
+    /// The container scans read untrusted bytes, so each is run over every
+    /// truncation of a well-formed file and over seeded random corruptions
+    /// of it: none may panic, and whatever it answers holds a frame.
+    #[test]
+    fn container_scans_survive_truncated_and_corrupted_files() {
+        let vp8x = riff_chunk(b"VP8X", &[0x02, 0, 0, 0, 0x7f, 0x02, 0, 0xdf, 0x01, 0]);
+        let anim = riff_chunk(b"ANIM", &[0, 0, 0, 0, 5, 0]);
+        let mut actl = 2_u32.to_be_bytes().to_vec();
+        actl.extend_from_slice(&0_u32.to_be_bytes());
+        let mut ihdr = 32_u32.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&16_u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut apng = b"\x89PNG\r\n\x1a\n".to_vec();
+        for chunk in [
+            png_chunk(b"IHDR", &ihdr),
+            png_chunk(b"acTL", &actl),
+            fctl_at(0, 0, 32, 16),
+            fctl_at(4, 4, 8, 8),
+            png_chunk(b"IEND", &[]),
+        ] {
+            apng.extend(chunk);
+        }
+        let samples = [
+            (SourceFormat::Gif, gif_with(Some(0), &[10, 20, 30])),
+            (
+                SourceFormat::Webp,
+                webp_of(&[
+                    vp8x,
+                    anim,
+                    anmf_at(0, 0, (640, 480), (640, 480)),
+                    anmf_at(2, 2, (8, 8), (8, 8)),
+                ]),
+            ),
+            (SourceFormat::Png, apng),
+            (
+                SourceFormat::Avif,
+                avif_sequence(
+                    &[(b"pict", (8, 8), (8, 8), 2), (b"auxv", (8, 8), (8, 8), 2)],
+                    &[(2, 100)],
+                ),
+            ),
+        ];
+        // xorshift64: a fixed seed keeps a failure reproducible.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let check = |format: SourceFormat, bytes: &[u8]| {
+            if let Some(held) = scan_animation(format, bytes) {
+                assert!(held.frames >= 1, "{format:?} answered no frames");
+            }
+        };
+        for (format, bytes) in samples {
+            for length in 0..=bytes.len() {
+                check(format, &bytes[..length]);
+            }
+            for _ in 0..20_000 {
+                let mut corrupted = bytes.clone();
+                for _ in 0..=next() % 8 {
+                    let at = (next() as usize) % corrupted.len();
+                    corrupted[at] = match next() % 3 {
+                        0 => 0,
+                        1 => 0xff,
+                        _ => next() as u8,
+                    };
+                }
+                check(format, &corrupted);
+            }
+        }
+    }
+
+    /// Every cap is checked from the container, before a pixel is decoded,
+    /// and a still is refused the same way.
+    #[test]
+    fn declared_animations_are_held_to_their_caps() {
+        let processor = ImageProcessor::new(
+            "magick".to_owned(),
+            std::path::PathBuf::from("/tmp/sRGB.icc"),
+            40_000_000,
+            12_000,
+            Duration::from_secs(45),
+        )
+        .with_animation_limits(AnimationLimits {
+            max_frames: 3,
+            max_pixels: 4 * 2 * 3,
+            timeout: Duration::from_secs(45),
+        });
+        assert!(
+            processor
+                .declared_animation(SourceFormat::Gif, &gif_with(Some(0), &[10, 10, 10]))
+                .is_ok()
+        );
+        assert!(matches!(
+            processor.declared_animation(SourceFormat::Gif, &gif_with(Some(0), &[10])),
+            Err(MediaError::NotAnimated(_))
+        ));
+        match processor.declared_animation(SourceFormat::Gif, &gif_with(Some(0), &[10; 4])) {
+            Err(MediaError::AnimationLimit(message)) => {
+                assert!(message.contains("4 frames"), "{message}")
+            }
+            other => panic!("expected a frame cap refusal, got {other:?}"),
+        }
+        let tight = processor.clone().with_animation_limits(AnimationLimits {
+            max_frames: 300,
+            max_pixels: 4 * 2 * 2,
+            timeout: Duration::from_secs(45),
+        });
+        match tight.declared_animation(SourceFormat::Gif, &gif_with(Some(0), &[10, 10, 10])) {
+            Err(MediaError::AnimationLimit(message)) => {
+                assert!(message.contains("24 pixels"), "{message}")
+            }
+            other => panic!("expected a pixel budget refusal, got {other:?}"),
+        }
+        // A frame larger than the screen the header claims is measured as
+        // the frame: a 1x1 screen does not shrink the budget.
+        let mut shrunk = gif_with(Some(0), &[10, 10, 10]);
+        shrunk[6..10].copy_from_slice(&[1, 0, 1, 0]);
+        let held = scan_animation(SourceFormat::Gif, &shrunk).unwrap();
+        assert_eq!((held.width, held.height), (4, 2));
+        match tight.declared_animation(SourceFormat::Gif, &shrunk) {
+            Err(MediaError::AnimationLimit(message)) => {
+                assert!(message.contains("24 pixels"), "{message}")
+            }
+            other => panic!("expected a pixel budget refusal, got {other:?}"),
+        }
+        // A frame placed past the screen's edge grows the canvas too.
+        let mut offset = gif_with(Some(0), &[10]);
+        let descriptor = offset.iter().position(|byte| *byte == 0x2c).unwrap();
+        offset[descriptor + 1..descriptor + 5].copy_from_slice(&[6, 0, 3, 0]);
+        let held = scan_animation(SourceFormat::Gif, &offset).unwrap();
+        assert_eq!((held.width, held.height), (10, 5));
+    }
+
+    /// An animation with a fixed play count is written only in formats that
+    /// keep it, and refused when none can; the poster follows the first
+    /// frame's opacity, whatever the configuration lists.
+    #[test]
+    fn animated_output_formats_follow_support_play_count_and_opacity() {
+        let processor = ImageProcessor::new(
+            "magick".to_owned(),
+            std::path::PathBuf::from("/tmp/sRGB.icc"),
+            40_000_000,
+            12_000,
+            Duration::from_secs(45),
+        )
+        .with_animation_support(AnimationSupport {
+            sources: vec![SourceFormat::Gif, SourceFormat::Webp, SourceFormat::Avif],
+            renditions: vec![RenditionFormat::Webp, RenditionFormat::Avif],
+            keeps_loop_count: vec![RenditionFormat::Webp],
+        });
+        let dimensions = |opaque, loop_count| ImageDimensions {
+            width: 64,
+            height: 48,
+            opaque,
+            animation: Some(SourceAnimation {
+                frames: 3,
+                loop_count,
+            }),
+        };
+        let all = RenditionFormat::ALL;
+        assert_eq!(
+            processor
+                .output_formats(&all, &dimensions(true, Some(0)))
+                .unwrap(),
+            [
+                RenditionFormat::Webp,
+                RenditionFormat::Avif,
+                RenditionFormat::Jpeg
+            ]
+        );
+        assert_eq!(
+            processor
+                .output_formats(&all, &dimensions(false, None))
+                .unwrap(),
+            [
+                RenditionFormat::Webp,
+                RenditionFormat::Avif,
+                RenditionFormat::Png
+            ]
+        );
+        assert_eq!(
+            processor
+                .output_formats(&all, &dimensions(true, Some(3)))
+                .unwrap(),
+            [RenditionFormat::Webp, RenditionFormat::Jpeg]
+        );
+        assert!(matches!(
+            processor.output_formats(&[RenditionFormat::Avif], &dimensions(true, Some(3))),
+            Err(MediaError::Invalid(_))
+        ));
+        // A poster does not need JPEG configured.
+        assert_eq!(
+            processor
+                .output_formats(&[RenditionFormat::Webp], &dimensions(true, Some(0)))
+                .unwrap(),
+            [RenditionFormat::Webp, RenditionFormat::Jpeg]
+        );
+        assert!(matches!(
+            processor.output_formats(&[RenditionFormat::Jpeg], &dimensions(true, Some(0))),
+            Err(MediaError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn an_animation_report_reads_frames_canvas_and_first_opacity() {
+        assert_eq!(
+            parse_animation_report(b"64 48 False 10\n64 48 True 10\n64 48 True 20\n").unwrap(),
+            AnimationReport {
+                frames: 3,
+                width: 64,
+                height: 48,
+                first_opaque: false,
+            }
+        );
+        // Coalesced frames share the canvas; one that does not is refused.
+        assert!(parse_animation_report(b"64 48 True 10\n32 48 True 10\n").is_err());
+        assert!(parse_animation_report(b"").is_err());
+    }
+
+    /// A run that wrote numbered files instead of its target, or left the
+    /// target missing, fails, and the strays go.
+    #[tokio::test]
+    async fn numbered_strays_and_missing_targets_fail_a_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("w64.png");
+        let outputs = vec![(RenditionFormat::Png, target.clone(), "w64.png".to_owned())];
+
+        std::fs::write(directory.path().join("w64-0.png"), b"frame").unwrap();
+        std::fs::write(directory.path().join("w64-1.png"), b"frame").unwrap();
+        assert!(matches!(
+            ensure_exact_outputs(directory.path(), 64, &outputs).await,
+            Err(MediaError::ProcessFailed)
+        ));
+        assert!(!directory.path().join("w64-0.png").exists());
+
+        std::fs::write(&target, b"poster").unwrap();
+        ensure_exact_outputs(directory.path(), 64, &outputs)
+            .await
+            .unwrap();
+        // A generation's name is not a numbered stray.
+        std::fs::write(directory.path().join("w64-g2.png"), b"older").unwrap();
+        ensure_exact_outputs(directory.path(), 64, &outputs)
+            .await
+            .unwrap();
+    }
+
+    /// Generating a transparent animation writes exactly the rendition and
+    /// poster paths at each width — a PNG poster from a multi-frame source
+    /// included — and not one file more.
+    #[tokio::test]
+    async fn an_animation_writes_its_exact_paths_and_nothing_else() {
+        require_image_magick();
+        let directory = tempfile::tempdir().unwrap();
+        let staging = directory.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let processor = real_processor(directory.path());
+        let support = processor.probe_animation(directory.path()).await;
+        let processor = processor.with_animation_support(support.clone());
+        let source = directory.path().join("source.gif");
+        let generated = std::process::Command::new("magick")
+            .args([
+                "-size", "80x60", "-delay", "10", "xc:none", "xc:blue", "xc:red",
+            ])
+            .arg(format!("GIF:{}", source.display()))
+            .output()
+            .unwrap();
+        assert!(generated.status.success());
+
+        let dimensions = processor
+            .inspect_animation(&source, SourceFormat::Gif, &staging)
+            .await
+            .unwrap();
+        assert_eq!((dimensions.width, dimensions.height), (80, 60));
+        assert!(!dimensions.opaque, "the first frame is transparent");
+        assert_eq!(dimensions.animation.unwrap().frames, 3);
+        let records = processor
+            .generate(
+                &source,
+                SourceFormat::Gif,
+                dimensions,
+                &[40, 640],
+                &RenditionFormat::ALL,
+                &staging,
+            )
+            .await
+            .unwrap();
+
+        let mut expected: Vec<String> = Vec::new();
+        for width in [40, 80] {
+            for format in &support.renditions {
+                expected.push(format!("w{width}.{}", format.extension()));
+            }
+            expected.push(format!("w{width}.png"));
+        }
+        expected.sort_unstable();
+        let mut written: Vec<String> = std::fs::read_dir(&staging)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        written.sort_unstable();
+        assert_eq!(written, expected);
+        for record in &records {
+            match record.format {
+                RenditionFormat::Png => assert_eq!(record.frames, None),
+                _ => assert_eq!(record.frames.map(|frames| frames.count), Some(3)),
+            }
+        }
+    }
+
+    /// The probe's verdict on each candidate is what a round trip through
+    /// the same build says, frame count and delays included — not what the
+    /// mode letter in `magick -list format` claims.
+    #[tokio::test]
+    async fn the_probe_admits_what_round_trips_and_nothing_else() {
+        require_image_magick();
+        let directory = tempfile::tempdir().unwrap();
+        let support = real_processor(directory.path())
+            .probe_animation(directory.path())
+            .await;
+        for (format, coder) in [
+            (SourceFormat::Gif, "GIF"),
+            (SourceFormat::Webp, "WEBP"),
+            (SourceFormat::Avif, "AVIF"),
+            (SourceFormat::Png, "APNG"),
+        ] {
+            let path = directory
+                .path()
+                .join(format!("truth.{}", format.extension()));
+            let wrote = std::process::Command::new("magick")
+                .args(["-size", "4x4", "-delay", "10", "xc:red", "xc:blue"])
+                .arg(format!("{coder}:{}", path.display()))
+                .output()
+                .is_ok_and(|output| output.status.success())
+                && path.exists();
+            let delays = wrote
+                .then(|| {
+                    std::process::Command::new("magick")
+                        .arg(format!("{coder}:{}", path.display()))
+                        .args(["-format", "%T\n", "info:"])
+                        .output()
+                        .ok()
+                })
+                .flatten()
+                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                .unwrap_or_default();
+            let delays: Vec<&str> = delays.lines().collect();
+            let round_trips = delays.len() == 2
+                && delays
+                    .iter()
+                    .all(|delay| delay.parse::<u64>().is_ok_and(|delay| delay > 0));
+            assert_eq!(
+                support.sources.contains(&format),
+                round_trips,
+                "{coder}: the probe and a round trip disagree ({delays:?})"
+            );
+        }
+        assert!(
+            !support.sources.contains(&SourceFormat::Jxl)
+                && !support.sources.contains(&SourceFormat::Heic),
+            "JPEG XL and HEIC are never animation candidates, whatever they round-trip"
+        );
+    }
+
+    /// A build whose listing promises every format but cannot write one of
+    /// them is offered nothing: the listing is never asked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_build_that_cannot_write_sequences_is_offered_no_animations() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("magick");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+             *'-list format'*) printf '  GIF* rw+  GIF\\n WEBP* rw+  WebP\\n AVIF* rw+  AVIF\\n';;\n\
+             *) exit 1;;\n\
+             esac\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let processor = ImageProcessor::new(
+            script.display().to_string(),
+            std::path::PathBuf::from("/tmp/sRGB.icc"),
+            40_000_000,
+            12_000,
+            Duration::from_secs(45),
+        );
+        assert_eq!(
+            processor.probe_animation(directory.path()).await,
+            AnimationSupport::default()
+        );
+        assert!(
+            !directory.path().join("animation-probe").exists(),
+            "the probe cleans up after itself"
+        );
+    }
+
+    /// A probe whose runs failed is not remembered: the same executable is
+    /// probed again, and offers what the build round-trips once its runs
+    /// succeed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_probe_run_is_probed_again() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let failing = directory.path().join("failing");
+        std::fs::write(&failing, "").unwrap();
+        let script = directory.path().join("magick");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n[ -e '{}' ] && exit 1\nexec magick \"$@\"\n",
+                failing.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let processor = ImageProcessor::new(
+            script.display().to_string(),
+            std::path::PathBuf::from("/tmp/sRGB.icc"),
+            40_000_000,
+            12_000,
+            Duration::from_secs(45),
+        );
+        assert_eq!(
+            processor.probe_animation(directory.path()).await,
+            AnimationSupport::default()
+        );
+        std::fs::remove_file(&failing).unwrap();
+        let support = processor.probe_animation(directory.path()).await;
+        assert!(support.sources.contains(&SourceFormat::Gif), "{support:?}");
     }
 }

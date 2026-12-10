@@ -283,12 +283,14 @@ would each be the moment the core started interpreting what it owns nothing of.
 Mutations and rendition requests are typed: `POST /api/v1/images`,
 `GET|DELETE /api/v1/{kind}/{id}`, `POST /api/v1/{kind}/{id}/restore`,
 `PUT /api/v1/{kind}/{id}/pin`, `POST /api/v1/{kind}/actions`, and
-`GET /api/v1/images/{id}/srcset`, which simply has no documents equivalent.
+`GET /api/v1/images/{id}/srcset` and `GET /api/v1/animations/{id}/srcset`,
+which simply have no documents equivalent.
 Read-only queries a consumer makes over a mixed set stay uniform:
 `POST /api/v1/assets/state` for batch drift repair, `GET /api/v1/trash`,
 `GET /api/v1/summary`. Public media URLs are untyped: `/media/{id}/original`
-is immutable, `/media/{id}/w{width}?g={generation}` is immutable, and the bare
-`/media/{id}/w{width}` follows the current generation.
+is immutable, `/media/{id}/w{width}?g={generation}` and an animation's
+`/media/{id}/poster/w{width}?g={generation}` are immutable, and the bare URLs
+follow the current generation.
 
 Handlers are shared behind one `Kind` value, so the split costs an enum and a
 route rather than a second implementation of the lifecycle.
@@ -300,6 +302,53 @@ kind or format value. A type that brings new *operations* — transcoding status
 a poster frame, a re-encode — gets its own collection, because operations are
 exactly what must be routed rather than guarded by a runtime check. Video and
 audio are deferred, not refused.
+
+`animations` is the third collection, and it arrived by that rule: frames
+and a poster are operations. It takes GIF, animated WebP and animated AVIF,
+and APNG where the running build reads it. GIF belongs to it alone: the other
+collections do not accept it, and a multi-frame WebP, PNG or AVIF sent to
+`images` is still refused with `422 multi_frame_unsupported`, now pointing
+here. A still sent here is the mirror refusal, `422 not_animated`. The
+rendition model is unchanged — one file per width and format, the container
+carrying the frames — and the rows gain `frame_count` and `duration_ms`.
+
+- **Renditions** are animated WebP and animated AVIF at the width profiles,
+  under the same never-upscale, deduplication and generation rules. An
+  animation that plays a fixed number of times is written only in the formats
+  whose round trip kept that number: an AVIF sequence has no field for it,
+  and a banner that plays three times must not become one that never stops.
+- **The poster** is the first frame as a still, at the same widths, in JPEG
+  when that frame is opaque and PNG when it is not, whatever the configured
+  formats. It shares the renditions table — its formats never overlap the
+  animated ones — and has its own URL, `/media/{id}/poster/w{width}`, with
+  the same resolution and cache rules, so a named `?format=` on the animation
+  URL keeps meaning another representation of the animation. The bare
+  animation URL serves the poster to a client whose `Accept` names no animated
+  format outright, rather than a `406`: a page must not break on a client
+  Atlas cannot classify. A missing header or a wildcard names none, because
+  an old browser that cannot play animated WebP sends `image/*`.
+- **The probe.** Which formats are accepted is proven per build at startup:
+  a two-frame fixture is written in each candidate format and read back, and
+  the frame count, the delays and the loop count decide. The mode letter in
+  `magick -list format` is not trusted. `GET /api/v1/formats` reports the
+  result, so everything accepted is producible by the running build. JPEG XL
+  and HEIC are never candidates, whatever they round-trip.
+- **Bounds.** Frame counts and canvases are read from the containers — GIF
+  image descriptors, WebP `ANMF` chunks, APNG `acTL`, AVIF sample tables —
+  before anything decodes, and ImageMagick's coalesced report is the second
+  check. The canvas is grown to cover every frame the container states: GIF
+  image descriptors, WebP `ANMF` rectangles and their bitstream headers,
+  APNG `fcTL` rectangles, and the `tkhd` and sample entries of every AVIF
+  visual track, alpha included, so a small declared canvas carrying large
+  frames is measured as the frames. Caps: 300 frames, a 24-megapixel decoded budget across all frames
+  (the image pixel and dimension caps still apply per frame), and 120 seconds
+  per animation, all configurable. The budget is sized to the ImageMagick
+  resource limits, which stay as they are: coalescing holds two copies of
+  the frames, and about 25 megapixels is what fits. Each generation run
+  checks that it wrote exactly the paths it named, because ImageMagick
+  writes a sequence to a still format as numbered files and still exits 0.
+- **Not yet:** asynchronous animation uploads (`400 async_not_supported`) and
+  animations in the bulk re-render walk, which stays images-only.
 
 ## Configuration
 
@@ -535,7 +584,8 @@ available, so Node.js consumers use JSR's npm compatibility.
 - Invoke ImageMagick with argument lists, generated temporary paths, explicit
   formats, and per-process memory/map/disk/thread/time limits. Startup verifies
   read/write support for JPEG, PNG, WebP, AVIF, and JXL, and that LCMS is built
-  in.
+  in, then proves which animated formats round-trip (see the `animations`
+  collection above).
 - Bound uploads to two concurrent requests, image conversions to the configured
   concurrency (default one, maximum eight), each ImageMagick invocation to 45
   seconds, and all processing for one image to 120 seconds. Asynchronous
@@ -560,7 +610,8 @@ below its configured free-space floor. A missing `Accept` header or a wildcard
 still uses the conventional fallback. Two `404` codes separate "no such asset"
 (`asset_not_found`) from "that asset holds no rendition this narrow"
 (`rendition_not_found`, which lists the stored widths); a third
-(`job_not_found`) covers an unknown re-render or upload job id, and `503
+(`job_not_found`) covers an unknown re-render or upload job id, a fourth
+(`poster_not_found`) a poster asked of an asset that is not an animation, and `503
 upload_queue_full` refuses an async upload past the queue cap. Metadata that records a
 file that is not on disk is a `500`, not a `404`: the request was valid and
 storage is damaged.
@@ -688,13 +739,11 @@ do with media, and only a consumer with its own content database can answer.
   distributed job queues. In-process re-render jobs and async upload
   conversions with SQLite state are implemented; a scheduler that coordinates
   across instances is not.
-- An `animations` kind. Multi-frame input is refused today, and the refusal is
-  now deliberate: animated WebP, APNG, animated AVIF and HEIC sequences are
-  turned away with `422 multi_frame_unsupported` by a container scan that reads
-  frame counts without decoding, and ImageMagick's per-frame report, read to
-  the end, answers the same question again as the authoritative check. Nothing
-  animated is stored, so nothing is flattened. A kind that owns frames needs a
-  rendition model that does too, not a special case in this one.
+- Animated HEIC sequences and animated JPEG XL. The `animations` collection
+  leaves them out by policy, whatever a build round-trips: ImageMagick loses
+  HEIC sequence delays, and animated JPEG XL is outside the first version.
+  Asynchronous animation uploads
+  and animations in the bulk re-render walk are deferred too.
 - Emitting the JPEG XL ISOBMFF container instead of the bare codestream
   ImageMagick writes. Progressive rendering does not depend on it — that is a
   codestream property — but the container carries Exif and XMP, and its `jxlp`

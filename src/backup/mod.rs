@@ -395,6 +395,9 @@ mod tests {
             magick_bin: "magick".to_owned(),
             magick_timeout: Duration::from_secs(45),
             image_processing_timeout: Duration::from_secs(120),
+            max_animation_frames: 300,
+            max_animation_pixels: 24_000_000,
+            animation_processing_timeout: Duration::from_secs(120),
             conversion_concurrency: 1,
             trash_retention_days: 30,
         }
@@ -850,7 +853,11 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|warning| warning.as_str().unwrap().contains("shallow"))
+                .any(|warning| {
+                    let warning = warning.as_str().unwrap();
+                    warning.contains("shallow")
+                        && warning.contains("POST /api/v1/animations/{id}/renditions")
+                })
         );
         let upload_id = report["upload_id"].as_str().unwrap().to_owned();
         let (status, applied) = send(

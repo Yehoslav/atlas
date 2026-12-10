@@ -181,6 +181,36 @@ impl ApiError {
         )
     }
 
+    /// A single frame uploaded as an animation.
+    ///
+    /// The mirror image of `multi_frame_unsupported`: the collection is the
+    /// caller's choice, and the bytes are checked against it in both
+    /// directions, so a still is not quietly stored as a one-frame
+    /// animation.
+    pub fn not_animated(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, "not_animated", detail)
+    }
+
+    /// An animation past one of its caps: frames, decoded pixels, or the
+    /// size of a frame. The detail names the cap, because each one is a
+    /// separate setting.
+    pub fn animation_limit(detail: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "animation_limit_exceeded",
+            detail,
+        )
+    }
+
+    /// The asset exists but has no poster: only animations have one.
+    pub fn poster_not_found() -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "poster_not_found",
+            "Only animations have a poster.",
+        )
+    }
+
     /// The message a client may safely be shown.
     pub fn detail(&self) -> &str {
         &self.detail
