@@ -244,13 +244,14 @@ async fn apply_inner(state: &AppState, upload_id: &str) -> Result<Json<AppliedRe
     // resume exactly as a restart would.
     state.restore_epoch.fetch_add(1, Ordering::SeqCst);
     // In-flight upload originals are not in the bundle. Fail those jobs before
-    // recovery sweeps their upload directories, then resume the re-render jobs
-    // the bundle itself carries.
+    // recovery sweeps their upload directories, then resume the re-render and
+    // prune jobs the bundle itself carries.
     crate::api::fail_restored_upload_jobs(state).await;
     if let Err(error) = crate::recover_incomplete_storage(&data_dir, &state.store).await {
         tracing::error!(%error, "post-restore recovery failed; the service is serving the restored snapshot");
     }
     crate::api::resume_re_render_jobs(state.clone()).await;
+    crate::prune::resume_prune_jobs(state.clone()).await;
 
     tracing::info!(
         upload = %upload_id,

@@ -7,6 +7,7 @@ mod filename;
 mod ident;
 mod media;
 mod model;
+mod prune;
 mod settings;
 mod store;
 mod token;
@@ -57,8 +58,9 @@ const PURGE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 ///   background operation, and write by a restore apply. `restore_pending`
 ///   makes new requests fail fast while an apply waits; `/healthz` and
 ///   `/readyz` bypass it.
-/// - `backup_lock` is a mutex held by backup creation and trash purge, so those
-///   never overlap. It does not itself protect asset moves.
+/// - `backup_lock` is a mutex held by backup creation, trash purge, and the
+///   commit and unlinks of a rendition prune, so those never overlap. It does
+///   not itself protect asset moves.
 /// - `lifecycle_lock` is held write by backup creation for the snapshot and
 ///   copy, and read by delete and restore-from-trash across their row update
 ///   and directory rename.
@@ -69,7 +71,9 @@ const PURGE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// `backup_lock`, then `lifecycle_lock`. Delete and restore-from-trash take the
 /// per-asset conversion lock first and then `lifecycle_lock` read. No path
 /// holds `lifecycle_lock` while waiting for a conversion permit, so those two
-/// orders cannot form a cycle.
+/// orders cannot form a cycle. A rendition prune takes the per-asset
+/// conversion lock and then `backup_lock`; backup creation and purge never
+/// wait for a per-asset lock, so that order cannot form one either.
 ///
 /// `upload_jobs_lock` is separate: it serializes async upload acceptance and
 /// promotion against each other, not against restore, backup, or lifecycle.
@@ -245,6 +249,7 @@ impl AppState {
         // them is long gone, which is the point of a job.
         api::resume_re_render_jobs(state.clone()).await;
         api::resume_upload_jobs(state.clone()).await;
+        prune::resume_prune_jobs(state.clone()).await;
 
         Ok(state)
     }
@@ -489,7 +494,8 @@ async fn remove_path(path: &Path) -> std::io::Result<()> {
 /// Bring the stored files back in line with the index after a crash.
 ///
 /// Staging is always discarded, and a directory with no row is un-published
-/// work. An async upload's original survives only while its job is still
+/// work. A rendition file that only a prune tombstone still names is a prune
+/// interrupted between its commit and its unlinks, and is removed. An async upload's original survives only while its job is still
 /// converting, which is what lets the job resume. Anything else is moved back to where its row says it belongs, so an
 /// interrupted delete or restore converges. The trash itself is left alone: a
 /// trashed asset is a deliberate state, not a crash artifact, and only the
@@ -576,6 +582,34 @@ pub(crate) async fn recover_incomplete_storage(
         }
     }
 
+    for (id, file_name) in store.unreferenced_pruned_files().await? {
+        // The names come from the database, which a restore can bring in, so
+        // only a plain rendition file name inside the asset's own directory
+        // is ever unlinked.
+        let Ok(id) = AssetId::parse(&id) else {
+            tracing::warn!(asset = %id, "pruned rendition names an invalid asset id; leaving it");
+            continue;
+        };
+        if !prune::is_rendition_file_name(&file_name) {
+            tracing::warn!(asset = %id, file = %file_name, "pruned rendition has an unsafe file name; leaving it");
+            continue;
+        }
+        for directory in [&assets_dir, &trash_dir] {
+            let path = directory.join(id.as_str()).join(&file_name);
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {
+                    tracing::warn!(asset = %id, file = %file_name, "completed an interrupted rendition prune during recovery");
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                // Only disk is at stake, so a file that cannot go yet does
+                // not keep the service from starting.
+                Err(error) => {
+                    tracing::error!(asset = %id, file = %file_name, %error, "could not remove a pruned rendition file");
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -637,6 +671,8 @@ pub fn app(state: AppState) -> Router {
         .routes(routes!(api::refresh_renditions))
         .routes(routes!(api::re_render_images))
         .routes(routes!(api::get_re_render_job))
+        .routes(routes!(prune::prune_renditions))
+        .routes(routes!(prune::get_prune_job))
         .routes(routes!(api::get_upload_job))
         .routes(routes!(api::asset_states))
         .routes(routes!(api::assets_by_hash))

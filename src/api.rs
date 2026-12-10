@@ -3500,11 +3500,11 @@ struct ReRenderJobItemResponse {
     error: Option<ReRenderErrorDetail>,
 }
 
-fn encode_re_render_cursor(id: &str) -> String {
+pub(crate) fn encode_re_render_cursor(id: &str) -> String {
     format!("v1_{}", hex::encode(id))
 }
 
-fn decode_re_render_cursor(value: &str) -> Result<AssetId, ApiError> {
+pub(crate) fn decode_re_render_cursor(value: &str) -> Result<AssetId, ApiError> {
     // Every rejection answers with the value it refused: this is the
     // diagnostic issue #11 asked for, and the value travels in the detail
     // where both the log and the client can see it.
@@ -4743,7 +4743,8 @@ pub(super) async fn get_original(
     params(("id" = String, Path), ("rendition" = String, Path, description = "The rendition name, e.g. w320."), RenditionQuery),
     responses((status = 200, description = "The selected representation.", content_type = "application/octet-stream"),
         (status = 404, description = "No such asset or rendition.", body = ErrorResponse),
-        (status = 406, description = "No stored format matches the request.", body = ErrorResponse))
+        (status = 406, description = "No stored format matches the request.", body = ErrorResponse),
+        (status = 410, description = "The generation or format was pruned.", body = ErrorResponse))
 )]
 pub(super) async fn get_rendition(
     State(state): State<AppState>,
@@ -4830,10 +4831,9 @@ async fn serve_profile(
                 .await
                 .map_err(ApiError::internal)?;
             if superseded.is_empty() {
-                return Err(ApiError::generation_not_found(
-                    generation,
-                    asset.asset.generation,
-                ));
+                return Err(
+                    missing_generation(state, &asset, generation, max_width, requested).await,
+                );
             }
             &superseded
         }
@@ -4849,7 +4849,7 @@ async fn serve_profile(
         Profile::Rendition => (animated, posters),
         Profile::Poster => (posters, Vec::new()),
     };
-    let (selected, path, settled) = resolve_rendition(
+    let (selected, path, settled) = match resolve_rendition(
         state,
         &asset.asset.id,
         &candidates,
@@ -4858,7 +4858,18 @@ async fn serve_profile(
         headers,
         max_width,
         requested,
-    )?;
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            return Err(match requested {
+                Some(format) if error.code() == "rendition_format_not_found" => {
+                    let generation = generation.unwrap_or(asset.asset.generation);
+                    missing_format(state, &id, generation, format, renditions, error).await
+                }
+                _ => error,
+            });
+        }
+    };
     let etag = format!("\"{}\"", selected.sha256);
     serve_file(
         headers,
@@ -4883,6 +4894,84 @@ async fn serve_profile(
         },
     )
     .await
+}
+
+/// The answer for a generation with no stored rows: `410` when a prune
+/// removed them, `404` when the asset never had it.
+async fn missing_generation(
+    state: &AppState,
+    asset: &StoredAsset,
+    generation: u32,
+    max_width: u32,
+    requested: Option<RenditionFormat>,
+) -> ApiError {
+    let id = &asset.asset.id;
+    let current = asset.asset.generation;
+    let pruned_at = match state.store.pruned_at(id, generation, None).await {
+        Ok(Some(pruned_at)) => pruned_at,
+        Ok(None) => return ApiError::generation_not_found(generation, current),
+        Err(error) => return ApiError::internal(error),
+    };
+    let mut available = match state.store.superseded_generations(id).await {
+        Ok(available) => available,
+        Err(error) => return ApiError::internal(error),
+    };
+    available.push(current);
+    available.sort_unstable();
+    available.dedup();
+    // The same width in the current generation, and the same format when the
+    // current generation still stores it.
+    let mut current_url = rendition_url(id, max_width, current);
+    if let Some(format) = requested
+        && asset
+            .renditions
+            .iter()
+            .any(|rendition| rendition.format == format)
+    {
+        current_url.push_str(&format!("&format={}", format.key()));
+    }
+    ApiError::generation_pruned(generation, current).with_details(serde_json::json!({
+        "pruned_at": pruned_at,
+        "current_generation": current,
+        "available_generations": available,
+        "current_url": current_url,
+    }))
+}
+
+/// The answer for a format the generation does not store at that width:
+/// `410` when a prune removed it, the `404` already decided otherwise.
+async fn missing_format(
+    state: &AppState,
+    id: &AssetId,
+    generation: u32,
+    format: RenditionFormat,
+    renditions: &[RenditionRecord],
+    not_found: ApiError,
+) -> ApiError {
+    match state.store.pruned_at(id, generation, Some(format)).await {
+        Ok(Some(pruned_at)) => {
+            let mut stored: Vec<&str> = renditions
+                .iter()
+                .map(|rendition| rendition.format.key())
+                .collect();
+            stored.sort_unstable();
+            stored.dedup();
+            let configured: Vec<&str> = state
+                .config()
+                .rendition_formats
+                .iter()
+                .map(|format| format.key())
+                .collect();
+            ApiError::rendition_pruned(format, generation).with_details(serde_json::json!({
+                "pruned_at": pruned_at,
+                "generation": generation,
+                "stored_formats": stored,
+                "configured_formats": configured,
+            }))
+        }
+        Ok(None) => not_found,
+        Err(error) => ApiError::internal(error),
+    }
 }
 
 /// The optional `format` parameter of a rendition URL.
@@ -8577,6 +8666,8 @@ mod tests {
             "/api/v1/documents",
             "/api/v1/formats",
             "/api/v1/images",
+            "/api/v1/images/prune-renditions",
+            "/api/v1/images/prune-renditions/{job_id}",
             "/api/v1/images/re-render",
             "/api/v1/images/re-render/{job_id}",
             "/api/v1/images/{id}/renditions",
