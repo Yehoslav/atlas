@@ -4831,9 +4831,10 @@ async fn serve_profile(
                 .await
                 .map_err(ApiError::internal)?;
             if superseded.is_empty() {
-                return Err(
-                    missing_generation(state, &asset, generation, max_width, requested).await,
-                );
+                return Err(missing_generation(
+                    state, &asset, generation, max_width, requested, profile,
+                )
+                .await);
             }
             &superseded
         }
@@ -4914,6 +4915,7 @@ async fn missing_generation(
     generation: u32,
     max_width: u32,
     requested: Option<RenditionFormat>,
+    profile: Profile,
 ) -> ApiError {
     let id = &asset.asset.id;
     let current = asset.asset.generation;
@@ -4929,23 +4931,43 @@ async fn missing_generation(
     available.push(current);
     available.sort_unstable();
     available.dedup();
-    // The same width in the current generation, and the same format when the
-    // current generation still stores it.
-    let mut current_url = rendition_url(id, max_width, current);
-    if let Some(format) = requested
-        && asset
-            .renditions
-            .iter()
-            .any(|rendition| rendition.format == format)
-    {
-        current_url.push_str(&format!("&format={}", format.key()));
-    }
+    let current_url = current_url(asset, max_width, requested, profile);
     ApiError::generation_pruned(generation, current).with_details(serde_json::json!({
         "pruned_at": pruned_at,
         "current_generation": current,
         "available_generations": available,
         "current_url": current_url,
     }))
+}
+
+/// Where a URL of a pruned generation can go instead: the same profile and
+/// width in the current generation, resolved by the rules that serve it, so
+/// the URL works. It names the requested format only when that width stores
+/// it, and is `None` when no current row is at or below that width.
+fn current_url(
+    asset: &StoredAsset,
+    max_width: u32,
+    requested: Option<RenditionFormat>,
+    profile: Profile,
+) -> Option<String> {
+    let id = &asset.asset.id;
+    let current = asset.asset.generation;
+    let (animated, posters) = split_poster(asset_kind(asset), &asset.renditions);
+    let candidates = match profile {
+        Profile::Rendition => animated,
+        Profile::Poster => posters,
+    };
+    let (group, _) = width_group(&candidates, max_width).ok()?;
+    let mut url = match profile {
+        Profile::Rendition => rendition_url(id, max_width, current),
+        Profile::Poster => poster_url(id, max_width, current),
+    };
+    if let Some(format) = requested
+        && group.iter().any(|rendition| rendition.format == format)
+    {
+        url.push_str(&format!("&format={}", format.key()));
+    }
+    Some(url)
 }
 
 /// The answer for a format the generation does not store at that width:

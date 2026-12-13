@@ -632,6 +632,12 @@ After a prune, a URL that names what was removed answers `410` instead of
 {"error":{"code":"generation_pruned","message":"Rendition generation 1 was pruned; the current generation is 3.","details":{"pruned_at":1765400000,"current_generation":3,"available_generations":[2,3],"current_url":"/media/4f2k9xq7m1b8w3z0pd/w960?g=3"}}}
 ```
 
+`current_url` is a working URL, not a guess: the same profile and width in
+the current generation, resolved by the rules that serve media. It carries
+`&format=` only when that width of the current generation stores the
+requested format, points at `/poster/` for a poster URL, and is `null` when
+the current generation has no rendition at or below that width.
+
 `?format=X` for a pruned format answers `410 rendition_pruned`, with
 `pruned_at`, the `generation`, the `stored_formats` of that generation and
 the `configured_formats`, but only where that URL resolved to a pruned

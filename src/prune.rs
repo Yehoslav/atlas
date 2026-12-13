@@ -1437,6 +1437,31 @@ mod tests {
         assert_eq!(details["available_generations"], json!([2, 3]));
         assert_eq!(details["current_url"], format!("/media/{id}/w320?g=3"));
 
+        // `current_url` is resolved like the URL it stands in for, so it
+        // works: the format only where that width still stores it, and
+        // `null` where the current generation has nothing that narrow.
+        for (uri, expected) in [
+            (
+                format!("/media/{id}/w320?g=1&format=webp"),
+                json!(format!("/media/{id}/w320?g=3&format=webp")),
+            ),
+            (
+                format!("/media/{id}/w320?g=1&format=png"),
+                json!(format!("/media/{id}/w320?g=3")),
+            ),
+            (format!("/media/{id}/w16?g=1"), Value::Null),
+        ] {
+            let (status, _, body) = fetch(&router, &uri).await;
+            assert_eq!(status, StatusCode::GONE, "{uri}");
+            let error: Value = serde_json::from_slice(&body).unwrap();
+            let current_url = &error["error"]["details"]["current_url"];
+            assert_eq!(current_url, &expected, "{uri}");
+            if let Some(url) = current_url.as_str() {
+                let (status, _, _) = fetch(&router, url).await;
+                assert_eq!(status, StatusCode::OK, "{url}");
+            }
+        }
+
         for uri in [
             format!("/media/{id}/w320?g=2&format=png"),
             format!("/media/{id}/w320?g=3&format=png"),
