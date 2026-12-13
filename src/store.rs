@@ -204,11 +204,21 @@ pub struct ReRenderJobItemRow {
 pub struct PruneRow {
     pub generation: u32,
     pub max_width: u32,
+    pub width: u32,
     pub format: String,
     pub bytes: u64,
     /// The file the row names. A row without one gets the legacy name every
     /// reader resolves it to, or `None` if its format is unreadable too.
     pub file_name: Option<String>,
+}
+
+/// A tombstone as a media URL sees it: which profile and actual width the
+/// pruned row had, and when it went.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrunedRendition {
+    pub max_width: u32,
+    pub width: u32,
+    pub pruned_at: i64,
 }
 
 /// What a prune decides from, read from one snapshot.
@@ -228,6 +238,7 @@ pub struct PruneInventory {
 pub struct PruneKey {
     pub generation: u32,
     pub max_width: u32,
+    pub width: u32,
     pub format: String,
     pub file_name: String,
 }
@@ -2421,14 +2432,16 @@ impl Store {
             // once more keeps one tombstone, with the latest time and file.
             sqlx::query(
                 "INSERT INTO pruned_renditions
-                    (asset_id, generation, max_width, format, file_name, pruned_at)
-                 VALUES (?, ?, ?, ?, ?, ?)
+                    (asset_id, generation, max_width, width, format, file_name, pruned_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (asset_id, generation, max_width, format)
-                 DO UPDATE SET file_name = excluded.file_name, pruned_at = excluded.pruned_at",
+                 DO UPDATE SET width = excluded.width, file_name = excluded.file_name,
+                    pruned_at = excluded.pruned_at",
             )
             .bind(id.as_str())
             .bind(i64::from(row.generation))
             .bind(i64::from(row.max_width))
+            .bind(i64::from(row.width))
             .bind(&row.format)
             .bind(&row.file_name)
             .bind(now)
@@ -2461,26 +2474,50 @@ impl Store {
         Ok(Some(files))
     }
 
-    /// When a rendition of `generation` was last pruned, in `format` or, with
-    /// `None`, in any format. `None` if nothing there was pruned.
+    /// When a rendition of `generation` was last pruned, in any format.
+    /// `None` if nothing there was pruned.
     pub async fn pruned_at(
         &self,
         id: &AssetId,
         generation: u32,
-        format: Option<RenditionFormat>,
     ) -> Result<Option<i64>, StoreError> {
-        let format = format.map(RenditionFormat::key);
         let row = sqlx::query(
             "SELECT MAX(pruned_at) FROM pruned_renditions
-             WHERE asset_id = ? AND generation = ? AND (? IS NULL OR format = ?)",
+             WHERE asset_id = ? AND generation = ?",
         )
         .bind(id.as_str())
         .bind(i64::from(generation))
-        .bind(format)
-        .bind(format)
         .fetch_one(&**self.pool.load())
         .await?;
         Ok(row.try_get::<Option<i64>, _>(0)?)
+    }
+
+    /// The tombstones of `format` in `generation`, one per pruned profile.
+    pub async fn pruned_renditions(
+        &self,
+        id: &AssetId,
+        generation: u32,
+        format: RenditionFormat,
+    ) -> Result<Vec<PrunedRendition>, StoreError> {
+        sqlx::query(
+            "SELECT max_width, width, pruned_at FROM pruned_renditions
+             WHERE asset_id = ? AND generation = ? AND format = ?
+             ORDER BY max_width ASC",
+        )
+        .bind(id.as_str())
+        .bind(i64::from(generation))
+        .bind(format.key())
+        .fetch_all(&**self.pool.load())
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(PrunedRendition {
+                max_width: stored_u32(row, "max_width")?,
+                width: stored_u32(row, "width")?,
+                pruned_at: row.try_get("pruned_at")?,
+            })
+        })
+        .collect()
     }
 
     /// The superseded generations whose rows are still stored, ascending.
@@ -2717,6 +2754,7 @@ fn prune_row(row: &sqlx::sqlite::SqliteRow, generation: u32) -> Result<PruneRow,
     Ok(PruneRow {
         generation,
         max_width: stored_u32(row, "max_width")?,
+        width,
         bytes: row.try_get::<i64, _>("bytes")?.max(0) as u64,
         format,
         file_name,

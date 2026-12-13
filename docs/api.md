@@ -634,9 +634,11 @@ After a prune, a URL that names what was removed answers `410` instead of
 
 `?format=X` for a pruned format answers `410 rendition_pruned`, with
 `pruned_at`, the `generation`, the `stored_formats` of that generation and
-the `configured_formats`. A generation or format the image never had is still
-a `404`, and the bare URL and the current generation's configured formats are
-unaffected.
+the `configured_formats`, but only where that URL resolved to a pruned
+rendition: its own profile, or a profile that falls back to the pruned row's
+actual width. A generation the image never had, or a format a width never
+had, is still a `404`, and the bare URL and the current generation's
+configured formats are unaffected.
 
 ## Asset IDs
 

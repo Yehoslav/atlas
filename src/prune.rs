@@ -570,6 +570,7 @@ fn plan(
         plan.rows.push(PruneKey {
             generation: row.generation,
             max_width: row.max_width,
+            width: row.width,
             format: row.format.clone(),
             file_name: file_name.to_owned(),
         });
@@ -1121,6 +1122,7 @@ mod tests {
         PruneRow {
             generation,
             max_width,
+            width: max_width,
             format: format.to_owned(),
             bytes: 100,
             file_name: Some(file_name.to_owned()),
@@ -1213,6 +1215,7 @@ mod tests {
             vec![PruneKey {
                 generation: 1,
                 max_width: 320,
+                width: 320,
                 format: "png".to_owned(),
                 file_name: "w320.png".to_owned(),
             }]
@@ -1614,6 +1617,7 @@ mod tests {
             .map(|format| PruneKey {
                 generation: 1,
                 max_width: 320,
+                width: 320,
                 format: (*format).to_owned(),
                 file_name: format!("w320.{format}"),
             })

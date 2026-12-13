@@ -13,6 +13,10 @@ CREATE TABLE IF NOT EXISTS pruned_renditions (
     asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
     generation INTEGER NOT NULL,
     max_width INTEGER NOT NULL,
+    -- The actual width of the pruned row. A profile URL with no row of its
+    -- own falls back by actual width, so this is what decides whether a
+    -- request would have resolved to the pruned row.
+    width INTEGER NOT NULL,
     format TEXT NOT NULL,
     file_name TEXT NOT NULL,
     pruned_at INTEGER NOT NULL,
