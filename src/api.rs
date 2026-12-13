@@ -43,8 +43,8 @@ use crate::{
     },
     store::{
         ApiTokenRow, CreateUploadJob, DEFAULT_LIST_LIMIT, ListQuery, MAX_LIST_LIMIT, NewUploadJob,
-        Order, PromoteUpload, PublishAsset, ReRenderJobOutcome, ReRenderJobState, Sort,
-        StateFilter, StoreError, UploadJobRow, UploadJobState,
+        Order, PromoteUpload, PrunedRendition, PublishAsset, ReRenderJobOutcome, ReRenderJobState,
+        Sort, StateFilter, StoreError, UploadJobRow, UploadJobState,
     },
     token,
 };
@@ -3206,11 +3206,11 @@ struct ReRenderJobItemResponse {
     error: Option<ReRenderErrorDetail>,
 }
 
-fn encode_re_render_cursor(id: &str) -> String {
+pub(crate) fn encode_re_render_cursor(id: &str) -> String {
     format!("v1_{}", hex::encode(id))
 }
 
-fn decode_re_render_cursor(value: &str) -> Result<AssetId, ApiError> {
+pub(crate) fn decode_re_render_cursor(value: &str) -> Result<AssetId, ApiError> {
     // Every rejection answers with the value it refused: this is the
     // diagnostic issue #11 asked for, and the value travels in the detail
     // where both the log and the client can see it.
@@ -4449,7 +4449,8 @@ pub(super) async fn get_original(
     params(("id" = String, Path), ("rendition" = String, Path, description = "The rendition name, e.g. w320."), RenditionQuery),
     responses((status = 200, description = "The selected representation.", content_type = "application/octet-stream"),
         (status = 404, description = "No such asset or rendition.", body = ErrorResponse),
-        (status = 406, description = "No stored format matches the request.", body = ErrorResponse))
+        (status = 406, description = "No stored format matches the request.", body = ErrorResponse),
+        (status = 410, description = "The generation or format was pruned.", body = ErrorResponse))
 )]
 pub(super) async fn get_rendition(
     State(state): State<AppState>,
@@ -4536,10 +4537,10 @@ async fn serve_profile(
                 .await
                 .map_err(ApiError::internal)?;
             if superseded.is_empty() {
-                return Err(ApiError::generation_not_found(
-                    generation,
-                    asset.asset.generation,
-                ));
+                return Err(missing_generation(
+                    state, &asset, generation, max_width, requested, profile,
+                )
+                .await);
             }
             &superseded
         }
@@ -4555,7 +4556,7 @@ async fn serve_profile(
         Profile::Rendition => (animated, posters),
         Profile::Poster => (posters, Vec::new()),
     };
-    let (selected, path, settled) = resolve_rendition(
+    let (selected, path, settled) = match resolve_rendition(
         state,
         &asset.asset.id,
         &candidates,
@@ -4564,7 +4565,28 @@ async fn serve_profile(
         headers,
         max_width,
         requested,
-    )?;
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            return Err(match requested {
+                Some(format) if error.code() == "rendition_format_not_found" => {
+                    let generation = generation.unwrap_or(asset.asset.generation);
+                    missing_format(
+                        state,
+                        &id,
+                        generation,
+                        max_width,
+                        format,
+                        &candidates,
+                        renditions,
+                        error,
+                    )
+                    .await
+                }
+                _ => error,
+            });
+        }
+    };
     let etag = format!("\"{}\"", selected.sha256);
     serve_file(
         headers,
@@ -4589,6 +4611,136 @@ async fn serve_profile(
         },
     )
     .await
+}
+
+/// The answer for a generation with no stored rows: `410` when a prune
+/// removed them, `404` when the asset never had it.
+async fn missing_generation(
+    state: &AppState,
+    asset: &StoredAsset,
+    generation: u32,
+    max_width: u32,
+    requested: Option<RenditionFormat>,
+    profile: Profile,
+) -> ApiError {
+    let id = &asset.asset.id;
+    let current = asset.asset.generation;
+    let pruned_at = match state.store.pruned_at(id, generation).await {
+        Ok(Some(pruned_at)) => pruned_at,
+        Ok(None) => return ApiError::generation_not_found(generation, current),
+        Err(error) => return ApiError::internal(error),
+    };
+    let mut available = match state.store.superseded_generations(id).await {
+        Ok(available) => available,
+        Err(error) => return ApiError::internal(error),
+    };
+    available.push(current);
+    available.sort_unstable();
+    available.dedup();
+    let current_url = current_url(asset, max_width, requested, profile);
+    ApiError::generation_pruned(generation, current).with_details(serde_json::json!({
+        "pruned_at": pruned_at,
+        "current_generation": current,
+        "available_generations": available,
+        "current_url": current_url,
+    }))
+}
+
+/// Where a URL of a pruned generation can go instead: the same profile and
+/// width in the current generation, resolved by the rules that serve it, so
+/// the URL works. It names the requested format only when that width stores
+/// it, and is `None` when no current row is at or below that width.
+fn current_url(
+    asset: &StoredAsset,
+    max_width: u32,
+    requested: Option<RenditionFormat>,
+    profile: Profile,
+) -> Option<String> {
+    let id = &asset.asset.id;
+    let current = asset.asset.generation;
+    let (animated, posters) = split_poster(asset_kind(asset), &asset.renditions);
+    let candidates = match profile {
+        Profile::Rendition => animated,
+        Profile::Poster => posters,
+    };
+    let (group, _) = width_group(&candidates, max_width).ok()?;
+    let mut url = match profile {
+        Profile::Rendition => rendition_url(id, max_width, current),
+        Profile::Poster => poster_url(id, max_width, current),
+    };
+    if let Some(format) = requested
+        && group.iter().any(|rendition| rendition.format == format)
+    {
+        url.push_str(&format!("&format={}", format.key()));
+    }
+    Some(url)
+}
+
+/// The answer for a format the generation does not store at that width:
+/// `410` when a prune removed the row this URL resolved to, the `404`
+/// already decided otherwise.
+///
+/// The URL is resolved again among the rows the profile had before the
+/// prune, its stored candidates and that format's tombstones, by the same
+/// width rules that serve it. A tombstone at another width is not this URL's,
+/// so a format the requested width never had stays a `404`.
+#[allow(clippy::too_many_arguments)]
+async fn missing_format(
+    state: &AppState,
+    id: &AssetId,
+    generation: u32,
+    max_width: u32,
+    format: RenditionFormat,
+    candidates: &[&RenditionRecord],
+    renditions: &[RenditionRecord],
+    not_found: ApiError,
+) -> ApiError {
+    let pruned = match state.store.pruned_renditions(id, generation, format).await {
+        Ok(pruned) => pruned,
+        Err(error) => return ApiError::internal(error),
+    };
+    match pruned_here(candidates, &pruned, max_width) {
+        Some(pruned_at) => {
+            let mut stored: Vec<&str> = renditions
+                .iter()
+                .map(|rendition| rendition.format.key())
+                .collect();
+            stored.sort_unstable();
+            stored.dedup();
+            let configured: Vec<&str> = state
+                .config()
+                .rendition_formats
+                .iter()
+                .map(|format| format.key())
+                .collect();
+            ApiError::rendition_pruned(format, generation).with_details(serde_json::json!({
+                "pruned_at": pruned_at,
+                "generation": generation,
+                "stored_formats": stored,
+                "configured_formats": configured,
+            }))
+        }
+        None => not_found,
+    }
+}
+
+/// When the row `max_width` would have resolved to was pruned, if it was one
+/// of `pruned`.
+fn pruned_here(
+    candidates: &[&RenditionRecord],
+    pruned: &[PrunedRendition],
+    max_width: u32,
+) -> Option<i64> {
+    let before = candidates
+        .iter()
+        .map(|rendition| (rendition.max_width, rendition.width))
+        .chain(pruned.iter().map(|row| (row.max_width, row.width)));
+    let class = WidthClass::resolve(before, max_width)?;
+    pruned
+        .iter()
+        .filter(|row| class.contains(row.max_width, row.width))
+        .map(|row| row.pruned_at)
+        .max()
 }
 
 /// The optional `format` parameter of a rendition URL.
@@ -4705,20 +4857,13 @@ fn width_group<'a>(
     renditions: &[&'a RenditionRecord],
     max_width: u32,
 ) -> Result<(Vec<&'a RenditionRecord>, bool), ApiError> {
-    let exact: Vec<&RenditionRecord> = renditions
-        .iter()
-        .copied()
-        .filter(|rendition| rendition.max_width == max_width)
-        .collect();
-    if !exact.is_empty() {
-        return Ok((exact, true));
-    }
-    let widest = renditions
-        .iter()
-        .filter(|rendition| rendition.width <= max_width)
-        .map(|rendition| rendition.width)
-        .max();
-    let Some(widest) = widest else {
+    let class = WidthClass::resolve(
+        renditions
+            .iter()
+            .map(|rendition| (rendition.max_width, rendition.width)),
+        max_width,
+    );
+    let Some(class) = class else {
         let mut available: Vec<u32> = renditions
             .iter()
             .map(|rendition| rendition.max_width)
@@ -4727,16 +4872,50 @@ fn width_group<'a>(
         available.dedup();
         return Err(ApiError::rendition_not_found(max_width, &available));
     };
-    // Every stored representation of that one width, so format negotiation
+    // Every stored representation of that class, so format negotiation
     // still chooses between them.
     Ok((
         renditions
             .iter()
             .copied()
-            .filter(|rendition| rendition.width == widest)
+            .filter(|rendition| class.contains(rendition.max_width, rendition.width))
             .collect(),
-        false,
+        matches!(class, WidthClass::Profile(_)),
     ))
+}
+
+/// Which rows a profile width resolves among.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WidthClass {
+    /// The profile's own rows.
+    Profile(u32),
+    /// A profile with no rows of its own: every row of the widest actual
+    /// width no wider than it.
+    Width(u32),
+}
+
+impl WidthClass {
+    /// The class `max_width` resolves to among rows given as
+    /// `(max_width, width)`, or `None` when every row is wider.
+    fn resolve(rows: impl IntoIterator<Item = (u32, u32)>, max_width: u32) -> Option<Self> {
+        let mut widest = None;
+        for (profile, width) in rows {
+            if profile == max_width {
+                return Some(Self::Profile(max_width));
+            }
+            if width <= max_width {
+                widest = widest.max(Some(width));
+            }
+        }
+        widest.map(Self::Width)
+    }
+
+    fn contains(self, max_width: u32, width: u32) -> bool {
+        match self {
+            Self::Profile(profile) => max_width == profile,
+            Self::Width(class) => width == class,
+        }
+    }
 }
 
 /// Whether what a profile resolves to is final within its generation.
@@ -5317,6 +5496,7 @@ mod tests {
         StoreError, UploadJobState, WriteFailure, echoed, if_range_matches, parse_range,
         ready_disk, rename_rejected, retry_transient, select_format, summary_disk_fields,
     };
+    use crate::store::PrunedRendition;
 
     fn rendition(format: RenditionFormat) -> RenditionRecord {
         RenditionRecord {
@@ -5329,6 +5509,60 @@ mod tests {
             file_name: "w640.jpg".to_owned(),
             frames: None,
         }
+    }
+
+    fn sized(max_width: u32, width: u32, format: RenditionFormat) -> RenditionRecord {
+        RenditionRecord {
+            max_width,
+            width,
+            ..rendition(format)
+        }
+    }
+
+    /// A tombstone answers only the URLs that resolved to its row: its own
+    /// profile, or a profile that falls back to its actual width.
+    #[test]
+    fn a_tombstone_answers_only_the_width_it_was_resolved_at() {
+        let stored = [
+            sized(320, 320, RenditionFormat::Webp),
+            sized(640, 640, RenditionFormat::Webp),
+        ];
+        let stored: Vec<_> = stored.iter().collect();
+        let pruned = [PrunedRendition {
+            max_width: 640,
+            width: 640,
+            pruned_at: 7,
+        }];
+        assert_eq!(super::pruned_here(&stored, &pruned, 640), Some(7));
+        assert_eq!(
+            super::pruned_here(&stored, &pruned, 320),
+            None,
+            "w320 never had the format"
+        );
+        assert_eq!(
+            super::pruned_here(&stored, &pruned, 800),
+            Some(7),
+            "w800 falls back to the 640 px rows"
+        );
+        assert_eq!(
+            super::pruned_here(&stored, &pruned, 500),
+            None,
+            "w500 falls back to the 320 px rows"
+        );
+        assert_eq!(super::pruned_here(&stored, &pruned, 100), None);
+
+        // A profile capped below its width by a narrow source shares the
+        // actual width, and so does the fallback to it.
+        let narrow = [sized(320, 300, RenditionFormat::Webp)];
+        let narrow: Vec<_> = narrow.iter().collect();
+        let capped = [PrunedRendition {
+            max_width: 640,
+            width: 300,
+            pruned_at: 9,
+        }];
+        assert_eq!(super::pruned_here(&narrow, &capped, 640), Some(9));
+        assert_eq!(super::pruned_here(&narrow, &capped, 320), None);
+        assert_eq!(super::pruned_here(&narrow, &capped, 400), Some(9));
     }
 
     #[test]
@@ -8287,6 +8521,8 @@ mod tests {
             "/api/v1/documents",
             "/api/v1/formats",
             "/api/v1/images",
+            "/api/v1/images/prune-renditions",
+            "/api/v1/images/prune-renditions/{job_id}",
             "/api/v1/images/re-render",
             "/api/v1/images/re-render/{job_id}",
             "/api/v1/images/{id}/renditions",

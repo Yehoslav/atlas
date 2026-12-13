@@ -8,6 +8,15 @@ versioned independently of the Atlas service and its releases are tagged
 
 ## [Unreleased]
 
+### Added
+
+- `pruneRenditionsDryRun()`, `pruneRenditions()`, and `pruneRenditionsJob()`
+  for `POST /api/v1/images/prune-renditions` and its job status route.
+- `PruneOptions`, `PruneResult`, `PruneDryRun`, `PruneStarted`, and
+  `PruneJob` types, the optional `details` of `ErrorDetail`, and the
+  `generation_pruned`, `rendition_pruned`, `invalid_target`, `invalid_limit`,
+  `conflicting_prune_modes`, and `current_generation` error codes.
+
 ### Changed
 
 - Target Atlas API compatibility marker `3` (`ATLAS_API = 3`).
