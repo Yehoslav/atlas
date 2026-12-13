@@ -311,18 +311,18 @@ export class AtlasClient {
    * @param {import("./types.js").PruneOptions & {signal?: AbortSignal}} options
    * @returns {Promise<import("./types.js").PruneDryRun>}
    */
-  async pruneRenditions(options) {
+  async pruneRenditionsDryRun(options) {
     return /** @type {Promise<import("./types.js").PruneDryRun>} */ (
       this.#pruneRequest(options, true)
     );
   }
 
   /**
-   * Start a detached job that deletes what `pruneRenditions()` reports.
+   * Start a detached job that deletes what `pruneRenditionsDryRun()` reports.
    * @param {import("./types.js").PruneOptions & {signal?: AbortSignal}} options
    * @returns {Promise<import("./types.js").PruneStarted>}
    */
-  async pruneRenditionsApply(options) {
+  async pruneRenditions(options) {
     return /** @type {Promise<import("./types.js").PruneStarted>} */ (
       this.#pruneRequest(options, false)
     );

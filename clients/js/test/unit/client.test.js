@@ -162,8 +162,8 @@ test("camelCase prune options map to the wire contract", async () => {
     bodies.push(JSON.parse(String(init.body)));
     return Response.json({ job_id: "job-id", next: null }, { status: 202 });
   });
-  await atlas.pruneRenditions({ ids: ["asset-id"], generations: [1, 2] });
-  await atlas.pruneRenditionsApply({
+  await atlas.pruneRenditionsDryRun({ ids: ["asset-id"], generations: [1, 2] });
+  await atlas.pruneRenditions({
     after: "cursor",
     limit: 10,
     pruneUnconfiguredFormats: true,

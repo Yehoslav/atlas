@@ -143,15 +143,15 @@ export class AtlasClient {
      * @param {import("./types.d.ts").PruneOptions & {signal?: AbortSignal}} options
      * @returns {Promise<import("./types.d.ts").PruneDryRun>}
      */
-    pruneRenditions(options: import("./types.d.ts").PruneOptions & {
+    pruneRenditionsDryRun(options: import("./types.d.ts").PruneOptions & {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").PruneDryRun>;
     /**
-     * Start a detached job that deletes what `pruneRenditions()` reports.
+     * Start a detached job that deletes what `pruneRenditionsDryRun()` reports.
      * @param {import("./types.d.ts").PruneOptions & {signal?: AbortSignal}} options
      * @returns {Promise<import("./types.d.ts").PruneStarted>}
      */
-    pruneRenditionsApply(options: import("./types.d.ts").PruneOptions & {
+    pruneRenditions(options: import("./types.d.ts").PruneOptions & {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").PruneStarted>;
     /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").PruneJob>} */

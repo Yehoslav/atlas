@@ -10,7 +10,7 @@ versioned independently of the Atlas service and its releases are tagged
 
 ### Added
 
-- `pruneRenditions()`, `pruneRenditionsApply()`, and `pruneRenditionsJob()`
+- `pruneRenditionsDryRun()`, `pruneRenditions()`, and `pruneRenditionsJob()`
   for `POST /api/v1/images/prune-renditions` and its job status route.
 - `PruneOptions`, `PruneResult`, `PruneDryRun`, `PruneStarted`, and
   `PruneJob` types, the optional `details` of `ErrorDetail`, and the

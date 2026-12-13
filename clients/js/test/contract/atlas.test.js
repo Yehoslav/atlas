@@ -233,9 +233,9 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
   assert.equal(renderJob.progress.re_encoded, 1);
 
   const prune = { ids: [image.id], generations: [image.generation] };
-  const dryRun = await atlas.pruneRenditions(prune);
+  const dryRun = await atlas.pruneRenditionsDryRun(prune);
   assert.equal(dryRun.results[0]?.outcome, "would_prune");
-  const pruneStarted = await atlas.pruneRenditionsApply(prune);
+  const pruneStarted = await atlas.pruneRenditions(prune);
   const pruneJob = await waitForPrune(atlas, pruneStarted.job_id);
   assert.equal(pruneJob.results[0]?.outcome, "pruned");
   assert.equal(pruneJob.results[0]?.files, dryRun.results[0]?.files);
