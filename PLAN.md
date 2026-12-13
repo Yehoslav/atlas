@@ -532,7 +532,10 @@ collections.
   superseded generations and of unconfigured formats. A dry run by default;
   `"dry_run": false` answers `202` with a `job_id`, polled at
   `GET /api/v1/images/prune-renditions/{job_id}`. Pruned URLs answer `410`
-  `generation_pruned` or `rendition_pruned`.
+  `generation_pruned` or `rendition_pruned`. Still images only: animations
+  and documents are refused with `asset_not_found`. Extending it to
+  animations must leave poster rows out of unconfigured-format pruning,
+  because a poster is JPEG or PNG regardless of `rendition_formats`.
 - `POST /api/v1/images?async=true` — the image upload with conversion
   detached: intake and refusal stay synchronous, the answer is `202` with the
   reserved `id` and a `job_id`, and `GET /api/v1/uploads/{job_id}` reports

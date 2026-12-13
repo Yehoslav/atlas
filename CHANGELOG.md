@@ -28,7 +28,8 @@ before this file was added are described by their git tags.
   configured. It is a dry run unless `"dry_run": false` is sent, which starts
   a job polled at `GET /api/v1/images/prune-renditions/{job_id}`. The
   original, the current generation's configured formats and the bare URL are
-  never touched.
+  never touched. Still images only: an animation or a document fails with
+  `asset_not_found`.
 - A pruned generation answers `410 generation_pruned` and a pruned format
   `410 rendition_pruned`, with `Cache-Control: no-store`. An error body may
   now carry a `details` object; the field is additive and the compatibility

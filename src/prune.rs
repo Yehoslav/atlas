@@ -420,6 +420,9 @@ async fn inspect(
     id: &AssetId,
     target: &Target,
 ) -> Result<(u32, Plan), PruneResult> {
+    // Still images only. An animation's poster rows are JPEG or PNG whatever
+    // `rendition_formats` says, so unconfigured-format pruning would take
+    // them; pruning animations needs a plan that leaves posters out.
     let inventory = match state.store.prune_inventory(id).await {
         Ok(Some(inventory)) if inventory.kind == Some(Kind::Image) => inventory,
         Ok(_) => {

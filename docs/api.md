@@ -617,7 +617,11 @@ finished just before a restart reports `unchanged` when the job resumes.
 Pruning only deletes renditions. The original is never touched, and nothing is
 re-encoded or created, so pruning is allowed below the free-space floor.
 Trashed and purged images are skipped; a pinned image is pruned like any
-other. A pruned generation is gone for good: a later re-encode writes a new,
+other. Pruning covers still images only: an animation or a document, named in
+`ids`, fails with `asset_not_found`, and a walk passes over them. An
+animation's poster is always JPEG or PNG, whatever `rendition_formats` says,
+so unconfigured-format pruning must never select poster rows if animations
+are ever brought in. A pruned generation is gone for good: a later re-encode writes a new,
 higher generation instead of reusing its number. Restoring a backup taken
 before the prune brings the data back.
 

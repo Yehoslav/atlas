@@ -227,6 +227,10 @@ Placed at `examples/family-album/`.
       #55: `POST /api/v1/images/prune-renditions` removes unconfigured formats
       and named superseded generations when the consumer asks, after a dry
       run, and the pruned URLs answer `410` instead of breaking silently.
+      Still images only; animations and documents are refused.
+- [ ] **Prune animations.** If pruning is extended to animations, poster
+      rows must stay out of unconfigured-format pruning: a poster is JPEG or
+      PNG whatever `rendition_formats` says.
 
 ## Things that got through, and why
 
