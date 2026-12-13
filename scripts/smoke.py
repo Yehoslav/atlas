@@ -552,7 +552,7 @@ def check_api(checks: Checks) -> None:
         "  documents get none", formats["documents"]["generates_renditions"], False
     )
 
-    print("\n== summary and srcset ==", flush=True)
+    print("\n== summary ==", flush=True)
     summary = checks.request("GET", "/api/v1/summary")[1]
     checks.ok("summary images", summary["images"]["count"], 1)
     checks.ok("summary documents", summary["documents"]["count"], 2)
@@ -560,14 +560,6 @@ def check_api(checks: Checks) -> None:
     # its assets against the configuration in one request.
     checks.ok(
         "summary reports the widths", summary["rendition_widths"], [320, 640, 960, 1280]
-    )
-    srcset = checks.request("GET", f"/api/v1/images/{image_id}/srcset")[1]
-    checks.ok("srcset candidates", len(srcset["srcset"].split(", ")), 4)
-    checks.true("srcset width descriptors", " 320w" in srcset["srcset"])
-    checks.ok(
-        "srcset on a document",
-        checks.request("GET", f"/api/v1/images/{document_id}/srcset")[0],
-        404,
     )
 
     print("\n== generating the renditions an asset is missing ==", flush=True)
@@ -597,7 +589,7 @@ def check_api(checks: Checks) -> None:
     # old one keeps its bytes, and the asset id does not change.
     checks.ok(
         "the URLs name a generation",
-        refreshed["srcset"]["src"],
+        refreshed["renditions"][-1]["url"],
         f"/media/{image_id}/w1280?g=1",
     )
     old_url = f"/media/{image_id}/w320?g=1"
@@ -608,7 +600,10 @@ def check_api(checks: Checks) -> None:
     checks.ok("re-encoded", status, 200)
     checks.ok("  the same asset", re_encoded["id"], image_id)
     checks.ok("  the next generation", re_encoded["generation"], 2)
-    checks.true("  the srcset names it", "?g=2 " in re_encoded["srcset"]["srcset"])
+    checks.true(
+        "  the renditions name it",
+        all(r["url"].endswith("?g=2") for r in re_encoded["renditions"]),
+    )
     status, after = checks.request("GET", old_url, raw=True, token=None)
     checks.ok("  the old URL still serves", status, 200)
     checks.ok("  with the same bytes", after == before, True)
@@ -1071,7 +1066,6 @@ def check_example_client(checks: Checks, port: int) -> None:
         "client listing returns what it uploaded",
         any(entry["id"] == image.id for entry in listing["assets"]),
     )
-    checks.ok("client srcset", len(client.srcset(image.id)["srcset"].split(", ")), 4)
 
     def fetched(collection: str, asset_id: str) -> Any:
         asset = client.get_asset(collection, asset_id)

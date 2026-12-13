@@ -215,17 +215,8 @@ export type UploadJob = {
     asset: Asset | null;
 };
 export type SrcsetEntry = {
-    max_width: number;
     width: number;
-    height: number;
     url: string;
-    bytes: Partial<Record<RenditionFormat, number>>;
-};
-export type Srcset = {
-    src: string;
-    srcset?: string | null | undefined;
-    entries: SrcsetEntry[];
-    generation: number;
 };
 export type RenditionRefresh = {
     id: string;
@@ -233,7 +224,6 @@ export type RenditionRefresh = {
     widths: number[];
     added: number[];
     renditions: Rendition[];
-    srcset: Srcset;
 };
 export type ReRenderItem = {
     id: string;

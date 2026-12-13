@@ -352,20 +352,6 @@ class AtlasClient:
         self._raise_for_status(response)
         return response.json()
 
-    def srcset(self, asset_id: str, widths: str = "320,640,960,1280") -> dict:
-        """The `src`/`srcset` Atlas built, described by real output widths.
-
-        Every consumer would otherwise have to learn that a srcset descriptor
-        is the width that was produced while the URL keeps the profile.
-        """
-        response = self._send(
-            "GET",
-            f"/api/v1/images/{asset_id}/srcset?widths={widths}",
-            headers=self._headers(),
-        )
-        self._raise_for_status(response)
-        return response.json()
-
     def states(self, asset_ids: list[str]) -> dict[str, AssetState]:
         """Lifecycle state for ids the caller already knows, in one call.
 
