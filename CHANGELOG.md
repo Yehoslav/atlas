@@ -11,12 +11,12 @@ before this file was added are described by their git tags.
 ### Added
 
 - An `animations` collection for GIF, animated WebP and animated AVIF, and
-  APNG where the running ImageMagick reads it: `POST|GET /api/v1/animations`,
-  `GET /api/v1/animations/{id}/srcset` and
-  `POST /api/v1/animations/{id}/renditions`. Each width gets animated WebP and
-  AVIF renditions and a first-frame poster in JPEG or PNG, served at
+  APNG where the running ImageMagick reads it: `POST|GET /api/v1/animations`
+  and `POST /api/v1/animations/{id}/renditions`. Each width gets animated
+  WebP and AVIF renditions and a first-frame poster in JPEG or PNG, served at
   `/media/{id}/poster/w{width}`. A bare animation URL whose `Accept` names no
-  animated format serves the poster.
+  animated format serves the poster. Asset metadata and the renditions answer
+  list the posters under `animation.posters`.
 - A startup probe that round-trips each animated format through the running
   ImageMagick; `GET /api/v1/formats` reports what it proved.
 - `ATLAS_MAX_ANIMATION_FRAMES` (300), `ATLAS_MAX_ANIMATION_PIXELS`
@@ -28,7 +28,16 @@ before this file was added are described by their git tags.
 
 - `422 multi_frame_unsupported` now points to `/api/v1/animations`. GIF is
   accepted there alone; `images` and `documents` still answer `415`. All of
-  this is additive, so the compatibility marker stays 2.
+  this is additive.
+
+### Removed
+
+- **Breaking:** the API compatibility marker is now `3`.
+  `GET /api/v1/images/{id}/srcset` is removed, along with the `srcset` field
+  of the `POST /api/v1/images/{id}/renditions` answer. It returned only
+  relative URLs, so it could not serve a site on another domain, and every
+  fact it carried is already in the asset's `renditions`: build the `srcset`
+  from those.
 
 ## [0.1.0-alpha.5] - 2026-12-06
 

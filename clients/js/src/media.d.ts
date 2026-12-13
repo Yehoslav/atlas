@@ -28,8 +28,9 @@ export function mediaUrl({ id, width, generation, format, mediaBaseUrl, }: {
     mediaBaseUrl?: string | URL;
 }): string;
 /**
- * Build `srcset` from Atlas entries. The descriptor is the actual output width,
- * not the requested profile width.
+ * Build `srcset` from an asset's renditions. The descriptor is the actual
+ * output width, not the requested profile width, and profiles that resolve to
+ * the same width share one candidate.
  *
  * @param {import("./types.d.ts").SrcsetEntry[]} entries
  * @param {{mediaBaseUrl?: string | URL}} [options]

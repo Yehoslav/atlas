@@ -43,7 +43,6 @@ export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.
  * @typedef {import("./types.js").SettingsResponse} SettingsResponse
  * @typedef {import("./types.js").SettingsValues} SettingsValues
  * @typedef {import("./types.js").StateResponse} StateResponse
- * @typedef {import("./types.js").Srcset} Srcset
  * @typedef {import("./types.js").SrcsetEntry} SrcsetEntry
  * @typedef {import("./types.js").SummaryCollection} SummaryCollection
  * @typedef {import("./types.js").SummaryResponse} SummaryResponse

@@ -50,8 +50,9 @@ export function mediaUrl({
 }
 
 /**
- * Build `srcset` from Atlas entries. The descriptor is the actual output width,
- * not the requested profile width.
+ * Build `srcset` from an asset's renditions. The descriptor is the actual
+ * output width, not the requested profile width, and profiles that resolve to
+ * the same width share one candidate.
  *
  * @param {import("./types.js").SrcsetEntry[]} entries
  * @param {{mediaBaseUrl?: string | URL}} [options]
@@ -61,15 +62,18 @@ export function buildSrcset(entries, { mediaBaseUrl = "" } = {}) {
   if (!Array.isArray(entries)) {
     throw new TypeError("srcset entries must be an array.");
   }
-  return entries
-    .map((entry) => {
-      assertPositiveInteger(entry.width, "entry width");
-      if (typeof entry.url !== "string" || !entry.url.startsWith("/media/")) {
-        throw new TypeError("Each srcset entry must have an Atlas media URL.");
-      }
-      return `${withBase(mediaBaseUrl, entry.url)} ${entry.width}w`;
-    })
-    .join(", ");
+  const seen = new Set();
+  const candidates = [];
+  for (const entry of entries) {
+    assertPositiveInteger(entry.width, "entry width");
+    if (typeof entry.url !== "string" || !entry.url.startsWith("/media/")) {
+      throw new TypeError("Each srcset entry must have an Atlas media URL.");
+    }
+    if (seen.has(entry.width)) continue;
+    seen.add(entry.width);
+    candidates.push(`${withBase(mediaBaseUrl, entry.url)} ${entry.width}w`);
+  }
+  return candidates.join(", ");
 }
 
 /**

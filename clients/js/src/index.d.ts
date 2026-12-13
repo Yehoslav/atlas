@@ -103,11 +103,6 @@ export class AtlasClient {
     uploadJob(jobId: string, { signal }?: {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").UploadJob>;
-    /** @param {string} id @param {{widths?: number[], signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").Srcset>} */
-    srcset(id: string, { widths, signal }?: {
-        widths?: number[];
-        signal?: AbortSignal;
-    }): Promise<import("./types.d.ts").Srcset>;
     /**
      * Add missing profiles, or re-encode into a new generation.
      * @param {string} id
@@ -255,7 +250,7 @@ export class AtlasClient {
         format?: import("./types.d.ts").RenditionFormat;
     }): string;
     /**
-     * Build a srcset from Atlas entries, using this client's media base.
+     * Build a srcset from an asset's renditions, using this client's media base.
      * @param {import("./types.d.ts").SrcsetEntry[]} entries
      * @returns {string}
      */
@@ -306,5 +301,5 @@ export function assertCompatible(ready: {
     api?: number;
     minAtlasVersion?: string;
 }): true;
-export const ATLAS_API: 2;
+export const ATLAS_API: 3;
 export const MIN_ATLAS_VERSION: "0.1.0-alpha.5";

@@ -32,16 +32,19 @@ test("media URL helpers can add a separate public base", () => {
 
 test("srcset descriptors use actual rendition width rather than profile width", () => {
   assert.equal(
-    buildSrcset([
-      {
-        max_width: 640,
-        width: 500,
-        height: 300,
-        url: "/media/asset-id/w640?g=2",
-        bytes: { webp: 100 },
-      },
-    ]),
+    buildSrcset([{ width: 500, url: "/media/asset-id/w640?g=2" }]),
     "/media/asset-id/w640?g=2 500w",
+  );
+});
+
+test("srcset keeps one candidate per actual width", () => {
+  assert.equal(
+    buildSrcset([
+      { width: 320, url: "/media/asset-id/w320?g=1" },
+      { width: 500, url: "/media/asset-id/w640?g=1" },
+      { width: 500, url: "/media/asset-id/w960?g=1" },
+    ]),
+    "/media/asset-id/w320?g=1 320w, /media/asset-id/w640?g=1 500w",
   );
 });
 

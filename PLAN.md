@@ -102,18 +102,17 @@ media files and media metadata only.
   content-addressed, so the same bytes return the same asset, and uploading
   again under a new id leaves every reference a consumer holds pointing at a
   tombstone. So the widths are reported (`GET /api/v1/summary`) and both are
-  reported at `/readyz`, the `srcset` endpoint defaults to the configured
-  widths rather than to a hardcoded list, and an authenticated operation
-  generates the widths and formats an asset is missing.
+  reported at `/readyz`, and an authenticated operation generates the widths
+  and formats an asset is missing.
 - That operation *adds* renditions and never replaces one. A public URL that
   changes its bytes is a lie to every cache that holds it, and the pages that
   reference it would keep the old copy for as long as their cache policy
   says. The bytes behind a URL the API hands out are therefore fixed, and a
   re-render that changed them would break the promise the rest of the design
   rests on. What the operation repairs is the mistake this exists for: a width
-  the site needs that the asset does not have. A srcset never names a profile
-  the asset is only falling back for, because adding it would change what that
-  URL serves.
+  the site needs that the asset does not have. An asset never lists a profile
+  it is only falling back for, because adding it would change what that URL
+  serves.
 - An encoding that turned out to be bad is corrected with a new *generation*,
   not by re-encoding in place and not with a new asset id. The asset carries a
   generation that starts at 1, the rendition URLs the API hands out name it
@@ -282,9 +281,7 @@ would each be the moment the core started interpreting what it owns nothing of.
 
 Mutations and rendition requests are typed: `POST /api/v1/images`,
 `GET|DELETE /api/v1/{kind}/{id}`, `POST /api/v1/{kind}/{id}/restore`,
-`PUT /api/v1/{kind}/{id}/pin`, `POST /api/v1/{kind}/actions`, and
-`GET /api/v1/images/{id}/srcset` and `GET /api/v1/animations/{id}/srcset`,
-which simply have no documents equivalent.
+`PUT /api/v1/{kind}/{id}/pin` and `POST /api/v1/{kind}/actions`.
 Read-only queries a consumer makes over a mixed set stay uniform:
 `POST /api/v1/assets/state` for batch drift repair, `GET /api/v1/trash`,
 `GET /api/v1/summary`. Public media URLs are untyped: `/media/{id}/original`
@@ -496,11 +493,6 @@ collections.
   waits at most 30 seconds for requests already in flight and answers
   `503 restore_busy` otherwise. Jobs from the replaced database stop, and jobs
   carried by the bundle resume.
-- `GET /api/v1/images/{id}/srcset` — authenticated `srcset` for one image, one
-  candidate per distinct actual output width, described by the width actually
-  produced. Without a `widths` parameter it describes the instance's
-  configured widths. Structured `entries` repeat each candidate with the
-  profile width and the per-format sizes behind its negotiated URL.
 - `POST /api/v1/images/{id}/renditions` — authenticated generation of the
   renditions an asset is missing, under the same asset id; with
   `{"re_encode": true}`, a re-encode of every rendition as a new generation.
@@ -547,9 +539,10 @@ server-only authenticated API entrypoint, and a separate browser-safe media
 URL/`srcset` entrypoint. TypeScript declarations are generated from JSDoc and
 published alongside the source for npm and JSR.
 
-The client targets `api: 2` and Atlas `0.1.0-alpha.5` or newer within that API
+The client targets `api: 3` and Atlas `0.1.0-alpha.5` or newer within that API
 marker. The `0.1.x` client line remains documented as targeting `api: 1`; the
-`0.2.x` line moves to `api: 2` and wraps live settings and token management.
+`0.2.x` line moves to `api: 2` and wraps live settings and token management;
+the next line moves to `api: 3`, where the srcset routes are gone.
 The client exposes the existing route contract, preserves the API error
 envelope, supports caller-supplied abort signals, and performs no implicit
 retries, env loading, token persistence or caching. The client has independent
