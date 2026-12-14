@@ -61,7 +61,14 @@ changes; update them when the planned scope or operational behavior changes.
 ## Scope discipline
 
 - Do not add an admin UI, video transcoding, document rendering/OCR, object
-  storage, a persistent job queue, or multi-instance support unless requested.
+  storage, an external or distributed job queue/scheduler, or multi-instance
+  support unless requested. In-process async jobs whose state lives in SQLite
+  (async image uploads, re-renders, and rendition prunes) are in scope.
+- Keep async work on the shared contract: validate the request before
+  accepting it, answer `202` with a `job_id` once durable state is written,
+  detach the run from the request, resume unfinished work after a restart,
+  use the shared conversion bounds, and retain finished job rows only on the
+  trash-retention window. Document the job lifecycle and terminal states.
 - Update `PLAN.md` when a user-approved scope decision changes.
 - New source files and substantial changes should include focused tests for
   meaningful behavior, especially upload limits, media validation, and storage

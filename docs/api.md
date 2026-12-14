@@ -337,15 +337,17 @@ can be stored whole and served untouched instead of being re-encoded.
   attached — a disconnect, timeout or reload cannot cancel it. Async accepts
   the same `ids` batch (up to 1000 items) or a whole-collection walk (with an
   optional `after`; `limit` does not apply, because a job processes its whole
-  selection). Poll `GET /api/v1/images/re-render/{job_id}` for `state`
+  selection, and a walk covering more than 1000 live images is refused with
+  `400 too_many_ids`). Poll `GET /api/v1/images/re-render/{job_id}` for `state`
   (`queued`, `running`, `completed`, `failed`), `progress` (`total`,
   `processed`, `re_encoded`, `skipped`, `failed`) and `results`: one entry per
   selected asset with its `outcome`, its `generation` when known, and a
   structured `error` for failures. Job rows are SQLite state, so results
   survive an Atlas restart; a job interrupted mid-run is picked up at startup
-  from its pending items; finished jobs are pruned after the trash retention
-  window. A job-level `error` is set only in the `failed` state — per-image
-  failures are results, not job failures.
+  from its pending items; finished jobs are pruned after
+  `ATLAS_TRASH_RETENTION_DAYS` and then answer `404 job_not_found`. A
+  job-level `error` is set only in the `failed` state — per-image failures are
+  results, not job failures.
 - `GET /api/v1/images/re-render/{job_id}` — authenticated status of one
   re-render job, as described above. An unknown or malformed id is `404
   job_not_found`.
@@ -360,6 +362,13 @@ can be stored whole and served untouched instead of being re-encoded.
   `asset` a synchronous upload would have answered with, and on `failed` the
   `error` it would have answered with. An unknown or malformed id is `404
   job_not_found`.
+
+Async job ids are opaque and all three job families keep durable rows that are
+retained until `ATLAS_TRASH_RETENTION_DAYS` after reaching a terminal state;
+queued and running jobs are never pruned. A pruned job id answers `404
+job_not_found`, the same as an id Atlas never issued. There is no job-list or
+cancellation route yet, so a caller that loses a `job_id` cannot recover it
+through the API.
 
 Uploads are content-addressed within their collection. If the exact bytes are
 already live there, nothing is written or converted and the response is `200`
@@ -596,8 +605,9 @@ the `job_id` and, for a walk, the `next` cursor. Poll
 (`total`, `processed`, `pruned`, `unchanged`, `skipped`, `failed`, `files`,
 `bytes`) and the same per-image `results`, with `pruned` in place of
 `would_prune`. Jobs share the re-render lifecycle: SQLite rows, resumed at
-startup, deleted after the trash retention window. An image whose prune
-finished just before a restart reports `unchanged` when the job resumes.
+startup, deleted after `ATLAS_TRASH_RETENTION_DAYS` and then answering `404
+job_not_found`. An image whose prune finished just before a restart reports
+`unchanged` when the job resumes.
 
 Pruning only deletes renditions. The original is never touched, and nothing is
 re-encoded or created, so pruning is allowed below the free-space floor.
@@ -804,8 +814,9 @@ curl -X POST \
   Use `asset.id` from the poll, not the `id` from the `202`, in your records.
 - **A restart does not lose the upload.** The original is kept until the job
   finishes; a job interrupted mid-conversion converts again at startup and is
-  published once, under the same id. Finished jobs are pruned after the trash
-  retention window.
+  published once, under the same id. Finished jobs are pruned after
+  `ATLAS_TRASH_RETENTION_DAYS`, after which the job id answers `404
+  job_not_found`.
 - **The queue is bounded.** At most 200 accepted uploads may wait to convert.
   Past that an async upload is `503 upload_queue_full`, checked before the body
   is read; a synchronous upload is not affected. Conversions run under the same
@@ -890,9 +901,14 @@ and `GET`/`PATCH /api/v1/settings` return `500` until it is fixed. `DELETE
 if that is also invalid, restore a valid file or remove `settings.toml` by
 hand before restarting.
 
-A change to widths or formats does not rewrite existing assets. Use
-`POST /api/v1/images/{id}/renditions` for the formats or widths an asset is
-missing, or a re-render for a new generation. The managed file is instance
+A change to widths or formats does not rewrite existing assets. A conversion
+that has already begun generating renditions keeps the widths and formats it
+started with; an async upload still queued for a conversion permit, or a
+later image of a re-render or prune job, uses the values in force when it
+starts. Jobs snapshot their selected assets at creation, not their
+configuration, so changing settings during a long job can affect later items.
+Use `POST /api/v1/images/{id}/renditions` for the formats or widths an asset
+is missing, or a re-render for a new generation. The managed file is instance
 configuration, not media: it is not included in backup bundles. A restore
 reports configuration differences such as different rendition widths but does
 not rewrite the target instance's live settings; assets from the bundle may
@@ -1052,7 +1068,7 @@ row as a tombstone with `purged_at`. Atlas can then still tell "deleted" from
 and `GET /api/v1/images/{id}` reports `state: "purged"`. Rendition rows go with
 the bytes, so a tombstone does not advertise URLs that would resolve to
 nothing. Purge runs at startup and, at most once an hour, after an upload;
-there is no scheduler and no job queue.
+purge itself is not an async job and has no scheduler of its own.
 
 Pins are the one hint Atlas has about consumer content. Register an asset that
 a published post still uses and Atlas will never purge it.
@@ -1113,7 +1129,7 @@ stay answerable.
 
 Scheduling is deliberately outside Atlas. A systemd timer or cron job can call
 `POST /api/v1/backups`, download the archive, and prune old bundles; Atlas
-adds no scheduler and no job queue for this. Encryption at rest, remote object
+adds no scheduler or backup job for this. Encryption at rest, remote object
 storage, and incremental bundles are out of scope.
 
 ### If a consumer and Atlas have drifted

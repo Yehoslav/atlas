@@ -144,9 +144,10 @@ media files and media metadata only.
   disconnect or timeout cannot cancel accepted work. Status and per-asset
   results are polled by id and survive a restart; jobs interrupted mid-run are
   claimed again at startup and continue from their pending items, with
-  `expect_generation` making an interrupted conversion harmless to redo. Job
-  rows are pruned on the trash retention window, the same bounded-metadata
-  bargain. This is deliberately not a job queue in the scheduler sense: one
+  `expect_generation` making an interrupted conversion harmless to redo.
+  Terminal job rows (re-render, async upload and prune) are pruned on the
+  trash retention window, the same bounded-metadata bargain. This is
+  deliberately not a job queue in the scheduler sense: one
   process runs its own accepted work under the same conversion bounds as
   everything else, with no external queue and no multi-instance coordination —
   those remain deferred.
@@ -628,7 +629,8 @@ below its configured free-space floor. A missing `Accept` header or a wildcard
 still uses the conventional fallback. Two `404` codes separate "no such asset"
 (`asset_not_found`) from "that asset holds no rendition this narrow"
 (`rendition_not_found`, which lists the stored widths); a third
-(`job_not_found`) covers an unknown re-render or upload job id, a fourth
+(`job_not_found`) covers an unknown or already-pruned re-render, prune or upload
+job id, a fourth
 (`poster_not_found`) a poster asked of an asset that is not an animation, and `503
 upload_queue_full` refuses an async upload past the queue cap. Metadata that records a
 file that is not on disk is a `500`, not a `404`: the request was valid and
@@ -754,9 +756,9 @@ do with media, and only a consumer with its own content database can answer.
   delivering MP4/WebM untouched is implemented; anything that needs to decode
   or re-encode the video is still a different product.
 - Remote object storage, multiple service instances, multi-tenancy, and
-  distributed job queues. In-process re-render jobs and async upload
-  conversions with SQLite state are implemented; a scheduler that coordinates
-  across instances is not.
+  distributed job queues. In-process re-render, async upload and prune jobs
+  with SQLite state are implemented; a scheduler that coordinates across
+  instances is not.
 - Animated HEIC sequences and animated JPEG XL. The `animations` collection
   leaves them out by policy, whatever a build round-trips: ImageMagick loses
   HEIC sequence delays, and animated JPEG XL is outside the first version.

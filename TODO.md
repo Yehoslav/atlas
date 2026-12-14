@@ -198,12 +198,12 @@ Placed at `examples/family-album/`.
 - [ ] **Asynchronous animation uploads.** `?async=true` on
       `POST /api/v1/animations` is a `400 async_not_supported`: the async path
       inspects and converts as an image. Add it when a consumer uploads
-      animations large enough to time out a request.
+      animations large enough to time out a request. Tracked in #58.
 - [ ] **Animations in the bulk re-render walk.** `POST /api/v1/images/re-render`
       stays images-only; a single animation re-encodes through
-      `POST /api/v1/animations/{id}/renditions`.
+      `POST /api/v1/animations/{id}/renditions`. Tracked in #58.
 - [ ] **The JavaScript client.** `clients/js/` has no animations methods yet,
-      and its compatibility marker is unchanged.
+      and its compatibility marker is unchanged. Tracked in #62.
 
 ### Rendition generations
 
@@ -230,7 +230,16 @@ Placed at `examples/family-album/`.
       Still images only; animations and documents are refused.
 - [ ] **Prune animations.** If pruning is extended to animations, poster
       rows must stay out of unconfigured-format pruning: a poster is JPEG or
-      PNG whatever `rendition_formats` says.
+      PNG whatever `rendition_formats` says. Tracked in #58.
+
+### Async jobs
+
+- [ ] **List and cancel async jobs, and report all job families in summary.**
+      Tracked in #60.
+- [ ] **Unify async job states, errors, and polling headers.** Tracked in #63.
+- [ ] **Return a continuation cursor for async re-render walks over 1000
+      images.** Tracked in #61.
+- [ ] **Snapshot conversion configuration per operation/job.** Tracked in #59.
 
 ## Things that got through, and why
 

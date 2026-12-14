@@ -90,6 +90,22 @@ Changing `conversion_concurrency` replaces the semaphore. Conversions already
 in flight finish under the old limit, so total concurrency can briefly exceed
 the new value.
 
+Changing `variant_widths` or `rendition_formats` does not rewrite existing
+assets or alter a conversion that has already begun generating renditions:
+that conversion keeps the widths and formats it started with. An async upload
+still waiting for a conversion permit, and each later image of a re-render or
+prune job, uses the values in force when it starts; because jobs snapshot
+their selected assets at creation, a settings change during a long job can
+affect later items but not the selection. Use
+`POST /api/v1/images/{id}/renditions` to add missing widths or formats, or a
+re-render for a new generation.
+
+`trash_retention_days` bounds finished async jobs as well as trashed assets:
+terminal upload, re-render, and prune jobs are deleted once they have been
+finished longer than this window, while queued or running jobs are never
+deleted. A deleted job id then answers `404 job_not_found`, the same as an
+unknown id.
+
 ```toml
 # atlas.toml
 listen_addr = "127.0.0.1:3000"
@@ -151,7 +167,7 @@ Environment variables override the file, which is useful for per-host values:
 | `ATLAS_MAX_ANIMATION_PIXELS` | 24,000,000 | Decoded pixels across all of an animation's frames; `0` is refused |
 | `ATLAS_ANIMATION_PROCESSING_TIMEOUT_SECS` | 120 | Total processing limit per animation |
 | `ATLAS_CONVERSION_CONCURRENCY` | `1` | Concurrent image conversions (1–8) |
-| `ATLAS_TRASH_RETENTION_DAYS` | 30 | Days a trashed asset and a finished re-render job are kept before purge |
+| `ATLAS_TRASH_RETENTION_DAYS` | 30 | Days a trashed asset and a finished async job (upload, re-render or prune) are kept before deletion |
 
 An animation is also held to `ATLAS_MAX_IMAGE_PIXELS` and
 `ATLAS_MAX_IMAGE_DIMENSION` frame by frame, and to the image byte limit. The
