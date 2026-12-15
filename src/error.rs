@@ -2,14 +2,15 @@ use axum::{Json, http::StatusCode, response::IntoResponse};
 use serde::Serialize;
 
 /// What kind of failure an error represents, shared by logging and async job
-/// orchestration. Client input problems stay job-local; transient failures
-/// warrant a retry; global failures indicate a host or process-wide dependency
-/// problem. Only global failures with a named pause reason stop new async
-/// uploads; an unclassified internal error still fails only its own job.
+/// orchestration. Client input problems are job-local; transient failures
+/// warrant a retry; job-local internal failures fail only their own job; and
+/// global failures indicate a host or process-wide dependency problem. Only
+/// global failures with a named pause reason stop new async uploads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FailureClass {
     Input,
     Transient,
+    JobLocal,
     Global,
 }
 
@@ -56,6 +57,7 @@ pub struct ApiError {
     cause: Option<String>,
     pause_reason: Option<UploadPauseReason>,
     no_store: bool,
+    logged: bool,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -96,6 +98,7 @@ impl ApiError {
             cause: None,
             pause_reason: None,
             no_store: false,
+            logged: false,
         }
     }
 
@@ -379,30 +382,69 @@ impl ApiError {
         self.code
     }
 
-    /// An unclassified internal error. It logs at error level but does not
-    /// pause async uploads: only the named process-wide causes do.
+    /// An unclassified internal error. It logs at error level when
+    /// constructed so errors that never become HTTP responses are not
+    /// silent, but it does not pause async uploads: only the named
+    /// process-wide causes do.
     pub fn internal(error: impl std::fmt::Display) -> Self {
-        Self::new(
+        let cause = error.to_string();
+        tracing::error!(error = %cause, "request failed");
+        let mut api = Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
             "The request could not be completed.",
         )
         .with_class(FailureClass::Global)
-        .with_cause(error.to_string())
+        .with_cause(cause);
+        api.logged = true;
+        api
     }
 
-    /// An internal error raised while touching storage during conversion,
-    /// retained as a process-wide failure for orchestration and logs while
-    /// the client still sees a generic `500 internal_error`.
-    pub(crate) fn conversion_io(error: impl std::fmt::Display) -> Self {
-        Self::new(
+    /// An internal error raised while touching storage during conversion.
+    /// Disk-full, quota and read-only failures are process-wide and pause
+    /// async uploads; other I/O errors fail only the individual job. The
+    /// client still sees a generic `500 internal_error`.
+    pub(crate) fn conversion_io(error: std::io::Error) -> Self {
+        let cause = error.to_string();
+        let process_wide = matches!(
+            error.kind(),
+            std::io::ErrorKind::StorageFull
+                | std::io::ErrorKind::QuotaExceeded
+                | std::io::ErrorKind::ReadOnlyFilesystem
+        );
+        tracing::error!(error = %cause, "conversion I/O failed");
+        let mut api = Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
             "The request could not be completed.",
         )
-        .with_class(FailureClass::Global)
-        .with_pause_reason(UploadPauseReason::ConversionIo)
-        .with_cause(error.to_string())
+        .with_class(if process_wide {
+            FailureClass::Global
+        } else {
+            FailureClass::JobLocal
+        })
+        .with_cause(cause);
+        if process_wide {
+            api.pause_reason = Some(UploadPauseReason::ConversionIo);
+        }
+        api.logged = true;
+        api
+    }
+
+    /// A job-local conversion failure that did not come from an I/O error,
+    /// such as a job whose kept original disappeared before it converted.
+    pub(crate) fn conversion_local(error: impl std::fmt::Display) -> Self {
+        let cause = error.to_string();
+        tracing::error!(error = %cause, "conversion failed");
+        let mut api = Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "The request could not be completed.",
+        )
+        .with_class(FailureClass::JobLocal)
+        .with_cause(cause);
+        api.logged = true;
+        api
     }
 
     /// An internal error coming from the metadata store. Its SQLite kind
@@ -440,15 +482,18 @@ impl IntoResponse for ApiError {
         let class = self.class;
         let cause = self.cause;
         let no_store = self.no_store;
-        match class {
-            FailureClass::Input => {
-                tracing::warn!(%status, code, %detail, ?cause, "API request rejected")
-            }
-            FailureClass::Transient => {
-                tracing::warn!(%status, code, %detail, ?cause, "API request failed transiently")
-            }
-            FailureClass::Global => {
-                tracing::error!(%status, code, %detail, ?cause, "API request failed")
+        let logged = self.logged;
+        if !logged {
+            match class {
+                FailureClass::Input => {
+                    tracing::warn!(%status, code, %detail, ?cause, "API request rejected")
+                }
+                FailureClass::Transient => {
+                    tracing::warn!(%status, code, %detail, ?cause, "API request failed transiently")
+                }
+                FailureClass::JobLocal | FailureClass::Global => {
+                    tracing::error!(%status, code, %detail, ?cause, "API request failed")
+                }
             }
         }
         let response = ErrorResponse {

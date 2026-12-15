@@ -68,15 +68,17 @@ impl StoreError {
     }
 
     /// Whether a store failure is process-wide rather than a transient busy
-    /// signal. SQLite's full/read-only/I/O/corrupt/NOMEM codes and our own
-    /// integrity failures cannot be fixed by retrying this request.
+    /// signal or a job-local error. SQLite's full/read-only/I/O/corrupt/NOMEM
+    /// codes and our own integrity failures cannot be fixed by retrying this
+    /// request; unrecognised SQLite codes stay job-local rather than pausing
+    /// every upload.
     pub fn failure_class(&self) -> FailureClass {
         match self {
             Self::Database(sqlx::Error::PoolTimedOut) => FailureClass::Transient,
             Self::Database(sqlx::Error::Database(error)) => error
                 .code()
                 .map(|code| sqlite_failure_class(&code))
-                .unwrap_or(FailureClass::Global),
+                .unwrap_or(FailureClass::JobLocal),
             Self::Database(_) | Self::Migration(_) | Self::Corrupt(_) | Self::ForeignKeys(_) => {
                 FailureClass::Global
             }
@@ -101,7 +103,9 @@ fn sqlite_primary_code(code: &str) -> Option<i32> {
 fn sqlite_failure_class(code: &str) -> FailureClass {
     match sqlite_primary_code(code) {
         Some(5 | 6) => FailureClass::Transient,
-        _ => FailureClass::Global,
+        // FULL, READONLY, IOERR, CORRUPT, CANTOPEN, NOTADB, NOMEM.
+        Some(7 | 8 | 10 | 11 | 13 | 14 | 26) => FailureClass::Global,
+        _ => FailureClass::JobLocal,
     }
 }
 
@@ -3827,7 +3831,12 @@ mod tests {
             duplicate.as_database_error().unwrap().code().unwrap(),
             "1555"
         );
-        assert!(!StoreError::Database(duplicate).is_transient());
+        let duplicate = StoreError::Database(duplicate);
+        assert!(!duplicate.is_transient());
+        assert_eq!(
+            duplicate.failure_class(),
+            crate::error::FailureClass::JobLocal
+        );
     }
 
     #[test]
@@ -3841,10 +3850,17 @@ mod tests {
                 "{code}"
             );
         }
-        for code in ["7", "8", "10", "11", "13", "26", "1546"] {
+        for code in ["7", "8", "10", "11", "13", "14", "26", "1546"] {
             assert_eq!(
                 super::sqlite_failure_class(code),
                 FailureClass::Global,
+                "{code}"
+            );
+        }
+        for code in ["1", "19", "21", "1555"] {
+            assert_eq!(
+                super::sqlite_failure_class(code),
+                FailureClass::JobLocal,
                 "{code}"
             );
         }

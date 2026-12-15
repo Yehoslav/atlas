@@ -53,8 +53,9 @@ before this file was added are described by their git tags.
 - Async upload failures are classified for logging and orchestration. A
   job-local corrupt or over-limit input fails only its own job, while the first
   process-wide failure (storage full, unwritable store, three consecutive
-  processor spawn failures, or conversion I/O) logs once and pauses async
-  upload processing: new `?async=true` intake and active upload polls answer
+  processor spawn failures, or a disk-full or read-only conversion I/O
+  failure) logs once and pauses async upload processing: new `?async=true`
+  intake and active upload polls answer
   `503 upload_processing_paused` (without `Retry-After`, since the pause clears
   only on restart), queued jobs keep their originals, and
   `summary.jobs.upload_paused` reports the reason category. A restart clears

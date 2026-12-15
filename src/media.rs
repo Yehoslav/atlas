@@ -3,7 +3,10 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     process::{Output, Stdio},
-    sync::{LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -75,6 +78,9 @@ pub struct ImageProcessor {
     timeout: Duration,
     animation_limits: AnimationLimits,
     animation_support: AnimationSupport,
+    /// Shared with [`crate::AppState`]: cleared when a command runs and
+    /// returns, even if the image itself ends up rejected.
+    processor_failure_streak: Option<Arc<AtomicU32>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -169,6 +175,7 @@ impl ImageProcessor {
             timeout,
             animation_limits: AnimationLimits::default(),
             animation_support: AnimationSupport::default(),
+            processor_failure_streak: None,
         }
     }
 
@@ -180,6 +187,19 @@ impl ImageProcessor {
     pub fn with_animation_support(mut self, support: AnimationSupport) -> Self {
         self.animation_support = support;
         self
+    }
+
+    pub(crate) fn with_processor_failure_streak(mut self, streak: Arc<AtomicU32>) -> Self {
+        self.processor_failure_streak = Some(streak);
+        self
+    }
+
+    /// A run of ImageMagick returned, so the process started successfully
+    /// even if it rejected the bytes or exited nonzero.
+    fn clear_processor_failures(&self) {
+        if let Some(streak) = &self.processor_failure_streak {
+            streak.store(0, Ordering::Relaxed);
+        }
     }
 
     pub fn animation_support(&self) -> &AnimationSupport {
@@ -237,6 +257,7 @@ impl ImageProcessor {
             .await
             .map_err(|_| MediaError::TimedOut)?
             .map_err(MediaError::ProcessUnavailable)?;
+        self.clear_processor_failures();
         if !output.status.success() {
             return Err(MediaError::ProcessFailed);
         }
@@ -289,6 +310,7 @@ impl ImageProcessor {
             .await
             .map_err(|_| MediaError::TimedOut)?
             .map_err(MediaError::ProcessUnavailable)?;
+        self.clear_processor_failures();
         if !output.status.success() {
             return Err(MediaError::ProcessFailed);
         }
@@ -552,6 +574,7 @@ impl ImageProcessor {
             .await
             .map_err(|_| MediaError::TimedOut)?
             .map_err(MediaError::ProcessUnavailable)?;
+        self.clear_processor_failures();
         if !output.status.success() {
             tracing::warn!(status = %output.status, "ImageMagick rejected or failed to process an upload");
             return Err(MediaError::ProcessFailed);

@@ -206,12 +206,13 @@ media files and media metadata only.
   `Retry-After`, processor unavailability is `503 processor_unavailable` with
   `Retry-After`, and conversion I/O keeps a generic `500 internal_error` with
   the cause only in logs. A job-local failure fails only that upload. A single
-  processor spawn failure is transient and resets on a successful conversion;
-  three consecutive async spawn failures count as a global failure. The first
-  global failure — storage full or below its floor, a store write failure that
-  cannot recover (`SQLITE_FULL`/`READONLY`/`IOERR`/`CORRUPT`/`NOTADB`/`NOMEM`),
-  repeated ImageMagick spawn failures, or conversion I/O — logs once with the
-  affected-job count and
+  processor spawn failure is transient and resets as soon as ImageMagick
+  starts successfully; three consecutive async spawn failures count as a
+  global failure. The first global failure — storage full or below its floor,
+  a store write failure that cannot recover
+  (`SQLITE_FULL`/`READONLY`/`IOERR`/`CORRUPT`/`NOTADB`/`NOMEM`), repeated
+  ImageMagick spawn failures, or a disk-full, quota, or read-only conversion
+  I/O failure — logs once with the affected-job count and
   sets an in-memory pause: new async intake and active upload polls answer
   `503 upload_processing_paused` without `Retry-After` (the pause clears only
   on restart), and jobs waiting on `upload_job_slots` stay queued with their

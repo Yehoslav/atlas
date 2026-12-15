@@ -226,7 +226,8 @@ async fn apply(state: &AppState) -> Result<(), ApiError> {
         next.max_image_pixels,
         next.max_image_dimension,
         next.magick_timeout,
-    );
+    )
+    .with_processor_failure_streak(state.processor_failure_streak());
     processor
         .verify_formats(&next.rendition_formats)
         .await

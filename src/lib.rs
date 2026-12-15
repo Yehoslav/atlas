@@ -163,6 +163,7 @@ impl AppState {
         // `-profile` takes a file, so the embedded profile is written out.
         let srgb_profile = config.data_dir.join("sRGB.icc");
         tokio::fs::write(&srgb_profile, media::SRGB_PROFILE).await?;
+        let processor_failure_streak = Arc::new(AtomicU32::new(0));
         let image_processor = ImageProcessor::new(
             config.magick_bin.clone(),
             srgb_profile,
@@ -187,7 +188,8 @@ impl AppState {
         );
         let image_processor = image_processor
             .with_animation_limits(animation_limits(&config))
-            .with_animation_support(animation_support);
+            .with_animation_support(animation_support)
+            .with_processor_failure_streak(processor_failure_streak.clone());
 
         let conversion_concurrency = config.conversion_concurrency;
         let state = Self {
@@ -208,7 +210,7 @@ impl AppState {
             max_pending_render_jobs: api::MAX_PENDING_RENDER_JOBS,
             max_async_re_render_walk_items: api::MAX_ASYNC_RE_RENDER_IDS,
             upload_pause: Arc::new(std::sync::RwLock::new(None)),
-            processor_failure_streak: Arc::new(AtomicU32::new(0)),
+            processor_failure_streak,
             shutdown: tokio_util::sync::CancellationToken::new(),
             last_purge: Arc::new(Mutex::new(None)),
             backup_lock: Arc::new(Mutex::new(())),
@@ -318,6 +320,10 @@ impl AppState {
         self.image_processor.load_full()
     }
 
+    pub(crate) fn processor_failure_streak(&self) -> Arc<AtomicU32> {
+        self.processor_failure_streak.clone()
+    }
+
     pub(crate) fn conversion_slots(&self) -> Arc<Semaphore> {
         (*self.conversion_slots.load_full()).clone()
     }
@@ -341,11 +347,6 @@ impl AppState {
         self.processor_failure_streak
             .fetch_add(1, Ordering::Relaxed)
             + 1
-    }
-
-    /// A conversion succeeded, so the processor failure streak is over.
-    pub(crate) fn clear_processor_failures(&self) {
-        self.processor_failure_streak.store(0, Ordering::Relaxed);
     }
 
     /// Stop new async upload conversions after a process-wide failure.

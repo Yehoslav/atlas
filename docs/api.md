@@ -830,8 +830,11 @@ time limit is `503 processing_timeout` with `Retry-After`, because load may
 be the cause and retrying can succeed — not `422 invalid_media`. An unavailable
 ImageMagick binary is `503 processor_unavailable` with `Retry-After`; a single
 spawn failure is transient, and three consecutive async spawn failures pause
-processing. A conversion I/O failure is the generic `500 internal_error`; the
-internal cause is logged but never exposed in the response. Synchronous
+processing; any successful ImageMagick start resets the count. A conversion
+I/O failure is the generic `500 internal_error`; only disk-full, quota, or
+read-only conditions pause async processing, while other I/O errors fail only
+the individual job. The internal cause is logged but never exposed in the
+response. Synchronous
 uploads, `/renditions`, and async upload job results all use these same
 mappings. A timeout recorded on an async upload leaves a terminal `failed` job:
 `Retry-After` says a new request may work later, not that Atlas queued a retry,
@@ -879,9 +882,9 @@ curl -X POST \
   data volume full or below its floor, the metadata store unable to accept
   writes (`SQLITE_FULL`, `SQLITE_READONLY`, `SQLITE_IOERR`, `SQLITE_CORRUPT`,
   `SQLITE_NOTADB`, `SQLITE_NOMEM`), three consecutive ImageMagick spawn
-  failures, or a conversion I/O failure — trips an in-memory pause on the
-  first occurrence, logs that cause once with the affected job count, and
-  stops queued upload jobs before they convert. New `?async=true` requests answer `503 upload_processing_paused`
+  failures, or a disk-full, quota, or read-only conversion I/O failure — trips
+  an in-memory pause on the first occurrence, logs that cause once with the
+  affected job count, and stops queued upload jobs before they convert. New `?async=true` requests answer `503 upload_processing_paused`
   with the reason category (`storage_full`, `store_unavailable`,
   `processor_unavailable`, or `conversion_io`) and `Cache-Control: no-store`,
   but no `Retry-After`, before their body is read; `upload_queue_full` remains

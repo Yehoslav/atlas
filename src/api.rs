@@ -3483,7 +3483,7 @@ async fn process_re_render_items(
                         cause = error.cause(),
                         "could not re-encode an image: transient failure"
                     ),
-                    FailureClass::Global => tracing::error!(
+                    FailureClass::JobLocal | FailureClass::Global => tracing::error!(
                         asset = %id,
                         code = error.code(),
                         error = error.detail(),
@@ -3877,7 +3877,7 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                         job = %job_id, asset = %id, code = ?code, error = ?message,
                         ?cause, "job item failed transiently"
                     ),
-                    FailureClass::Global => tracing::error!(
+                    FailureClass::JobLocal | FailureClass::Global => tracing::error!(
                         job = %job_id, asset = %id, code = ?code, error = ?message,
                         ?cause, "job item failed"
                     ),
@@ -4228,6 +4228,13 @@ async fn report_upload_failure(state: &AppState, job_id: &str, error: &ApiError)
             cause,
             "async upload failed transiently"
         ),
+        FailureClass::JobLocal => tracing::error!(
+            job = %job_id,
+            code = error.code(),
+            error = error.detail(),
+            cause,
+            "async upload failed without pausing processing"
+        ),
         FailureClass::Global => match error.pause_reason() {
             Some(reason) => {
                 if !state.pause_upload_processing(reason, job_id, cause).await {
@@ -4459,7 +4466,7 @@ async fn convert_and_promote(
     let file_name = format!("original.{}", job.source_format.extension());
     let original = state.upload_job_dir(&job.id).join(&file_name);
     if fs::symlink_metadata(&original).await.is_err() {
-        return Err(ApiError::conversion_io(format!(
+        return Err(ApiError::conversion_local(format!(
             "upload job {} lost its original before it converted",
             job.id
         )));
@@ -4527,10 +4534,7 @@ async fn convert_and_promote(
     }
     .await;
     let (dimensions, renditions) = match staged {
-        Ok(converted) => {
-            state.clear_processor_failures();
-            converted
-        }
+        Ok(converted) => converted,
         Err(error) => {
             let _ = fs::remove_dir_all(&staging_dir).await;
             return Err(error);
@@ -11375,15 +11379,23 @@ mod tests {
         super::report_upload_failure(&state, "internal-job", &internal).await;
         assert_eq!(state.upload_pause_reason(), None);
 
-        let io = super::map_media_error(
+        let local_io = super::map_media_error(
             MediaError::Io(std::io::Error::other("disk went away")),
             Kind::Image,
         );
-        super::report_upload_failure(&state, "io-job", &io).await;
-        assert_eq!(
-            state.upload_pause_reason(),
-            Some(UploadPauseReason::ConversionIo)
+        assert_eq!(local_io.failure_class(), FailureClass::JobLocal);
+        super::report_upload_failure(&state, "local-io-job", &local_io).await;
+        assert_eq!(state.upload_pause_reason(), None);
+
+        let full_io = super::map_media_error(
+            MediaError::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "disk full",
+            )),
+            Kind::Image,
         );
+        assert_eq!(full_io.failure_class(), FailureClass::Global);
+        super::report_upload_failure(&state, "full-io-job", &full_io).await;
         assert_eq!(
             state.upload_pause_reason(),
             Some(UploadPauseReason::ConversionIo)
@@ -11403,14 +11415,14 @@ mod tests {
     }
 
     /// One processor spawn failure is transient; repeated consecutive
-    /// failures pause the queue, and a successful conversion resets the
-    /// streak.
+    /// failures pause the queue, and any ImageMagick run that starts resets
+    /// the streak, even when it rejects the bytes.
     #[tokio::test]
     async fn repeated_processor_spawn_failures_pause_uploads() {
         use crate::{
             error::{FailureClass, UploadPauseReason},
             media::MediaError,
-            model::Kind,
+            model::{Kind, SourceFormat},
         };
 
         let directory = tempfile::tempdir().unwrap();
@@ -11435,7 +11447,19 @@ mod tests {
         super::report_upload_failure(&state, "spawn-2", &error).await;
         assert_eq!(state.upload_pause_reason(), None);
 
-        state.clear_processor_failures();
+        let corrupt = directory.path().join("corrupt.png");
+        tokio::fs::write(&corrupt, b"not an image").await.unwrap();
+        let staging = directory.path().join("staging");
+        tokio::fs::create_dir_all(&staging).await.unwrap();
+        let result = state
+            .image_processor()
+            .inspect(&corrupt, SourceFormat::Png, &staging)
+            .await;
+        assert!(
+            !matches!(result, Err(MediaError::ProcessUnavailable(_))),
+            "the corrupt input should reach ImageMagick: {result:?}"
+        );
+
         super::report_upload_failure(&state, "spawn-3", &error).await;
         super::report_upload_failure(&state, "spawn-4", &error).await;
         assert_eq!(state.upload_pause_reason(), None);
@@ -14373,7 +14397,23 @@ mod tests {
         .await;
         check(
             super::map_media_error(
-                MediaError::Io(std::io::Error::other("simulated disk failure")),
+                MediaError::Io(std::io::Error::other("simulated job I/O failure")),
+                Kind::Image,
+            ),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "The request could not be completed.",
+            FailureClass::JobLocal,
+            None,
+            Some("simulated job I/O failure"),
+        )
+        .await;
+        check(
+            super::map_media_error(
+                MediaError::Io(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "simulated disk full",
+                )),
                 Kind::Image,
             ),
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -14381,7 +14421,23 @@ mod tests {
             "The request could not be completed.",
             FailureClass::Global,
             Some(UploadPauseReason::ConversionIo),
-            Some("simulated disk failure"),
+            Some("simulated disk full"),
+        )
+        .await;
+        check(
+            super::map_media_error(
+                MediaError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ReadOnlyFilesystem,
+                    "simulated read-only filesystem",
+                )),
+                Kind::Image,
+            ),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "The request could not be completed.",
+            FailureClass::Global,
+            Some(UploadPauseReason::ConversionIo),
+            Some("simulated read-only filesystem"),
         )
         .await;
         check(
