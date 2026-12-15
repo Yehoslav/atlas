@@ -7,6 +7,7 @@ use sqlx::{
 };
 
 use crate::{
+    error::FailureClass,
     ident::AssetId,
     model::{
         AssetRecord, AssetState, Frames, Kind, RenditionFormat, RenditionRecord, SourceFormat,
@@ -59,13 +60,48 @@ impl StoreError {
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Database(sqlx::Error::PoolTimedOut) => true,
-            // Extended result codes carry the primary code in the low byte.
             Self::Database(sqlx::Error::Database(error)) => error
                 .code()
-                .and_then(|code| code.parse::<i32>().ok())
-                .is_some_and(|code| matches!(code & 0xff, 5 | 6)),
+                .is_some_and(|code| sqlite_failure_class(&code) == FailureClass::Transient),
             _ => false,
         }
+    }
+
+    /// Whether a store failure is process-wide rather than a transient busy
+    /// signal. SQLite's full/read-only/I/O/corrupt/NOMEM codes and our own
+    /// integrity failures cannot be fixed by retrying this request.
+    pub fn failure_class(&self) -> FailureClass {
+        match self {
+            Self::Database(sqlx::Error::PoolTimedOut) => FailureClass::Transient,
+            Self::Database(sqlx::Error::Database(error)) => error
+                .code()
+                .map(|code| sqlite_failure_class(&code))
+                .unwrap_or(FailureClass::Global),
+            Self::Database(_) | Self::Migration(_) | Self::Corrupt(_) | Self::ForeignKeys(_) => {
+                FailureClass::Global
+            }
+        }
+    }
+
+    pub fn is_storage_full(&self) -> bool {
+        match self {
+            Self::Database(sqlx::Error::Database(error)) => error
+                .code()
+                .is_some_and(|code| sqlite_primary_code(&code) == Some(13)),
+            _ => false,
+        }
+    }
+}
+
+/// Extended SQLite result codes carry the primary code in the low byte.
+fn sqlite_primary_code(code: &str) -> Option<i32> {
+    code.parse::<i32>().ok().map(|code| code & 0xff)
+}
+
+fn sqlite_failure_class(code: &str) -> FailureClass {
+    match sqlite_primary_code(code) {
+        Some(5 | 6) => FailureClass::Transient,
+        _ => FailureClass::Global,
     }
 }
 
@@ -3774,7 +3810,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.as_database_error().unwrap().code().unwrap(), "13");
-        assert!(!StoreError::Database(error).is_transient());
+        let full = StoreError::Database(error);
+        assert!(!full.is_transient());
+        assert!(full.is_storage_full());
+        assert_eq!(full.failure_class(), crate::error::FailureClass::Global);
 
         let duplicate = sqlx::query(
             "INSERT INTO assets (id, source_format, bytes, sha256, created_at)
@@ -3789,6 +3828,26 @@ mod tests {
             "1555"
         );
         assert!(!StoreError::Database(duplicate).is_transient());
+    }
+
+    #[test]
+    fn sqlite_write_failure_codes_classify_global_and_transient() {
+        use crate::error::FailureClass;
+
+        for code in ["5", "6", "517", "261"] {
+            assert_eq!(
+                super::sqlite_failure_class(code),
+                FailureClass::Transient,
+                "{code}"
+            );
+        }
+        for code in ["7", "8", "10", "11", "13", "26", "1546"] {
+            assert_eq!(
+                super::sqlite_failure_class(code),
+                FailureClass::Global,
+                "{code}"
+            );
+        }
     }
 
     #[tokio::test]

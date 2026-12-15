@@ -495,18 +495,18 @@ test("token wrappers map creation options and revoke by public id", async () => 
   assert.equal(requests[2]?.headers.get("authorization"), "Bearer secret");
 });
 
-test("assertCompatible requires API 4 and an alpha.5-or-later server", () => {
-  assert.equal(assertCompatible({ api: 4, version: "0.1.0-alpha.5" }), true);
+test("assertCompatible requires API 5 and an alpha.5-or-later server", () => {
+  assert.equal(assertCompatible({ api: 5, version: "0.1.0-alpha.5" }), true);
   assert.equal(
-    assertCompatible({ api: 4, version: "0.1.0-alpha.10" }),
+    assertCompatible({ api: 5, version: "0.1.0-alpha.10" }),
     true,
   );
   assert.throws(
-    () => assertCompatible({ api: 3, version: "0.1.0-alpha.5" }),
-    /expected api 4/,
+    () => assertCompatible({ api: 4, version: "0.1.0-alpha.5" }),
+    /expected api 5/,
   );
   assert.throws(
-    () => assertCompatible({ api: 4, version: "0.1.0-alpha.4" }),
+    () => assertCompatible({ api: 5, version: "0.1.0-alpha.4" }),
     /older than the minimum/,
   );
 });

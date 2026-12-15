@@ -1,6 +1,50 @@
 use axum::{Json, http::StatusCode, response::IntoResponse};
 use serde::Serialize;
 
+/// What kind of failure an error represents, shared by logging and async job
+/// orchestration. Client input problems stay job-local; transient failures
+/// warrant a retry; global failures indicate a host or process-wide dependency
+/// problem. Only global failures with a named pause reason stop new async
+/// uploads; an unclassified internal error still fails only its own job.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FailureClass {
+    Input,
+    Transient,
+    Global,
+}
+
+/// Why async upload processing was paused. The category is safe to show to
+/// clients; the concrete cause stays in logs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UploadPauseReason {
+    StorageFull,
+    StoreUnavailable,
+    ProcessorUnavailable,
+    ConversionIo,
+}
+
+impl UploadPauseReason {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::StorageFull => "storage_full",
+            Self::StoreUnavailable => "store_unavailable",
+            Self::ProcessorUnavailable => "processor_unavailable",
+            Self::ConversionIo => "conversion_io",
+        }
+    }
+
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::StorageFull => "the data volume is full (storage_full)",
+            Self::StoreUnavailable => "the metadata store cannot accept writes (store_unavailable)",
+            Self::ProcessorUnavailable => {
+                "the image processor is unavailable (processor_unavailable)"
+            }
+            Self::ConversionIo => "a conversion I/O error occurred (conversion_io)",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
@@ -8,6 +52,10 @@ pub struct ApiError {
     detail: String,
     details: Option<serde_json::Value>,
     retry_after: Option<u32>,
+    class: FailureClass,
+    cause: Option<String>,
+    pause_reason: Option<UploadPauseReason>,
+    no_store: bool,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -28,13 +76,59 @@ pub(crate) struct ErrorDetail {
 
 impl ApiError {
     pub fn new(status: StatusCode, code: &'static str, detail: impl Into<String>) -> Self {
+        let class = if status.is_client_error() {
+            FailureClass::Input
+        } else if matches!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+        ) {
+            FailureClass::Transient
+        } else {
+            FailureClass::Global
+        };
         Self {
             status,
             code,
             detail: detail.into(),
             details: None,
             retry_after: None,
+            class,
+            cause: None,
+            pause_reason: None,
+            no_store: false,
         }
+    }
+
+    pub(crate) fn with_class(mut self, class: FailureClass) -> Self {
+        self.class = class;
+        self
+    }
+
+    pub(crate) fn with_cause(mut self, cause: impl Into<String>) -> Self {
+        self.cause = Some(cause.into());
+        self
+    }
+
+    pub(crate) fn with_pause_reason(mut self, reason: UploadPauseReason) -> Self {
+        self.pause_reason = Some(reason);
+        self
+    }
+
+    pub(crate) fn with_no_store(mut self) -> Self {
+        self.no_store = true;
+        self
+    }
+
+    pub(crate) fn failure_class(&self) -> FailureClass {
+        self.class
+    }
+
+    pub(crate) fn pause_reason(&self) -> Option<UploadPauseReason> {
+        self.pause_reason
+    }
+
+    pub(crate) fn cause(&self) -> Option<&str> {
+        self.cause.as_deref()
     }
 
     /// Attach machine-readable facts to the error body.
@@ -178,6 +272,18 @@ impl ApiError {
         )
     }
 
+    /// The decoded image is larger than the configured dimension or pixel
+    /// limits. Distinct from [`Self::too_large`], which is about the uploaded
+    /// bytes: telling a caller to shrink a file that is only too large after
+    /// decoding sends them in the wrong direction.
+    pub fn image_too_large() -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "image_too_large",
+            "The image's decoded dimensions or pixel count exceed the configured limits.",
+        )
+    }
+
     pub fn unsupported(detail: impl Into<String>) -> Self {
         Self::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -186,12 +292,15 @@ impl ApiError {
         )
     }
 
+    /// The image processor could not be started. One spawn failure is
+    /// transient; repeated failures pause async processing in orchestration.
     pub fn unavailable(detail: impl Into<String>) -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "processor_unavailable",
             detail,
         )
+        .with_class(FailureClass::Transient)
     }
 
     /// The data volume is below the configured free-space floor.
@@ -208,6 +317,8 @@ impl ApiError {
                 "The data directory has {free_bytes} bytes free, below the configured minimum of {min_free_bytes}; free up space and retry."
             ),
         )
+        .with_class(FailureClass::Global)
+        .with_pause_reason(UploadPauseReason::StorageFull)
     }
 
     pub fn invalid(detail: impl Into<String>) -> Self {
@@ -268,13 +379,54 @@ impl ApiError {
         self.code
     }
 
+    /// An unclassified internal error. It logs at error level but does not
+    /// pause async uploads: only the named process-wide causes do.
     pub fn internal(error: impl std::fmt::Display) -> Self {
-        tracing::error!(%error, "request failed");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
             "The request could not be completed.",
         )
+        .with_class(FailureClass::Global)
+        .with_cause(error.to_string())
+    }
+
+    /// An internal error raised while touching storage during conversion,
+    /// retained as a process-wide failure for orchestration and logs while
+    /// the client still sees a generic `500 internal_error`.
+    pub(crate) fn conversion_io(error: impl std::fmt::Display) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "The request could not be completed.",
+        )
+        .with_class(FailureClass::Global)
+        .with_pause_reason(UploadPauseReason::ConversionIo)
+        .with_cause(error.to_string())
+    }
+
+    /// An internal error coming from the metadata store. Its SQLite kind
+    /// decides whether retrying could help or the whole process must pause.
+    pub(crate) fn store(error: crate::store::StoreError) -> Self {
+        let class = error.failure_class();
+        let pause_reason = if class == FailureClass::Global {
+            Some(if error.is_storage_full() {
+                UploadPauseReason::StorageFull
+            } else {
+                UploadPauseReason::StoreUnavailable
+            })
+        } else {
+            None
+        };
+        let mut api = Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "The request could not be completed.",
+        )
+        .with_class(class)
+        .with_cause(error.to_string());
+        api.pause_reason = pause_reason;
+        api
     }
 }
 
@@ -285,9 +437,19 @@ impl IntoResponse for ApiError {
         let detail = self.detail;
         let details = self.details;
         let retry_after = self.retry_after;
-        match status.is_server_error() {
-            true => tracing::error!(%status, code, %detail, "API request failed"),
-            false => tracing::warn!(%status, code, %detail, "API request rejected"),
+        let class = self.class;
+        let cause = self.cause;
+        let no_store = self.no_store;
+        match class {
+            FailureClass::Input => {
+                tracing::warn!(%status, code, %detail, ?cause, "API request rejected")
+            }
+            FailureClass::Transient => {
+                tracing::warn!(%status, code, %detail, ?cause, "API request failed transiently")
+            }
+            FailureClass::Global => {
+                tracing::error!(%status, code, %detail, ?cause, "API request failed")
+            }
         }
         let response = ErrorResponse {
             error: ErrorDetail {
@@ -326,6 +488,12 @@ impl IntoResponse for ApiError {
                 );
             }
             _ => {}
+        }
+        if no_store {
+            response.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
         }
         response
     }

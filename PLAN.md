@@ -150,8 +150,9 @@ media files and media metadata only.
   `GET /api/v1/jobs/{job_id}`, and cancelled while active at
   `POST /api/v1/jobs/{job_id}/cancel`. An in-flight item may finish and record
   its result, but remaining items are not started; cancelling an upload
-  removes its kept original. `GET /api/v1/summary` counts every job family by state and reports
-  stale active jobs. Jobs interrupted mid-run are claimed again at startup and
+  removes its kept original. `GET /api/v1/summary` counts every job family by
+  state, reports stale active jobs, and exposes whether async upload processing
+  is paused and why. Jobs interrupted mid-run are claimed again at startup and
   continue from their pending items, with `expect_generation` making an
   interrupted conversion harmless to redo. Terminal job rows are pruned on the
   trash retention window, the same bounded-metadata bargain. This is
@@ -198,6 +199,26 @@ media files and media metadata only.
   to convert and do not take the flag. The original is the one thing an async
   upload keeps on disk outside the asset directories, and only while its job
   is active.
+
+  Conversion failures are classified as client input, transient, or global
+  and keep distinct contracts: decoded dimension/pixel limits are
+  `413 image_too_large`, timeouts are `503 processing_timeout` with
+  `Retry-After`, processor unavailability is `503 processor_unavailable` with
+  `Retry-After`, and conversion I/O keeps a generic `500 internal_error` with
+  the cause only in logs. A job-local failure fails only that upload. A single
+  processor spawn failure is transient and resets on a successful conversion;
+  three consecutive async spawn failures count as a global failure. The first
+  global failure — storage full or below its floor, a store write failure that
+  cannot recover (`SQLITE_FULL`/`READONLY`/`IOERR`/`CORRUPT`/`NOTADB`/`NOMEM`),
+  repeated ImageMagick spawn failures, or conversion I/O — logs once with the
+  affected-job count and
+  sets an in-memory pause: new async intake and active upload polls answer
+  `503 upload_processing_paused` without `Retry-After` (the pause clears only
+  on restart), and jobs waiting on `upload_job_slots` stay queued with their
+  originals instead of converting.
+  A restart clears the pause and resumes active upload jobs; synchronous
+  uploads and documents keep working while paused. Transient store busy/locked
+  and pool-timeout failures stay within the existing bounded retry.
 - Renditions are converted to sRGB through the source's embedded ICC profile
   before metadata is stripped, so a Display P3 phone photo keeps its colours
   instead of being relabelled. The target is a compact sRGB profile embedded in
@@ -543,7 +564,10 @@ collections.
   detached: intake and refusal stay synchronous, the answer is `202` with the
   reserved `id` and a `job_id`, and `GET /api/v1/uploads/{job_id}` reports
   `queued`/`running`, `completed` with the asset, `failed` with the structured
-  error, or `cancelled`.
+  error, or `cancelled`. A process-wide failure pauses async processing:
+  intake and active upload polls answer `503 upload_processing_paused` without
+  `Retry-After`, `summary.jobs.upload_paused` names the reason category, and a
+  restart clears the pause and resumes queued work.
 - `GET /api/v1/jobs` / `GET /api/v1/jobs/{job_id}` /
   `POST /api/v1/jobs/{job_id}/cancel` — authenticated unified async job
   listing, summary, and cancellation across upload, re-render, and prune jobs.
@@ -579,11 +603,12 @@ server-only authenticated API entrypoint, and a separate browser-safe media
 URL/`srcset` entrypoint. TypeScript declarations are generated from JSDoc and
 published alongside the source for npm and JSR.
 
-The client targets `api: 4` and Atlas `0.1.0-alpha.5` or newer within that API
+The client targets `api: 5` and Atlas `0.1.0-alpha.5` or newer within that API
 marker. The `0.1.x` client line remains documented as targeting `api: 1`; the
 `0.2.x` line moves to `api: 2` and wraps live settings and token management;
-the unreleased line moves through `api: 3` (srcset routes removed) and `api: 4`
-(unified async job lifecycle, summary shape, and job list/status/cancel).
+the unreleased line moves through `api: 3` (srcset routes removed), `api: 4`
+(unified async job lifecycle, summary shape, and job list/status/cancel), and
+`api: 5` (conversion failure mappings and the paused upload queue).
 The client exposes the existing route contract, preserves the API error
 envelope, supports caller-supplied abort signals, and performs no implicit
 retries, env loading, token persistence or caching. The client has independent
@@ -714,6 +739,10 @@ do with media, and only a consumer with its own content database can answer.
   modules.
 - ImageMagick failures/timeouts and database failures do not publish partial
   assets; startup cleanup handles unindexed directories left by a crash.
+  Conversion failures are classified for logging and orchestration: bad input
+  warns, timeouts are transient `503 processing_timeout`, decoded pixel or
+  dimension limits are `413 image_too_large`, and global host/dependency
+  failures error and pause new async uploads.
 - Auto-format negotiation honors `Accept` quality values, emits `Vary: Accept`,
   uses the conventional fallback for a missing header or an accepted wildcard,
   and answers `406` when the header excludes every stored representation,

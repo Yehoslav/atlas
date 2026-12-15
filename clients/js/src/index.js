@@ -65,4 +65,6 @@ export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.
  * @typedef {import("./types.js").TrashResponse} TrashResponse
  * @typedef {import("./types.js").UploadAccepted} UploadAccepted
  * @typedef {import("./types.js").UploadJob} UploadJob
+ * @typedef {import("./types.js").UploadPauseReason} UploadPauseReason
+ * @typedef {import("./types.js").UploadPaused} UploadPaused
  */

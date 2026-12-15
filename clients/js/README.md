@@ -55,7 +55,7 @@ const result = await atlas.uploadAsync("image", file, {
 let asset;
 if (isUploadAccepted(result)) {
   const job = await atlas.uploadJob(result.job_id);
-  if (job.state !== "ready" || !job.asset) {
+  if (job.state !== "completed" || !job.asset) {
     throw new Error(`Image upload ${job.state}`);
   }
   asset = job.asset;
@@ -105,7 +105,12 @@ generation or format answers `410` with `error.details`.
 `listJobs({ kind, state, limit, offset })`, `job(jobId)`, and
 `cancelJob(jobId)` cover the unified async job routes. All job families share
 `queued`, `running`, `completed`, `failed`, and `cancelled` states and return
-structured job errors.
+structured job errors. If a process-wide failure has paused upload processing,
+`uploadAsync()` and polling an active upload job throw an `AtlasError` with
+status `503` and code `upload_processing_paused` (with no `Retry-After`, since
+the pause clears only on restart); `summary().jobs.upload_paused` reports the
+reason (`storage_full`, `store_unavailable`, `processor_unavailable`, or
+`conversion_io`).
 
 Live deployment settings are available through `settings()`,
 `updateSettings(patch)`, and `deleteSettings()`. They require an
@@ -161,7 +166,7 @@ its `mediaBaseUrl`.
 
 | Client | Atlas `api` | Minimum Atlas |
 | --- | ---: | --- |
-| next (unreleased) | `4` | `0.1.0-alpha.5` |
+| next (unreleased) | `5` | `0.1.0-alpha.5` |
 | `0.2.x` | `2` | `0.1.0-alpha.5` |
 | `0.1.x` | `1` | `0.1.0-alpha.4` |
 

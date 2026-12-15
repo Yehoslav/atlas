@@ -49,7 +49,8 @@ impl fmt::Display for MediaError {
             Self::MultiFrame(detail) | Self::NotAnimated(detail) | Self::AnimationLimit(detail) => {
                 formatter.write_str(detail)
             }
-            Self::LimitExceeded => formatter.write_str("image dimensions exceed configured limits"),
+            Self::LimitExceeded => formatter
+                .write_str("image decoded dimensions or pixel count exceed configured limits"),
             Self::TimedOut => formatter.write_str("ImageMagick exceeded the configured time limit"),
             Self::ProcessUnavailable(error) | Self::Io(error) => error.fmt(formatter),
             Self::ProcessFailed => formatter.write_str("ImageMagick failed to process the image"),

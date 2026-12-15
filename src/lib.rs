@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -31,6 +31,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use error::UploadPauseReason;
 use ident::AssetId;
 use media::ImageProcessor;
 use model::AssetState;
@@ -107,6 +108,14 @@ pub struct AppState {
     /// How many live images one async re-render walk job snapshots before
     /// returning a `next` cursor for the next job.
     pub(crate) max_async_re_render_walk_items: usize,
+    /// Set once after a process-wide failure, stopping new async upload
+    /// conversions until a restart. Deliberately in memory: restarting
+    /// clears it and resumes the jobs still active in SQLite.
+    upload_pause: Arc<std::sync::RwLock<Option<UploadPauseReason>>>,
+    /// Consecutive async uploads that failed to start the processor. A single
+    /// resource-pressure spawn failure is transient; repeated ones pause the
+    /// queue. In memory like the pause itself.
+    processor_failure_streak: Arc<AtomicU32>,
     /// Cancelled when the process begins shutting down, so background work
     /// stops waiting to retry instead of holding up the exit.
     pub(crate) shutdown: tokio_util::sync::CancellationToken,
@@ -198,6 +207,8 @@ impl AppState {
             max_pending_uploads: api::MAX_PENDING_UPLOADS,
             max_pending_render_jobs: api::MAX_PENDING_RENDER_JOBS,
             max_async_re_render_walk_items: api::MAX_ASYNC_RE_RENDER_IDS,
+            upload_pause: Arc::new(std::sync::RwLock::new(None)),
+            processor_failure_streak: Arc::new(AtomicU32::new(0)),
             shutdown: tokio_util::sync::CancellationToken::new(),
             last_purge: Arc::new(Mutex::new(None)),
             backup_lock: Arc::new(Mutex::new(())),
@@ -313,6 +324,70 @@ impl AppState {
 
     pub(crate) fn upload_job_slots(&self) -> Arc<Semaphore> {
         (*self.upload_job_slots.load_full()).clone()
+    }
+
+    /// Why async upload processing is paused, if it is.
+    pub(crate) fn upload_pause_reason(&self) -> Option<UploadPauseReason> {
+        match self.upload_pause.read() {
+            Ok(pause) => *pause,
+            // A panic while setting the pause must not turn every poll and
+            // intake into a second panic; the value is a plain Copy enum.
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
+    /// Count one more consecutive async upload processor failure.
+    pub(crate) fn record_processor_failure(&self) -> u32 {
+        self.processor_failure_streak
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+    }
+
+    /// A conversion succeeded, so the processor failure streak is over.
+    pub(crate) fn clear_processor_failures(&self) {
+        self.processor_failure_streak.store(0, Ordering::Relaxed);
+    }
+
+    /// Stop new async upload conversions after a process-wide failure.
+    ///
+    /// Returns `true` only for the failure that actually set the pause, so the
+    /// caller logs the incident once; later failures are consequences of the
+    /// same condition. The affected-job count is best effort because the store
+    /// itself may be what broke.
+    pub(crate) async fn pause_upload_processing(
+        &self,
+        reason: UploadPauseReason,
+        job_id: &str,
+        cause: &str,
+    ) -> bool {
+        {
+            let mut pause = match self.upload_pause.write() {
+                Ok(pause) => pause,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if pause.is_some() {
+                return false;
+            }
+            *pause = Some(reason);
+        }
+        match self.store.active_upload_count().await {
+            Ok(affected_jobs) => tracing::error!(
+                job = %job_id,
+                reason = reason.key(),
+                cause,
+                affected_jobs,
+                "pausing async upload processing after a process-wide failure"
+            ),
+            Err(error) => tracing::error!(
+                job = %job_id,
+                reason = reason.key(),
+                cause,
+                %error,
+                "pausing async upload processing after a process-wide failure; \
+                 could not count affected jobs"
+            ),
+        }
+        true
     }
 
     pub(crate) fn asset_dir(&self, id: &AssetId) -> PathBuf {

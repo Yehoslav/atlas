@@ -19,18 +19,25 @@ versioned independently of the Atlas service and its releases are tagged
   `JobListOptions`, `JobListResponse`, and `ReRenderStarted` types, the
   optional `details` of `ErrorDetail`, and the `generation_pruned`,
   `rendition_pruned`, `invalid_target`, `invalid_limit`,
-  `conflicting_prune_modes`, `current_generation`, `job_not_cancellable`, and
-  `job_queue_full` error codes.
+  `conflicting_prune_modes`, `current_generation`, `job_not_cancellable`,
+  `job_queue_full`, `image_too_large`, `processing_timeout`, and
+  `upload_processing_paused` error codes.
+- `UploadPauseReason` and `UploadPaused` types; `summary().jobs.upload_paused`
+  is either `null` or names why async upload processing was paused.
 - `reRenderAsync()` resolves to `{ job_id, next }`; `next` continues a
   whole-collection walk when more than 1000 images remain.
 
 ### Changed
 
-- Target Atlas API compatibility marker `4` (`ATLAS_API = 4`).
+- Target Atlas API compatibility marker `5` (`ATLAS_API = 5`).
 - Async job states are now `queued`, `running`, `completed`, `failed`, or
   `cancelled` across upload, re-render, and prune jobs; job-level errors are
   structured `ErrorDetail` objects. `summary()` reports every job family
   under `jobs`.
+- Upload conversion failures use `413 image_too_large` for decoded image
+  limits and `503 processing_timeout` with `Retry-After` for timeouts; a
+  process-wide failure pauses async uploads with `503
+  upload_processing_paused`.
 - `buildSrcset()` takes an asset's `renditions` directly and keeps one
   candidate per actual width. `SrcsetEntry` is now just `{ width, url }`.
 

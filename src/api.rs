@@ -31,7 +31,7 @@ use tracing::Instrument;
 
 use crate::{
     AppState, disk,
-    error::{ApiError, ErrorResponse},
+    error::{ApiError, ErrorResponse, FailureClass, UploadPauseReason},
     filename,
     ident::AssetId,
     media::{
@@ -70,6 +70,11 @@ const MAX_ID_ATTEMPTS: usize = 5;
 const JOB_POLL_RETRY_AFTER_SECS: u32 = 1;
 /// How long a caller should wait before retrying a busy request.
 const BUSY_RETRY_AFTER_SECS: u32 = 5;
+
+/// Consecutive async uploads that fail to start ImageMagick before the queue
+/// pauses. A single spawn failure under memory or process pressure is often
+/// transient; repeated failures mean the executable or host is broken.
+const PROCESSOR_PAUSE_AFTER_FAILURES: u32 = 3;
 /// How many accepted re-render or prune jobs may wait at once, per family.
 pub(crate) const MAX_PENDING_RENDER_JOBS: usize = 200;
 
@@ -127,7 +132,7 @@ pub(super) async fn openapi(
 /// request/response field of a consumer-visible route changes or disappears —
 /// never for an additive field or route. It is a promise to be honest about
 /// breaking changes, not a promise that there are none.
-pub(crate) const API_COMPATIBILITY: u32 = 4;
+pub(crate) const API_COMPATIBILITY: u32 = 5;
 
 /// Readiness plus the contract a consumer gates a deploy on.
 ///
@@ -625,11 +630,11 @@ impl From<&StoredAsset> for TrashEntryResponse {
             headers(("Location" = String, description = "Status route for the job."), ("Retry-After" = String, description = "Suggested poll delay in seconds."), ("Cache-Control" = String, description = "Always no-store."))),
         (status = 400, description = "Invalid request.", body = ErrorResponse),
         (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
-        (status = 413, description = "The upload is larger than the limit.", body = ErrorResponse),
+        (status = 413, description = "The upload exceeds the byte limit (`upload_too_large`) or its decoded dimensions/pixel count exceed the configured limits (`image_too_large`).", body = ErrorResponse),
         (status = 415, description = "Unsupported media type.", body = ErrorResponse),
         (status = 422, description = "The bytes are not valid media.", body = ErrorResponse),
-        (status = 503, description = "At upload capacity (`upload_capacity`), or with `async=true`, the queue of uploads waiting to convert is full (`upload_queue_full`).", body = ErrorResponse,
-            headers(("Retry-After" = String, description = "Suggested retry delay in seconds."))),
+        (status = 503, description = "At upload capacity (`upload_capacity`), async queue full (`upload_queue_full`), conversion timed out (`processing_timeout`), or processor unavailable (`processor_unavailable`), which carry `Retry-After`; or async processing paused (`upload_processing_paused`), which clears only on restart and has no `Retry-After`.", body = ErrorResponse,
+            headers(("Retry-After" = String, description = "Suggested retry delay in seconds, except for `upload_processing_paused`."))),
         (status = 507, description = "The data volume is below the free-space floor.", body = ErrorResponse))
 )]
 pub(super) async fn upload_image(
@@ -675,10 +680,11 @@ pub(super) async fn upload_document(
         (status = 200, description = "The bytes are already live here; deduplicated.", body = AssetResponse),
         (status = 400, description = "Invalid request; `async` is not supported here.", body = ErrorResponse),
         (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
-        (status = 413, description = "The upload is larger than the limit.", body = ErrorResponse),
+        (status = 413, description = "The upload exceeds the byte limit (`upload_too_large`) or decoded image limits (`image_too_large`).", body = ErrorResponse),
         (status = 415, description = "A format this instance does not accept as an animation.", body = ErrorResponse),
         (status = 422, description = "A single frame, an animation past its caps, or bytes that are not valid media.", body = ErrorResponse),
-        (status = 503, description = "At upload capacity.", body = ErrorResponse),
+        (status = 503, description = "At upload capacity (`upload_capacity`), conversion timed out (`processing_timeout`), or processor unavailable (`processor_unavailable`).", body = ErrorResponse,
+            headers(("Retry-After" = String, description = "Suggested retry delay in seconds."))),
         (status = 507, description = "The data volume is below the free-space floor.", body = ErrorResponse))
 )]
 pub(super) async fn upload_animation(
@@ -702,7 +708,9 @@ pub(crate) const MAX_PENDING_UPLOADS: usize = 200;
 #[into_params(parameter_in = Query)]
 pub(super) struct UploadQuery {
     /// Images only. `true` answers `202` once intake has checked the bytes,
-    /// and converts them detached from the request.
+    /// and converts them detached from the request. While async processing is
+    /// paused, `true` answers `503 upload_processing_paused` before reading the
+    /// body.
     #[serde(rename = "async")]
     #[param(rename = "async")]
     asynchronous: Option<bool>,
@@ -810,6 +818,13 @@ async fn upload_into(state: AppState, kind: Kind, request: Request) -> Result<Re
         }
     }
 
+    // A process-wide failure pauses detached processing. Refused before the
+    // body is read, like the disk floor, so a client is not charged for bytes
+    // whose conversion cannot start. Synchronous uploads keep working.
+    if asynchronous && let Some(reason) = state.upload_pause_reason() {
+        return Err(upload_processing_paused(reason));
+    }
+
     // Refused before the body is read: a bulk import on a filling disk must not
     // stream megabytes into staging for a promotion that cannot fit. The probe
     // is live rather than cached, because a number an hour old is exactly what
@@ -913,6 +928,23 @@ fn upload_capacity() -> ApiError {
         "Atlas is currently at upload capacity.",
     )
     .with_retry_after(BUSY_RETRY_AFTER_SECS)
+}
+
+/// Async processing is paused after a process-wide failure. Intake and an
+/// active upload job's poll both answer this, so a caller is not told progress
+/// is happening while the queue is stopped. The pause clears only on restart,
+/// so this answer deliberately carries no `Retry-After`.
+fn upload_processing_paused(reason: UploadPauseReason) -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "upload_processing_paused",
+        format!(
+            "Async image processing is paused because {}. The pause clears only when \
+             Atlas restarts; resolve the condition and restart, or upload without async.",
+            reason.description()
+        ),
+    )
+    .with_no_store()
 }
 
 pub(crate) fn job_queue_full() -> ApiError {
@@ -1161,12 +1193,31 @@ async fn convert_original(
     source_format: SourceFormat,
     staging_dir: &std::path::Path,
 ) -> Result<(ImageDimensions, Vec<RenditionRecord>), ApiError> {
-    let _permit = state
+    let permit = state
         .conversion_slots()
         .clone()
         .acquire_owned()
         .await
         .map_err(ApiError::internal)?;
+    convert_original_with_permit(
+        state,
+        kind,
+        original_path,
+        source_format,
+        staging_dir,
+        permit,
+    )
+    .await
+}
+
+async fn convert_original_with_permit(
+    state: &AppState,
+    kind: Kind,
+    original_path: &std::path::Path,
+    source_format: SourceFormat,
+    staging_dir: &std::path::Path,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<(ImageDimensions, Vec<RenditionRecord>), ApiError> {
     tokio::time::timeout(processing_timeout(state, kind), async {
         let dimensions =
             inspect_original(state, kind, original_path, source_format, staging_dir).await?;
@@ -1222,10 +1273,18 @@ fn processing_timeout(state: &AppState, kind: Kind) -> std::time::Duration {
 }
 
 fn processing_timed_out(kind: Kind) -> ApiError {
-    ApiError::invalid(match kind {
-        Kind::Animation => "Animation processing exceeded its time limit.",
-        Kind::Image | Kind::Document => "Image processing exceeded its time limit.",
-    })
+    // A timeout may be a load or host problem rather than bad bytes, so it is
+    // a transient `503` a caller can retry, not `422 invalid_media`.
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "processing_timeout",
+        match kind {
+            Kind::Animation => "Animation processing exceeded its time limit.",
+            Kind::Image | Kind::Document => "Image processing exceeded its time limit.",
+        },
+    )
+    .with_retry_after(BUSY_RETRY_AFTER_SECS)
+    .with_class(FailureClass::Transient)
 }
 
 /// Sweep expired trash in the background. There is no scheduler, so an upload is
@@ -2078,7 +2137,7 @@ pub(super) struct ListResponse {
 #[utoipa::path(
     get,
     path = "/api/v1/summary",
-    responses((status = 200, description = "Counts, bytes and the data volume.", body = SummaryResponse),
+    responses((status = 200, description = "Counts, bytes, async job queue health and the data volume.", body = SummaryResponse),
         (status = 401, description = "Missing or invalid token.", body = ErrorResponse))
 )]
 pub(super) async fn summary(
@@ -2126,7 +2185,7 @@ pub(super) async fn summary(
         data_dir_free_bytes: free_bytes,
         data_dir_total_bytes: total_bytes,
         min_free_bytes: state.config().min_free_bytes,
-        jobs: JobsSummaryResponse::from(job_summary),
+        jobs: JobsSummaryResponse::from_parts(job_summary, state.upload_pause_reason()),
     }))
 }
 
@@ -2158,6 +2217,22 @@ impl From<crate::store::JobStateCounts> for JobStateCountsResponse {
     }
 }
 
+/// Why async upload processing is paused, as safe queue-health data.
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct UploadPausedResponse {
+    /// `storage_full`, `store_unavailable`, `processor_unavailable`, or
+    /// `conversion_io`.
+    reason: &'static str,
+}
+
+impl From<UploadPauseReason> for UploadPausedResponse {
+    fn from(reason: UploadPauseReason) -> Self {
+        Self {
+            reason: reason.key(),
+        }
+    }
+}
+
 /// Async job counts across every family, for spotting a stuck queue.
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct JobsSummaryResponse {
@@ -2168,16 +2243,23 @@ pub(super) struct JobsSummaryResponse {
     stale: i64,
     /// The age past which an active job counts as stale.
     stale_after_secs: i64,
+    /// Set while async upload processing is paused after a process-wide
+    /// failure. A restart clears it and resumes active upload jobs.
+    upload_paused: Option<UploadPausedResponse>,
 }
 
-impl From<crate::store::JobSummary> for JobsSummaryResponse {
-    fn from(summary: crate::store::JobSummary) -> Self {
+impl JobsSummaryResponse {
+    fn from_parts(
+        summary: crate::store::JobSummary,
+        upload_paused: Option<UploadPauseReason>,
+    ) -> Self {
         Self {
             upload: summary.upload.into(),
             re_render: summary.re_render.into(),
             prune: summary.prune.into(),
             stale: summary.stale,
             stale_after_secs: STALE_JOB_SECS,
+            upload_paused: upload_paused.map(UploadPausedResponse::from),
         }
     }
 }
@@ -2490,6 +2572,8 @@ pub(super) struct ActionsResponse {
         (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
         (status = 404, description = "No such image.", body = ErrorResponse),
         (status = 409, description = "The asset changed or is retired.", body = ErrorResponse),
+        (status = 503, description = "Conversion timed out (`processing_timeout`) or processor unavailable (`processor_unavailable`).", body = ErrorResponse,
+            headers(("Retry-After" = String, description = "Suggested retry delay in seconds."))),
         (status = 507, description = "The data volume is below the free-space floor.", body = ErrorResponse))
 )]
 pub(super) async fn refresh_renditions(
@@ -2517,6 +2601,8 @@ pub(super) async fn refresh_renditions(
         (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
         (status = 404, description = "No such animation.", body = ErrorResponse),
         (status = 409, description = "The asset changed or is retired.", body = ErrorResponse),
+        (status = 503, description = "Conversion timed out (`processing_timeout`) or processor unavailable (`processor_unavailable`).", body = ErrorResponse,
+            headers(("Retry-After" = String, description = "Suggested retry delay in seconds."))),
         (status = 507, description = "The data volume is below the free-space floor.", body = ErrorResponse))
 )]
 pub(super) async fn refresh_animation_renditions(
@@ -3383,7 +3469,28 @@ async fn process_re_render_items(
                 });
             }
             Err(error) => {
-                tracing::error!(asset = %id, code = error.code(), error = error.detail(), "could not re-encode an image");
+                match error.failure_class() {
+                    FailureClass::Input => tracing::warn!(
+                        asset = %id,
+                        code = error.code(),
+                        error = error.detail(),
+                        "could not re-encode an image: input rejected"
+                    ),
+                    FailureClass::Transient => tracing::warn!(
+                        asset = %id,
+                        code = error.code(),
+                        error = error.detail(),
+                        cause = error.cause(),
+                        "could not re-encode an image: transient failure"
+                    ),
+                    FailureClass::Global => tracing::error!(
+                        asset = %id,
+                        code = error.code(),
+                        error = error.detail(),
+                        cause = error.cause(),
+                        "could not re-encode an image"
+                    ),
+                }
                 failures.push(ReRenderFailure {
                     id: id.to_string(),
                     error: JobErrorResponse {
@@ -3517,6 +3624,8 @@ enum JobItemDone {
         generation: Option<u32>,
         code: Option<&'static str>,
         message: Option<String>,
+        failure_class: Option<FailureClass>,
+        cause: Option<String>,
     },
     RecordFailed {
         position: i64,
@@ -3651,21 +3760,30 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                 if restore_replaced(&state, epoch) {
                     return JobItemDone::Cancelled;
                 }
-                let (outcome, generation, code, message) = match outcome {
+                let (outcome, generation, code, message, failure_class, cause) = match outcome {
                     Ok(ReEncodeOutcome::ReEncoded(response)) => (
                         ReRenderJobOutcome::ReEncoded,
                         Some(response.generation),
                         None,
                         None,
+                        None,
+                        None,
                     ),
-                    Ok(ReEncodeOutcome::Skipped(generation)) => {
-                        (ReRenderJobOutcome::Skipped, Some(generation), None, None)
-                    }
+                    Ok(ReEncodeOutcome::Skipped(generation)) => (
+                        ReRenderJobOutcome::Skipped,
+                        Some(generation),
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
                     Err(error) => (
                         ReRenderJobOutcome::Failed,
                         None,
                         Some(error.code()),
                         Some(error.detail().to_owned()),
+                        Some(error.failure_class()),
+                        error.cause().map(str::to_owned),
                     ),
                 };
                 let now = match crate::unix_now() {
@@ -3707,6 +3825,8 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                     generation,
                     code,
                     message,
+                    failure_class,
+                    cause,
                 }
             }
         })
@@ -3739,6 +3859,8 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                 generation,
                 code,
                 message,
+                failure_class,
+                cause,
             } => match outcome {
                 ReRenderJobOutcome::ReEncoded => {
                     tracing::info!(job = %job_id, asset = %id, generation = ?generation, "job item re-encoded");
@@ -3746,9 +3868,20 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                 ReRenderJobOutcome::Skipped => {
                     tracing::info!(job = %job_id, asset = %id, generation = ?generation, "job item skipped");
                 }
-                ReRenderJobOutcome::Failed => {
-                    tracing::error!(job = %job_id, asset = %id, code = ?code, error = ?message, "job item failed");
-                }
+                ReRenderJobOutcome::Failed => match failure_class.unwrap_or(FailureClass::Global) {
+                    FailureClass::Input => tracing::warn!(
+                        job = %job_id, asset = %id, code = ?code, error = ?message,
+                        ?cause, "job item rejected"
+                    ),
+                    FailureClass::Transient => tracing::warn!(
+                        job = %job_id, asset = %id, code = ?code, error = ?message,
+                        ?cause, "job item failed transiently"
+                    ),
+                    FailureClass::Global => tracing::error!(
+                        job = %job_id, asset = %id, code = ?code, error = ?message,
+                        ?cause, "job item failed"
+                    ),
+                },
                 ReRenderJobOutcome::Pending => {}
             },
         }
@@ -4037,16 +4170,103 @@ async fn accept_upload_job(
     ))
 }
 
+/// How one attempt at an accepted upload ended.
+enum UploadOutcome {
+    Promoted(PromoteUpload),
+    /// Processing is paused, so the job stays active and keeps its original
+    /// for the next process to convert.
+    Paused,
+}
+
+/// Report a failed upload at the level its failure class warrants, and pause
+/// detached processing when the class is process-wide.
+///
+/// A corrupt or over-limit image is expected client input, so it is a warning;
+/// a timeout or one processor spawn failure is transient; a broken store, full
+/// disk or conversion I/O failure is global. Repeated processor spawn failures
+/// are treated as global too. The first global failure trips the pause and logs
+/// once with the cause and the number of affected jobs. Later global failures
+/// while paused stay at debug: they are consequences of the same condition, not
+/// new incidents.
+async fn report_upload_failure(state: &AppState, job_id: &str, error: &ApiError) {
+    let cause = error.cause().unwrap_or_else(|| error.detail());
+    match error.failure_class() {
+        FailureClass::Input => tracing::warn!(
+            job = %job_id,
+            code = error.code(),
+            error = error.detail(),
+            "async upload rejected"
+        ),
+        FailureClass::Transient if error.code() == "processor_unavailable" => {
+            let failures = state.record_processor_failure();
+            if failures >= PROCESSOR_PAUSE_AFTER_FAILURES {
+                let reason = UploadPauseReason::ProcessorUnavailable;
+                if !state.pause_upload_processing(reason, job_id, cause).await {
+                    tracing::debug!(
+                        job = %job_id,
+                        code = error.code(),
+                        reason = reason.key(),
+                        cause,
+                        "async upload failed while processing is paused"
+                    );
+                }
+                return;
+            }
+            tracing::warn!(
+                job = %job_id,
+                code = error.code(),
+                error = error.detail(),
+                cause,
+                failures,
+                "async upload failed transiently"
+            );
+        }
+        FailureClass::Transient => tracing::warn!(
+            job = %job_id,
+            code = error.code(),
+            error = error.detail(),
+            cause,
+            "async upload failed transiently"
+        ),
+        FailureClass::Global => match error.pause_reason() {
+            Some(reason) => {
+                if !state.pause_upload_processing(reason, job_id, cause).await {
+                    tracing::debug!(
+                        job = %job_id,
+                        code = error.code(),
+                        reason = reason.key(),
+                        cause,
+                        "async upload failed while processing is paused"
+                    );
+                }
+            }
+            None => tracing::error!(
+                job = %job_id,
+                code = error.code(),
+                error = error.detail(),
+                cause,
+                "async upload failed internally without pausing processing"
+            ),
+        },
+    }
+}
+
 /// Convert one accepted upload and publish it, detached from every
 /// connection.
 ///
 /// The job's original is never consumed: conversion works on a hard link in
 /// a fresh staging directory, so a crash anywhere before the promotion
-/// commits leaves the job converting with its bytes intact, and the next
+/// commits leaves the job active with its bytes intact, and the next
 /// process starts over from them. The promotion itself refuses a job that
-/// is no longer converting, so a job is published once however often it is
+/// is no longer active, so a job is published once however often it is
 /// run.
 async fn run_upload_job(state: AppState, job_id: String) {
+    // Paused processing leaves accepted jobs queued with their originals. A
+    // restart clears the pause and resumes them.
+    if state.upload_pause_reason().is_some() {
+        tracing::debug!(job = %job_id, "upload job left active while processing is paused");
+        return;
+    }
     let job = match state.store.upload_job(&job_id).await {
         Ok(Some(job)) if job.state.is_active() => job,
         Ok(_) => {
@@ -4055,24 +4275,31 @@ async fn run_upload_job(state: AppState, job_id: String) {
             return;
         }
         Err(error) => {
-            tracing::error!(job = %job_id, %error, "could not read the upload job");
+            report_upload_failure(&state, &job_id, &ApiError::store(error)).await;
             return;
         }
     };
 
     let terminal = match convert_and_promote(&state, &job).await {
-        Ok(PromoteUpload::Created) => {
+        Ok(UploadOutcome::Promoted(PromoteUpload::Created)) => {
             tracing::info!(job = %job.id, asset = %job.asset_id, "async upload completed");
             schedule_purge(&state);
             true
         }
-        Ok(PromoteUpload::Deduplicated(existing)) => {
+        Ok(UploadOutcome::Promoted(PromoteUpload::Deduplicated(existing))) => {
             tracing::info!(job = %job.id, asset = %existing, "async upload matched an asset promoted first");
             true
         }
-        Ok(PromoteUpload::NotActive | PromoteUpload::DuplicateId) => true,
+        Ok(UploadOutcome::Promoted(PromoteUpload::NotActive | PromoteUpload::DuplicateId)) => true,
+        Ok(UploadOutcome::Paused) => {
+            tracing::debug!(job = %job.id, "upload job left active while processing is paused");
+            false
+        }
         Err(error) => {
-            tracing::error!(job = %job.id, code = error.code(), error = error.detail(), "async upload failed");
+            // Report and possibly pause first. If recording the failure then
+            // fails because the store broke, record_upload_failure pauses with
+            // the store reason itself.
+            report_upload_failure(&state, &job.id, &error).await;
             record_upload_failure(&state, &job.id, &error).await
         }
     };
@@ -4096,9 +4323,10 @@ const FAILURE_RECORD_RETRY_DELAYS: [std::time::Duration; 4] = [
 
 /// Record a failed conversion; `true` when the job is now terminal.
 ///
-/// A job left `converting` holds a pending-upload slot until a restart
-/// converts it again, so a write that failed because the database was busy
-/// is tried again. One that cannot succeed by waiting is not.
+/// A job left active holds a pending-upload slot until a restart converts it
+/// again, so a write that failed because the database was busy is tried
+/// again. One that cannot succeed by waiting is not; a global store failure
+/// pauses async processing.
 async fn record_upload_failure(state: &AppState, job_id: &str, error: &ApiError) -> bool {
     let now = match crate::unix_now() {
         Ok(now) => now,
@@ -4114,17 +4342,46 @@ async fn record_upload_failure(state: &AppState, job_id: &str, error: &ApiError)
     })
     .instrument(tracing::info_span!("record_upload_failure", job = %job_id))
     .await;
-    let consequence = "the job stays converting and holds a pending-upload slot until \
+    let consequence = "the job stays active and holds a pending-upload slot until \
                        Atlas restarts and converts it again";
     match written {
         Ok(()) => true,
         Err(WriteFailure::Persistent(store)) => {
-            tracing::error!(
-                job = %job_id,
-                error = %store,
-                consequence,
-                "could not record the upload failure; the error is not transient, so it was not retried"
-            );
+            let cause = store.to_string();
+            if store.failure_class() == FailureClass::Global {
+                let reason = if store.is_storage_full() {
+                    UploadPauseReason::StorageFull
+                } else {
+                    UploadPauseReason::StoreUnavailable
+                };
+                // The job's own error has usually set the pause already, so
+                // `first` is false and this call is a no-op. It still matters
+                // when the store only broke while recording a job-local
+                // failure, where no earlier call paused the queue.
+                let first = state.pause_upload_processing(reason, job_id, &cause).await;
+                if first {
+                    tracing::debug!(
+                        job = %job_id,
+                        error = %store,
+                        consequence,
+                        "could not record the upload failure; async processing paused"
+                    );
+                } else {
+                    tracing::debug!(
+                        job = %job_id,
+                        error = %store,
+                        consequence,
+                        "could not record the upload failure while async processing is paused"
+                    );
+                }
+            } else {
+                tracing::error!(
+                    job = %job_id,
+                    error = %store,
+                    consequence,
+                    "could not record the upload failure; the error is not transient, so it was not retried"
+                );
+            }
             false
         }
         Err(WriteFailure::Exhausted(store)) => {
@@ -4141,7 +4398,7 @@ async fn record_upload_failure(state: &AppState, job_id: &str, error: &ApiError)
             tracing::warn!(
                 job = %job_id,
                 error = %store,
-                consequence = "the job stays converting and converts again at the next start",
+                consequence = "the job stays active and converts again at the next start",
                 "shutting down before the upload failure was recorded"
             );
             false
@@ -4193,11 +4450,16 @@ where
 async fn convert_and_promote(
     state: &AppState,
     job: &UploadJobRow,
-) -> Result<PromoteUpload, ApiError> {
+) -> Result<UploadOutcome, ApiError> {
+    // A pause set while this task waited must stop it before it marks the job
+    // running or touches storage.
+    if state.upload_pause_reason().is_some() {
+        return Ok(UploadOutcome::Paused);
+    }
     let file_name = format!("original.{}", job.source_format.extension());
     let original = state.upload_job_dir(&job.id).join(&file_name);
     if fs::symlink_metadata(&original).await.is_err() {
-        return Err(ApiError::internal(format!(
+        return Err(ApiError::conversion_io(format!(
             "upload job {} lost its original before it converted",
             job.id
         )));
@@ -4212,42 +4474,63 @@ async fn convert_and_promote(
         .acquire_owned()
         .await
         .map_err(ApiError::internal)?;
+    // The tasks already waiting on this slot are the reason the pause is
+    // checked here as well as at the top of run_upload_job.
+    if state.upload_pause_reason().is_some() {
+        return Ok(UploadOutcome::Paused);
+    }
     let now = crate::unix_now().map_err(ApiError::internal)?;
     if !state
         .store
         .mark_upload_job_running(&job.id, now)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(ApiError::store)?
     {
-        return Ok(PromoteUpload::NotActive);
+        return Ok(UploadOutcome::Promoted(PromoteUpload::NotActive));
     }
     // Intake checked the floor, but the renditions are written now, maybe
     // long after: the job is held to it again right before it writes, the
     // way a re-render is.
     ensure_free_space(state)?;
+    // Waiting for a conversion permit can take a while behind a synchronous
+    // upload. A pause set during that wait must stop this job before it
+    // converts anything.
+    let conversion_permit = state
+        .conversion_slots()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(ApiError::internal)?;
+    if state.upload_pause_reason().is_some() {
+        return Ok(UploadOutcome::Paused);
+    }
 
     let staging_dir = state.staging_dir(&job.asset_id);
     let _ = fs::remove_dir_all(&staging_dir).await;
     fs::create_dir(&staging_dir)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(ApiError::conversion_io)?;
     let staged = async {
         let staged_original = staging_dir.join(&file_name);
         fs::hard_link(&original, &staged_original)
             .await
-            .map_err(ApiError::internal)?;
-        convert_original(
+            .map_err(ApiError::conversion_io)?;
+        convert_original_with_permit(
             state,
             Kind::Image,
             &staged_original,
             job.source_format,
             &staging_dir,
+            conversion_permit,
         )
         .await
     }
     .await;
     let (dimensions, renditions) = match staged {
-        Ok(converted) => converted,
+        Ok(converted) => {
+            state.clear_processor_failures();
+            converted
+        }
         Err(error) => {
             let _ = fs::remove_dir_all(&staging_dir).await;
             return Err(error);
@@ -4276,7 +4559,7 @@ async fn convert_and_promote(
     let final_dir = state.asset_dir(&job.asset_id);
     if let Err(error) = fs::rename(&staging_dir, &final_dir).await {
         let _ = fs::remove_dir_all(&staging_dir).await;
-        return Err(ApiError::internal(error));
+        return Err(ApiError::conversion_io(error));
     }
     let promoted = async {
         let now = crate::unix_now().map_err(ApiError::internal)?;
@@ -4285,11 +4568,11 @@ async fn convert_and_promote(
             .store
             .promote_upload_job(&job.id, &record, &renditions, now)
             .await
-            .map_err(ApiError::internal)
+            .map_err(ApiError::store)
     }
     .await;
     match promoted {
-        Ok(PromoteUpload::Created) => Ok(PromoteUpload::Created),
+        Ok(PromoteUpload::Created) => Ok(UploadOutcome::Promoted(PromoteUpload::Created)),
         Ok(PromoteUpload::DuplicateId) => {
             let _ = fs::remove_dir_all(&final_dir).await;
             Err(ApiError::internal(format!(
@@ -4301,7 +4584,7 @@ async fn convert_and_promote(
         // about to be are not anybody's.
         Ok(other) => {
             let _ = fs::remove_dir_all(&final_dir).await;
-            Ok(other)
+            Ok(UploadOutcome::Promoted(other))
         }
         Err(error) => {
             let _ = fs::remove_dir_all(&final_dir).await;
@@ -4385,7 +4668,9 @@ pub(crate) async fn resume_upload_jobs(state: AppState) {
     responses((status = 200, description = "The upload job, and on `completed` its asset.", body = UploadJobResponse,
             headers(("Cache-Control" = String, description = "Always no-store."))),
         (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
-        (status = 404, description = "No such job.", body = ErrorResponse))
+        (status = 404, description = "No such job.", body = ErrorResponse),
+        (status = 503, description = "Async upload processing is paused (`upload_processing_paused`); the pause clears only on restart, so there is no `Retry-After`.", body = ErrorResponse,
+            headers(("Cache-Control" = String, description = "Always no-store."))))
 )]
 pub(super) async fn get_upload_job(
     State(state): State<AppState>,
@@ -4407,6 +4692,13 @@ pub(super) async fn get_upload_job(
         .await
         .map_err(ApiError::internal)?
         .ok_or_else(not_found)?;
+    // An active job is not making progress while processing is paused. The
+    // terminal states keep answering so a caller can see the final result.
+    if job.state.is_active()
+        && let Some(reason) = state.upload_pause_reason()
+    {
+        return Err(upload_processing_paused(reason));
+    }
 
     let asset = match (job.state, &job.result_id) {
         (JobState::Completed, Some(result_id)) => {
@@ -4588,7 +4880,9 @@ fn job_not_found() -> ApiError {
     responses((status = 200, description = "The job summary.", body = JobSummaryResponse,
             headers(("Cache-Control" = String, description = "Always no-store."))),
         (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
-        (status = 404, description = "No such job.", body = ErrorResponse))
+        (status = 404, description = "No such job.", body = ErrorResponse),
+        (status = 503, description = "For an active upload job while async processing is paused (`upload_processing_paused`); the pause clears only on restart, so there is no `Retry-After`.", body = ErrorResponse,
+            headers(("Cache-Control" = String, description = "Always no-store."))))
 )]
 pub(super) async fn get_job(
     State(state): State<AppState>,
@@ -4603,6 +4897,12 @@ pub(super) async fn get_job(
         .await
         .map_err(ApiError::internal)?
         .ok_or_else(job_not_found)?;
+    if job.kind == JobKind::Upload
+        && job.state.is_active()
+        && let Some(reason) = state.upload_pause_reason()
+    {
+        return Err(upload_processing_paused(reason));
+    }
     Ok(no_store(Json(JobSummaryResponse::from(job))))
 }
 
@@ -5417,16 +5717,17 @@ fn map_media_error(error: MediaError, kind: Kind) -> ApiError {
         MediaError::MultiFrame(detail) => ApiError::multi_frame(detail),
         MediaError::NotAnimated(detail) => ApiError::not_animated(detail),
         MediaError::AnimationLimit(detail) => ApiError::animation_limit(detail),
-        MediaError::LimitExceeded => ApiError::too_large(),
+        MediaError::LimitExceeded => ApiError::image_too_large(),
         // ImageMagick's own time limit is the one its run was given, so the
         // message names the same setting the outer timeout does.
         MediaError::TimedOut => processing_timed_out(kind),
         MediaError::ProcessUnavailable(error) => {
-            tracing::error!(%error, "could not start ImageMagick");
             ApiError::unavailable("The image processor is not available.")
+                .with_retry_after(BUSY_RETRY_AFTER_SECS)
+                .with_cause(format!("could not start ImageMagick: {error}"))
         }
         MediaError::ProcessFailed => ApiError::invalid("The image could not be processed."),
-        MediaError::Io(error) => ApiError::internal(error),
+        MediaError::Io(error) => ApiError::conversion_io(error),
     }
 }
 
@@ -8506,7 +8807,8 @@ mod tests {
                 "re_render": {"queued": 0, "running": 0, "completed": 0, "failed": 0, "cancelled": 0},
                 "prune": {"queued": 0, "running": 0, "completed": 0, "failed": 0, "cancelled": 0},
                 "stale": 0,
-                "stale_after_secs": 3600
+                "stale_after_secs": 3600,
+                "upload_paused": null
             })
         );
     }
@@ -8713,7 +9015,7 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["ok"], true);
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(body["api"], 4);
+        assert_eq!(body["api"], 5);
         assert_eq!(body["rendition_widths"], json!([320, 640]));
         let mut formats: Vec<&str> = body["formats"]
             .as_array()
@@ -8839,7 +9141,7 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["ok"], false);
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(body["api"], 4);
+        assert_eq!(body["api"], 5);
         assert_eq!(body["reason"], "metadata_database_unreachable");
         assert!(
             body.get("rendition_widths").is_none(),
@@ -10476,6 +10778,14 @@ mod tests {
         let uri = format!("/api/v1/uploads/{job_id}");
         for _ in 0..600 {
             let (status, job) = send(router, authorized("GET", &uri)).await;
+            // A newly tripped pause may briefly answer `503` while the
+            // genuine terminal state is being written; keep waiting for it.
+            if status == StatusCode::SERVICE_UNAVAILABLE
+                && job["error"]["code"] == "upload_processing_paused"
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
             assert_eq!(status, StatusCode::OK, "{job}");
             if matches!(
                 job["state"].as_str(),
@@ -10686,6 +10996,12 @@ mod tests {
         assert_eq!(job["error"]["code"], "insufficient_storage", "{job}");
         assert_eq!(image_total(&router).await, 0);
         assert!(!config.data_dir.join("uploads").join(&job_id).exists());
+        let (_, summary) = send(&router, authorized("GET", "/api/v1/summary")).await;
+        assert_eq!(
+            summary["jobs"]["upload_paused"],
+            json!({"reason": "storage_full"}),
+            "a global storage failure pauses new async work"
+        );
     }
 
     /// Two async uploads of the same bytes, both accepted before either
@@ -10985,6 +11301,402 @@ mod tests {
         let (status, _) = send(&router, authorized("GET", &asset_uri("images", &id))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(!config.data_dir.join("uploads").join(&job_id).exists());
+
+        // A bad image is job-local: subsequent uploads still run and no
+        // process-wide pause is set.
+        let (_, summary) = send(&router, authorized("GET", "/api/v1/summary")).await;
+        assert!(summary["jobs"]["upload_paused"].is_null(), "{summary}");
+        let small = write_test_image(&directory.path().join("small.png"), "100x80");
+        let (_, next_job) = accept_async_upload(&router, small).await;
+        assert_eq!(
+            wait_for_upload_job(&router, &next_job).await["state"],
+            "completed"
+        );
+    }
+
+    /// The decoded pixel limit is not the byte limit: both paths answer
+    /// `413 image_too_large` with a message about decoded limits and neither
+    /// pauses the async queue.
+    #[tokio::test]
+    async fn a_decoded_pixel_limit_is_image_too_large_sync_and_async() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = test_config(directory.path().join("atlas"));
+        config.max_image_dimension = 1000;
+        config.max_image_pixels = 1000;
+        let router = app(AppState::new(config.clone()).await.unwrap());
+        let pixels = write_test_image(&directory.path().join("pixels.png"), "100x100");
+
+        let (status, refused) = send(&router, upload_request("image/png", pixels.clone())).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{refused}");
+        assert_eq!(refused["error"]["code"], "image_too_large");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains("decoded"), "{refused}");
+        assert!(!message.contains("byte limit"), "{refused}");
+
+        let (_, job_id) = accept_async_upload(&router, pixels).await;
+        let job = wait_for_upload_job(&router, &job_id).await;
+        assert_eq!(job["state"], "failed", "{job}");
+        assert!(job["asset"].is_null());
+        assert_eq!(job["error"]["code"], "image_too_large");
+        assert_eq!(job["error"]["message"], refused["error"]["message"]);
+        assert!(!config.data_dir.join("uploads").join(&job_id).exists());
+        let (_, summary) = send(&router, authorized("GET", "/api/v1/summary")).await;
+        assert!(summary["jobs"]["upload_paused"].is_null(), "{summary}");
+    }
+
+    /// A process-wide failure pauses async uploads once; client input does
+    /// not. This exercises the shared classifier without needing a broken
+    /// ImageMagick binary or filesystem.
+    #[tokio::test]
+    async fn a_process_wide_failure_pauses_once_while_input_does_not() {
+        use axum::response::IntoResponse;
+
+        use crate::{
+            error::{ApiError, FailureClass, UploadPauseReason},
+            media::MediaError,
+            model::Kind,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        let input =
+            super::map_media_error(MediaError::Invalid("corrupt input".to_owned()), Kind::Image);
+        assert_eq!(input.failure_class(), FailureClass::Input);
+        super::report_upload_failure(&state, "input-job", &input).await;
+        assert_eq!(state.upload_pause_reason(), None);
+
+        // An unclassified internal error is job-local: it is logged at error
+        // level but only the named process-wide causes pause the queue.
+        let internal = ApiError::internal("simulated job-local internal failure");
+        assert_eq!(internal.failure_class(), FailureClass::Global);
+        assert_eq!(internal.pause_reason(), None);
+        super::report_upload_failure(&state, "internal-job", &internal).await;
+        assert_eq!(state.upload_pause_reason(), None);
+
+        let io = super::map_media_error(
+            MediaError::Io(std::io::Error::other("disk went away")),
+            Kind::Image,
+        );
+        super::report_upload_failure(&state, "io-job", &io).await;
+        assert_eq!(
+            state.upload_pause_reason(),
+            Some(UploadPauseReason::ConversionIo)
+        );
+        assert_eq!(
+            state.upload_pause_reason(),
+            Some(UploadPauseReason::ConversionIo)
+        );
+
+        // A later global failure does not replace the first reason: the pause
+        // is set once and logging happens only for the first failure.
+        let store_error = ApiError::store(StoreError::Corrupt("also broken".to_owned()));
+        super::report_upload_failure(&state, "store-job", &store_error).await;
+        assert_eq!(
+            state.upload_pause_reason(),
+            Some(UploadPauseReason::ConversionIo)
+        );
+        let response =
+            super::upload_processing_paused(UploadPauseReason::StorageFull).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// One processor spawn failure is transient; repeated consecutive
+    /// failures pause the queue, and a successful conversion resets the
+    /// streak.
+    #[tokio::test]
+    async fn repeated_processor_spawn_failures_pause_uploads() {
+        use crate::{
+            error::{FailureClass, UploadPauseReason},
+            media::MediaError,
+            model::Kind,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        let spawn_failure = || {
+            super::map_media_error(
+                MediaError::ProcessUnavailable(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated EAGAIN",
+                )),
+                Kind::Image,
+            )
+        };
+        let error = spawn_failure();
+        assert_eq!(error.failure_class(), FailureClass::Transient);
+        assert_eq!(error.pause_reason(), None);
+
+        super::report_upload_failure(&state, "spawn-1", &error).await;
+        assert_eq!(state.upload_pause_reason(), None);
+        super::report_upload_failure(&state, "spawn-2", &error).await;
+        assert_eq!(state.upload_pause_reason(), None);
+
+        state.clear_processor_failures();
+        super::report_upload_failure(&state, "spawn-3", &error).await;
+        super::report_upload_failure(&state, "spawn-4", &error).await;
+        assert_eq!(state.upload_pause_reason(), None);
+
+        super::report_upload_failure(&state, "spawn-5", &error).await;
+        assert_eq!(
+            state.upload_pause_reason(),
+            Some(UploadPauseReason::ProcessorUnavailable)
+        );
+    }
+
+    /// While paused, new async intake fails before reading its body, active
+    /// upload polls report a transient `503`, terminal polls still answer,
+    /// and summary/readyz keep their visibility.
+    #[tokio::test]
+    async fn paused_uploads_refuse_intake_and_park_active_polls() {
+        use crate::error::UploadPauseReason;
+        use crate::store::{CreateUploadJob, NewUploadJob};
+
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        let router = app(state.clone());
+        assert!(
+            state
+                .pause_upload_processing(UploadPauseReason::StorageFull, "first-job", "disk full",)
+                .await
+        );
+        assert!(
+            !state
+                .pause_upload_processing(
+                    UploadPauseReason::StoreUnavailable,
+                    "second-job",
+                    "already paused",
+                )
+                .await
+        );
+        assert_eq!(
+            state.upload_pause_reason(),
+            Some(UploadPauseReason::StorageFull)
+        );
+
+        let job_id = AssetId::generate(18).unwrap().to_string();
+        let asset_id = AssetId::generate(18).unwrap();
+        let created = state
+            .store
+            .create_upload_job(
+                &NewUploadJob {
+                    id: &job_id,
+                    asset_id: &asset_id,
+                    created_at: crate::unix_now().unwrap(),
+                    source_format: SourceFormat::Png,
+                    bytes: 1,
+                    sha256: "paused-job",
+                    original_name: None,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(created, CreateUploadJob::Created);
+
+        // New async intake is refused before the bytes are validated: this
+        // body is not a valid PNG, but the answer is the pause, not 415.
+        let (status, headers, error) = send_with_headers(
+            &router,
+            async_upload_request("image/png", b"not a png".to_vec()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+        assert!(
+            headers.get("retry-after").is_none(),
+            "a pause that clears only on restart must not promise a retry: {headers:?}"
+        );
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(error["error"]["code"], "upload_processing_paused");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains("storage_full"), "{error}");
+        assert!(message.contains("restart"), "{error}");
+
+        // Synchronous uploads and documents keep working; the same invalid
+        // bytes reach the signature check instead of the pause.
+        let (status, unsupported) =
+            send(&router, upload_request("image/png", b"not a png".to_vec())).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{unsupported}");
+        let (status, document) = send(
+            &router,
+            upload_request("application/pdf", b"%PDF-1.7\n".to_vec()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{document}");
+
+        // Both status routes report the transient pause for an active job.
+        for uri in [
+            format!("/api/v1/uploads/{job_id}"),
+            format!("/api/v1/jobs/{job_id}"),
+        ] {
+            let (status, headers, error) =
+                send_with_headers(&router, authorized("GET", &uri)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {error}");
+            assert!(
+                headers.get("retry-after").is_none(),
+                "{uri}: a restart-only pause must not promise a retry: {headers:?}"
+            );
+            assert_eq!(headers["cache-control"], "no-store", "{uri}");
+            assert_eq!(error["error"]["code"], "upload_processing_paused");
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(message.contains("storage_full"), "{uri}: {error}");
+            assert!(message.contains("restart"), "{uri}: {error}");
+        }
+
+        // Queue health exposes both the counts and the pause reason.
+        let (status, summary) = send(&router, authorized("GET", "/api/v1/summary")).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["jobs"]["upload"]["queued"], 1, "{summary}");
+        assert_eq!(
+            summary["jobs"]["upload_paused"],
+            json!({"reason": "storage_full"}),
+            "{summary}"
+        );
+        // Readiness is data, not a write probe: the instance is still ready.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Cancelling works while paused, and a terminal job answers normally.
+        let (status, cancelled) = send(
+            &router,
+            authorized("POST", &format!("/api/v1/jobs/{job_id}/cancel")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{cancelled}");
+        assert_eq!(cancelled["state"], "cancelled");
+        for uri in [
+            format!("/api/v1/uploads/{job_id}"),
+            format!("/api/v1/jobs/{job_id}"),
+        ] {
+            let (status, polled) = send(&router, authorized("GET", &uri)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {polled}");
+            assert_eq!(polled["state"], "cancelled", "{uri}");
+        }
+    }
+
+    /// A job already queued behind `upload_job_slots` observes a pause when
+    /// it gets a slot: it stays queued, keeps its original, and can still be
+    /// cancelled.
+    #[tokio::test]
+    async fn a_pause_stops_uploads_already_queued_on_conversion_slots() {
+        use crate::error::UploadPauseReason;
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(directory.path().join("atlas"));
+        let state = AppState::new(config.clone()).await.unwrap();
+        let held = state
+            .upload_job_slots()
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let router = app(state.clone());
+        let (_, first) = accept_async_upload(
+            &router,
+            write_test_image(&directory.path().join("first.png"), "400x300"),
+        )
+        .await;
+        let (_, second) = accept_async_upload(
+            &router,
+            write_test_image(&directory.path().join("second.png"), "500x300"),
+        )
+        .await;
+        // Let both detached tasks reach the slot wait before pausing.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            state
+                .pause_upload_processing(UploadPauseReason::StorageFull, "test", "disk full")
+                .await
+        );
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        for job_id in [&first, &second] {
+            let job = state.store.upload_job(job_id).await.unwrap().unwrap();
+            assert_eq!(job.state, JobState::Queued, "{job_id}");
+            assert!(
+                state.upload_job_dir(job_id).exists(),
+                "a paused job keeps its original for the next process"
+            );
+        }
+        assert_eq!(image_total(&router).await, 0);
+
+        // Cancelling one queued job still removes its original.
+        let (status, cancelled) = send(
+            &router,
+            authorized("POST", &format!("/api/v1/jobs/{first}/cancel")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{cancelled}");
+        assert_eq!(cancelled["state"], "cancelled");
+        assert!(!state.upload_job_dir(&first).exists());
+        assert!(state.upload_job_dir(&second).exists());
+    }
+
+    /// A restart creates a fresh unpaused state and resumes the uploads left
+    /// queued by a pause.
+    #[tokio::test]
+    async fn a_restart_clears_the_upload_pause_and_resumes_pending_jobs() {
+        use crate::error::UploadPauseReason;
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(directory.path().join("atlas"));
+        let state = AppState::new(config.clone()).await.unwrap();
+        let held = state
+            .upload_job_slots()
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let router = app(state.clone());
+        let (id, job_id) = accept_async_upload(
+            &router,
+            write_test_image(&directory.path().join("restart.png"), "400x300"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            state
+                .pause_upload_processing(UploadPauseReason::ConversionIo, "test", "disk gone")
+                .await
+        );
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            state
+                .store
+                .upload_job(&job_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::Queued
+        );
+        drop(router);
+        drop(state);
+
+        let restarted = AppState::new(config.clone()).await.unwrap();
+        assert_eq!(restarted.upload_pause_reason(), None);
+        let router = app(restarted);
+        let job = wait_for_upload_job(&router, &job_id).await;
+        assert_eq!(job["state"], "completed", "{job}");
+        assert_eq!(job["asset"]["id"], id);
+        let (status, _) = send(&router, authorized("GET", &asset_uri("images", &id))).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     /// Past the cap an async upload is `503`, and a synchronous upload, which
@@ -13491,26 +14203,210 @@ mod tests {
         assert_eq!(error["error"]["code"], "poster_not_found");
     }
 
-    /// ImageMagick's own time limit is reported with the setting of the
-    /// asset's kind, as the outer timeout is.
+    /// Every media failure keeps its status, client code and message, and
+    /// carries the classification logging and the upload pause consume. Internal
+    /// causes stay in logs rather than the response body.
     #[tokio::test]
-    async fn an_imagemagick_timeout_names_the_kind_it_ran_for() {
+    async fn conversion_failures_are_classified_mapped_and_preserved() {
         use axum::response::IntoResponse;
 
-        use crate::{media::MediaError, model::Kind};
+        use crate::{
+            error::{ApiError, FailureClass, UploadPauseReason},
+            media::MediaError,
+            model::Kind,
+        };
 
+        async fn check(
+            api: ApiError,
+            status: StatusCode,
+            code: &str,
+            message: &str,
+            class: FailureClass,
+            pause_reason: Option<UploadPauseReason>,
+            cause_contains: Option<&str>,
+        ) {
+            assert_eq!(api.failure_class(), class, "{code}");
+            assert_eq!(api.pause_reason(), pause_reason, "{code}");
+            match cause_contains {
+                Some(fragment) => {
+                    let cause = api.cause().expect("the internal cause is retained");
+                    assert!(cause.contains(fragment), "cause {cause:?}");
+                }
+                None => assert_eq!(api.cause(), None, "{code} has no internal cause"),
+            }
+            let response = api.into_response();
+            assert_eq!(response.status(), status, "{code}");
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .map(|value| value.to_str().unwrap().to_owned());
+            if matches!(code, "processing_timeout" | "processor_unavailable") {
+                assert_eq!(retry_after.as_deref(), Some("5"), "{code}");
+            } else {
+                assert_eq!(retry_after, None, "{code}");
+            }
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["code"], code);
+            assert_eq!(body["error"]["message"], message);
+            assert!(
+                !body.to_string().contains("simulated"),
+                "the internal cause never reaches the client: {body}"
+            );
+        }
+
+        check(
+            super::map_media_error(
+                MediaError::Invalid("The file is not an image.".to_owned()),
+                Kind::Image,
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_media",
+            "The file is not an image.",
+            FailureClass::Input,
+            None,
+            None,
+        )
+        .await;
+        check(
+            super::map_media_error(MediaError::MultiFrame("two frames".to_owned()), Kind::Image),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "multi_frame_unsupported",
+            "two frames",
+            FailureClass::Input,
+            None,
+            None,
+        )
+        .await;
+        check(
+            super::map_media_error(
+                MediaError::NotAnimated("one frame".to_owned()),
+                Kind::Animation,
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "not_animated",
+            "one frame",
+            FailureClass::Input,
+            None,
+            None,
+        )
+        .await;
+        check(
+            super::map_media_error(
+                MediaError::AnimationLimit("too many frames".to_owned()),
+                Kind::Animation,
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "animation_limit_exceeded",
+            "too many frames",
+            FailureClass::Input,
+            None,
+            None,
+        )
+        .await;
+        check(
+            super::map_media_error(MediaError::LimitExceeded, Kind::Image),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "image_too_large",
+            "The image's decoded dimensions or pixel count exceed the configured limits.",
+            FailureClass::Input,
+            None,
+            None,
+        )
+        .await;
         for (kind, message) in [
             (
                 Kind::Animation,
                 "Animation processing exceeded its time limit.",
             ),
             (Kind::Image, "Image processing exceeded its time limit."),
+            (Kind::Document, "Image processing exceeded its time limit."),
         ] {
-            let response = super::map_media_error(MediaError::TimedOut, kind).into_response();
-            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["error"]["message"], message, "{kind:?}");
+            // ImageMagick's own timeout and the outer convert_original timeout
+            // map through the same contract.
+            check(
+                super::map_media_error(MediaError::TimedOut, kind),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "processing_timeout",
+                message,
+                FailureClass::Transient,
+                None,
+                None,
+            )
+            .await;
+            check(
+                super::processing_timed_out(kind),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "processing_timeout",
+                message,
+                FailureClass::Transient,
+                None,
+                None,
+            )
+            .await;
         }
+        check(
+            super::map_media_error(
+                MediaError::ProcessUnavailable(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "simulated missing binary",
+                )),
+                Kind::Image,
+            ),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "processor_unavailable",
+            "The image processor is not available.",
+            FailureClass::Transient,
+            None,
+            Some("simulated missing binary"),
+        )
+        .await;
+        check(
+            super::map_media_error(MediaError::ProcessFailed, Kind::Image),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_media",
+            "The image could not be processed.",
+            FailureClass::Input,
+            None,
+            None,
+        )
+        .await;
+        check(
+            super::map_media_error(
+                MediaError::Io(std::io::Error::other("simulated disk failure")),
+                Kind::Image,
+            ),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "The request could not be completed.",
+            FailureClass::Global,
+            Some(UploadPauseReason::ConversionIo),
+            Some("simulated disk failure"),
+        )
+        .await;
+        check(
+            ApiError::internal("simulated job-local internal failure"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "The request could not be completed.",
+            FailureClass::Global,
+            None,
+            Some("simulated job-local internal failure"),
+        )
+        .await;
+    }
+
+    /// Store errors keep their failure class while their public message
+    /// remains the generic internal error.
+    #[test]
+    fn store_errors_keep_their_failure_class() {
+        use crate::error::FailureClass;
+
+        let corrupt = StoreError::Corrupt("simulated corruption".to_owned());
+        assert_eq!(corrupt.failure_class(), FailureClass::Global);
+        assert!(!corrupt.is_storage_full());
+        let timed_out = StoreError::Database(sqlx::Error::PoolTimedOut);
+        assert_eq!(timed_out.failure_class(), FailureClass::Transient);
     }
 
     /// A pause drawn as repeated frames uploads: WebP folds the repeats into
