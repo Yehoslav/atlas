@@ -992,14 +992,15 @@ hand before restarting.
 
 A change to widths or formats does not rewrite existing assets. Each
 conversion captures one configuration and processor snapshot when it starts
-and keeps those widths, formats, limits, and timeouts throughout; an async
-upload still queued for a conversion permit, and each later image of a
-re-render job, uses the values in force when it starts. A prune apply job
-snapshots its selected assets and the configured formats at creation, so a
-settings change during a long job can affect later re-render items but does
-not change a prune job's target; a dry run uses one format snapshot for the
-request. Use `POST /api/v1/images/{id}/renditions` for the formats or widths
-an asset is missing, or a re-render for a new generation. The managed file is instance
+and keeps those widths, formats, limits, and timeouts throughout. The unit is
+each conversion item: an async upload still queued for a conversion permit,
+and each image of a re-render job, captures its own snapshot when its
+conversion starts, so a re-render batch can span a settings change while every
+image stays internally consistent. A prune apply job snapshots its selected
+assets and the configured formats at creation, so a settings change during a
+long job does not change its target; a dry run uses one format snapshot for
+the request. Use `POST /api/v1/images/{id}/renditions` for the formats or
+widths an asset is missing, or a re-render for a new generation. The managed file is instance
 configuration, not media: it is not included in backup bundles. A restore
 reports configuration differences such as different rendition widths but does
 not rewrite the target instance's live settings; assets from the bundle may

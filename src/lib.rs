@@ -55,7 +55,7 @@ const PURGE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// cannot mix widths, formats, limits, or timeouts within one operation.
 #[derive(Clone)]
 pub(crate) struct ConversionSnapshot {
-    pub config: Config,
+    pub config: Arc<Config>,
     pub processor: Arc<ImageProcessor>,
 }
 
@@ -90,13 +90,9 @@ pub(crate) struct ConversionSnapshot {
 /// promotion against each other, not against restore, backup, or lifecycle.
 #[derive(Clone)]
 pub struct AppState {
-    /// Swapped whole when the settings API applies a change, so a request
-    /// reads one consistent configuration instead of a field-by-field mix.
-    config: Arc<ArcSwap<Config>>,
     pub(crate) store: Store,
-    /// Rebuilt when image limits, timeouts, or the executable change.
-    image_processor: Arc<ArcSwap<ImageProcessor>>,
-    /// The paired configuration and processor a conversion starts with.
+    /// The single live settings generation: configuration and matching
+    /// processor swapped together, and the snapshot a conversion starts with.
     conversion: Arc<ArcSwap<ConversionSnapshot>>,
     pub(crate) upload_slots: Arc<Semaphore>,
     /// Replaced when `conversion_concurrency` changes. In-flight conversions
@@ -204,15 +200,12 @@ impl AppState {
             .with_processor_failure_streak(processor_failure_streak.clone());
 
         let conversion_concurrency = config.conversion_concurrency;
-        let processor = Arc::new(image_processor);
         let conversion = Arc::new(ArcSwap::from_pointee(ConversionSnapshot {
-            config: config.clone(),
-            processor: processor.clone(),
+            config: Arc::new(config),
+            processor: Arc::new(image_processor),
         }));
         let state = Self {
-            config: Arc::new(ArcSwap::from_pointee(config)),
             store,
-            image_processor: Arc::new(ArcSwap::from_pointee((*processor).clone())),
             conversion,
             upload_slots: Arc::new(Semaphore::new(2)),
             conversion_slots: Arc::new(ArcSwap::from_pointee(Arc::new(Semaphore::new(
@@ -299,7 +292,7 @@ impl AppState {
     }
 
     pub(crate) fn config(&self) -> Arc<Config> {
-        self.config.load_full()
+        self.conversion_snapshot().config.clone()
     }
 
     /// Apply `ATLAS_API_TOKEN` as the first-start or recovery credential when
@@ -332,10 +325,6 @@ impl AppState {
             Err(error) => return Err(Box::new(error)),
         }
         Ok(())
-    }
-
-    pub(crate) fn image_processor(&self) -> Arc<ImageProcessor> {
-        self.image_processor.load_full()
     }
 
     pub(crate) fn conversion_snapshot(&self) -> Arc<ConversionSnapshot> {

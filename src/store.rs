@@ -2755,6 +2755,24 @@ impl Store {
         Ok(())
     }
 
+    /// Persist the configured formats for a legacy prune job the first time
+    /// it resumes, so a later restart or settings change keeps the snapshot.
+    pub async fn set_prune_job_rendition_formats(
+        &self,
+        id: &str,
+        rendition_formats: &str,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE prune_jobs SET rendition_formats = ?
+             WHERE id = ? AND rendition_formats IS NULL",
+        )
+        .bind(rendition_formats)
+        .bind(id)
+        .execute(&**self.pool.load())
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// A prune job and its items in selection order, or `None` if Atlas has
     /// never heard of the id.
     pub async fn prune_job(
@@ -4841,5 +4859,39 @@ mod tests {
         );
         assert_eq!(items[1].outcome, "pending");
         assert!(items[1].result.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_legacy_prune_job_sets_its_formats_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("atlas.sqlite3"))
+            .await
+            .unwrap();
+        let asset = AssetId::generate(DEFAULT_LENGTH).unwrap();
+        store
+            .create_prune_job("legacy", 100, "[1]", r#"["png"]"#, true, &[asset])
+            .await
+            .unwrap();
+        sqlx::query("UPDATE prune_jobs SET rendition_formats = NULL WHERE id = ?")
+            .bind("legacy")
+            .execute(&**store.pool.load())
+            .await
+            .unwrap();
+
+        assert!(
+            store
+                .set_prune_job_rendition_formats("legacy", r#"["png","webp"]"#)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_prune_job_rendition_formats("legacy", r#"["jxl"]"#)
+                .await
+                .unwrap(),
+            "a second resume must not replace the first snapshot"
+        );
+        let (job, _) = store.prune_job("legacy").await.unwrap().unwrap();
+        assert_eq!(job.rendition_formats.as_deref(), Some(r#"["png","webp"]"#));
     }
 }

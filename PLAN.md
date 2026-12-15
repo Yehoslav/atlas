@@ -774,10 +774,11 @@ do with media, and only a consumer with its own content database can answer.
   swap, persist atomically, refuse fields an environment variable overrides,
   preserve startup-only process shape, and leave the running configuration
   unchanged when validation or the operator configuration fails. A corrupt
-  managed file is recoverable by deleting it. Each conversion captures one
+  managed file is recoverable by deleting it. Each conversion item captures one
   paired configuration and processor snapshot when it starts, so a settings
-  change cannot mix widths, formats, timeouts, or limits within one operation;
-  prune jobs persist their configured formats with their selection.
+  change cannot mix widths, formats, timeouts, or limits within it; a
+  re-render batch may span a change because each image is its own item. Prune
+  jobs persist their configured formats with their selection.
 - Deleting stops public delivery before the files move; a trashed asset serves
   the placeholder; restore returns the bytes to the same URLs; purge keeps a
   tombstone and skips pinned assets.

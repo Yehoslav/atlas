@@ -303,14 +303,8 @@ pub(crate) async fn prune_renditions(
         .to_string();
     let now = crate::unix_now().map_err(ApiError::internal)?;
     let generations = serde_json::to_string(&target.generations).map_err(ApiError::internal)?;
-    let rendition_formats = serde_json::to_string(
-        &target
-            .rendition_formats
-            .iter()
-            .map(|format| format.key())
-            .collect::<Vec<_>>(),
-    )
-    .map_err(ApiError::internal)?;
+    let rendition_formats =
+        serialize_rendition_formats(&target.rendition_formats).map_err(ApiError::internal)?;
     state
         .store
         .create_prune_job(
@@ -766,19 +760,14 @@ async fn run_prune_job(state: AppState, job_id: String) {
             return;
         }
     };
-    let rendition_formats = match job.rendition_formats.as_deref() {
-        Some(value) => match parse_rendition_formats(value) {
+    let rendition_formats =
+        match resolve_rendition_formats(&state, &job_id, job.rendition_formats.as_deref()).await {
             Ok(formats) => formats,
             Err(error) => {
                 fail_prune_job(&state, &job_id, &error, epoch).await;
                 return;
             }
-        },
-        // Jobs created before the column existed have no snapshot; take one
-        // now for the whole resumed job instead of reading live settings per
-        // item.
-        None => state.config().rendition_formats.clone(),
-    };
+        };
     let target = Target {
         generations,
         rendition_formats,
@@ -888,6 +877,56 @@ async fn run_prune_job(state: AppState, job_id: String) {
         Ok(false) => tracing::info!(job = %job_id, "prune job became terminal before finishing"),
         Err(error) => tracing::error!(job = %job_id, %error, "could not finish the prune job"),
     }
+}
+
+/// Resolve the configured formats a prune job must use.
+///
+/// Jobs created before the column existed have no snapshot. Capture one and
+/// persist it before processing any item, so an interrupted resume cannot
+/// switch formats after a later settings change. If the conditional update
+/// loses to another runner, re-read and use the persisted value.
+async fn resolve_rendition_formats(
+    state: &AppState,
+    job_id: &str,
+    stored: Option<&str>,
+) -> Result<Vec<RenditionFormat>, String> {
+    if let Some(value) = stored {
+        return parse_rendition_formats(value);
+    }
+    let formats = state.config().rendition_formats.clone();
+    let value = serialize_rendition_formats(&formats).map_err(|error| {
+        format!("could not serialize the prune job's rendition formats: {error}")
+    })?;
+    let wrote = state
+        .store
+        .set_prune_job_rendition_formats(job_id, &value)
+        .await
+        .map_err(|error| format!("could not persist the prune job's rendition formats: {error}"))?;
+    if wrote {
+        return Ok(formats);
+    }
+    let (job, _) = state
+        .store
+        .prune_job(job_id)
+        .await
+        .map_err(|error| format!("could not re-read the prune job's rendition formats: {error}"))?
+        .ok_or_else(|| format!("prune job {job_id} disappeared while resolving its formats"))?;
+    match job.rendition_formats.as_deref() {
+        Some(value) => parse_rendition_formats(value),
+        None => Err(
+            "prune job's rendition formats remained unset after a conditional update".to_owned(),
+        ),
+    }
+}
+
+/// Serialize the configured format keys snapshotted with a prune job.
+fn serialize_rendition_formats(formats: &[RenditionFormat]) -> Result<String, serde_json::Error> {
+    serde_json::to_string(
+        &formats
+            .iter()
+            .map(|format| format.key())
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// Parse the configured format keys snapshotted with a prune job.
@@ -1727,6 +1766,38 @@ mod tests {
             "{result}"
         );
         assert!(data_dir.join("assets").join(&id).join("w320.png").exists());
+    }
+
+    /// If a legacy job's first conditional snapshot write loses to another
+    /// runner, the resume re-reads and uses the persisted formats.
+    #[tokio::test]
+    async fn a_legacy_resume_uses_the_formats_persisted_by_another_runner() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("atlas");
+        let state = AppState::new(with_formats(&data_dir, &[RenditionFormat::Jxl]))
+            .await
+            .unwrap();
+        let job_id = AssetId::generate(18).unwrap().to_string();
+        state
+            .store
+            .create_prune_job(
+                &job_id,
+                1,
+                "[]",
+                r#"["png","webp"]"#,
+                true,
+                &[AssetId::generate(18).unwrap()],
+            )
+            .await
+            .unwrap();
+
+        // `None` is the stale view a legacy runner read before another
+        // runner persisted the snapshot. The conditional update loses and
+        // the runner must adopt PNG/WebP rather than its live JXL config.
+        let formats = super::resolve_rendition_formats(&state, &job_id, None)
+            .await
+            .unwrap();
+        assert_eq!(formats, vec![RenditionFormat::Png, RenditionFormat::Webp]);
     }
 
     /// A width whose only renditions are in an unconfigured format keeps

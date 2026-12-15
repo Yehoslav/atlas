@@ -247,15 +247,12 @@ async fn apply(state: &AppState) -> Result<(), ApiError> {
         .with_animation_support(animation_support);
 
     let concurrency = next.conversion_concurrency;
-    let processor = std::sync::Arc::new(processor);
     state
         .conversion
         .store(std::sync::Arc::new(ConversionSnapshot {
-            config: next.clone(),
-            processor: processor.clone(),
+            config: std::sync::Arc::new(next),
+            processor: std::sync::Arc::new(processor),
         }));
-    state.config.store(std::sync::Arc::new(next));
-    state.image_processor.store(processor);
     state
         .conversion_slots
         .store(std::sync::Arc::new(std::sync::Arc::new(Semaphore::new(
