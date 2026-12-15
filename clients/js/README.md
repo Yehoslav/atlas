@@ -92,13 +92,20 @@ required unless the body is a `Blob` with a type. A filename is sent as
 survive HTTP header handling. `uploadAsync()` uses the same raw upload endpoint
 with `?async=true`; it can return an asset immediately or an `UploadAccepted`
 job handle. `reRender()` and `reRenderAsync()` are separate methods for the
-synchronous page and detached-job forms.
+synchronous page and detached-job forms. `reRenderAsync()` resolves to
+`{ job_id, next }`; when a walk covers more than 1000 images, pass `next` as
+`after` to start the following job.
 
 `pruneRenditionsDryRun({ ids, generations, pruneUnconfiguredFormats })`
 reports per image what would be removed and changes nothing.
 `pruneRenditions()` takes the same options and starts the job that deletes;
 poll it with `pruneRenditionsJob(jobId)`. A URL that names a pruned
 generation or format answers `410` with `error.details`.
+
+`listJobs({ kind, state, limit, offset })`, `job(jobId)`, and
+`cancelJob(jobId)` cover the unified async job routes. All job families share
+`queued`, `running`, `completed`, `failed`, and `cancelled` states and return
+structured job errors.
 
 Live deployment settings are available through `settings()`,
 `updateSettings(patch)`, and `deleteSettings()`. They require an
@@ -154,6 +161,7 @@ its `mediaBaseUrl`.
 
 | Client | Atlas `api` | Minimum Atlas |
 | --- | ---: | --- |
+| next (unreleased) | `4` | `0.1.0-alpha.5` |
 | `0.2.x` | `2` | `0.1.0-alpha.5` |
 | `0.1.x` | `1` | `0.1.0-alpha.4` |
 

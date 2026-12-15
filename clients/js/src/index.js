@@ -27,6 +27,12 @@ export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.
  * @typedef {import("./types.js").ListOptions} ListOptions
  * @typedef {import("./types.js").ListResponse} ListResponse
  * @typedef {import("./types.js").JobErrorCode} JobErrorCode
+ * @typedef {import("./types.js").JobKind} JobKind
+ * @typedef {import("./types.js").JobListOptions} JobListOptions
+ * @typedef {import("./types.js").JobListResponse} JobListResponse
+ * @typedef {import("./types.js").JobState} JobState
+ * @typedef {import("./types.js").JobStateCounts} JobStateCounts
+ * @typedef {import("./types.js").JobSummary} JobSummary
  * @typedef {import("./types.js").InvalidRequestErrorCode} InvalidRequestErrorCode
  * @typedef {import("./types.js").KnownAtlasErrorCode} KnownAtlasErrorCode
  * @typedef {import("./types.js").MediaApiErrorCode} MediaApiErrorCode
@@ -43,6 +49,7 @@ export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.
  * @typedef {import("./types.js").ReRenderJob} ReRenderJob
  * @typedef {import("./types.js").ReRenderOptions} ReRenderOptions
  * @typedef {import("./types.js").ReRenderResult} ReRenderResult
+ * @typedef {import("./types.js").ReRenderStarted} ReRenderStarted
  * @typedef {import("./types.js").RequestOptions} RequestOptions
  * @typedef {import("./types.js").SettingsPatch} SettingsPatch
  * @typedef {import("./types.js").SettingsResponse} SettingsResponse

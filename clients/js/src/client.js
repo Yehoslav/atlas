@@ -102,6 +102,47 @@ export class AtlasClient {
   }
 
   /**
+   * List upload, re-render, and prune jobs.
+   * @param {import("./types.js").JobListOptions & {signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").JobListResponse>}
+   */
+  async listJobs(options = {}) {
+    const query = new URLSearchParams();
+    for (const key of ["kind", "state", "limit", "offset"]) {
+      const value = /** @type {Record<string, unknown>} */ (options)[key];
+      if (value !== undefined) query.set(key, String(value));
+    }
+    const suffix = query.size ? `?${query}` : "";
+    return /** @type {Promise<import("./types.js").JobListResponse>} */ (
+      this.#getJson(`/api/v1/jobs${suffix}`, options.signal)
+    );
+  }
+
+  /**
+   * Read the unified summary for any async job family.
+   * @param {string} jobId
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").JobSummary>}
+   */
+  async job(jobId, { signal } = {}) {
+    return this.#getJson(`/api/v1/jobs/${encodePathPart(jobId)}`, signal);
+  }
+
+  /**
+   * Cancel a queued or running job. Already-cancelled jobs are idempotent.
+   * @param {string} jobId
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").JobSummary>}
+   */
+  async cancelJob(jobId, { signal } = {}) {
+    const response = await this.#send(
+      `/api/v1/jobs/${encodePathPart(jobId)}/cancel`,
+      { method: "POST", signal },
+    );
+    return readJson(response);
+  }
+
+  /**
    * @param {import("./types.js").AssetKind} kind
    * @param {import("./types.js").ListOptions & {signal?: AbortSignal}} [options]
    */
@@ -251,12 +292,13 @@ export class AtlasClient {
   }
 
   /**
-   * Start a detached re-render job.
+   * Start a detached re-render job. For a whole-collection walk, `next` is the
+   * cursor for the following job when more than 1000 images remain.
    * @param {import("./types.js").ReRenderOptions & {signal?: AbortSignal}} [options]
-   * @returns {Promise<{job_id: string}>}
+   * @returns {Promise<import("./types.js").ReRenderStarted>}
    */
   async reRenderAsync(options = {}) {
-    return /** @type {Promise<{job_id: string}>} */ (
+    return /** @type {Promise<import("./types.js").ReRenderStarted>} */ (
       this.#reRenderRequest(options, true)
     );
   }
@@ -264,7 +306,7 @@ export class AtlasClient {
   /**
    * @param {import("./types.js").ReRenderOptions & {signal?: AbortSignal}} options
    * @param {boolean} asynchronous
-   * @returns {Promise<import("./types.js").ReRenderResult | {job_id: string}>}
+   * @returns {Promise<import("./types.js").ReRenderResult | import("./types.js").ReRenderStarted>}
    */
   async #reRenderRequest(options, asynchronous) {
     /** @type {Record<string, unknown>} */

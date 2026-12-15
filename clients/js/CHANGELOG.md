@@ -12,14 +12,25 @@ versioned independently of the Atlas service and its releases are tagged
 
 - `pruneRenditionsDryRun()`, `pruneRenditions()`, and `pruneRenditionsJob()`
   for `POST /api/v1/images/prune-renditions` and its job status route.
-- `PruneOptions`, `PruneResult`, `PruneDryRun`, `PruneStarted`, and
-  `PruneJob` types, the optional `details` of `ErrorDetail`, and the
-  `generation_pruned`, `rendition_pruned`, `invalid_target`, `invalid_limit`,
-  `conflicting_prune_modes`, and `current_generation` error codes.
+- `listJobs()`, `job(jobId)`, and `cancelJob(jobId)` for the unified async
+  job listing, status, and cancellation routes.
+- `PruneOptions`, `PruneResult`, `PruneDryRun`, `PruneStarted`,
+  `PruneJob`, `JobKind`, `JobState`, `JobSummary`, `JobStateCounts`,
+  `JobListOptions`, `JobListResponse`, and `ReRenderStarted` types, the
+  optional `details` of `ErrorDetail`, and the `generation_pruned`,
+  `rendition_pruned`, `invalid_target`, `invalid_limit`,
+  `conflicting_prune_modes`, `current_generation`, `job_not_cancellable`, and
+  `job_queue_full` error codes.
+- `reRenderAsync()` resolves to `{ job_id, next }`; `next` continues a
+  whole-collection walk when more than 1000 images remain.
 
 ### Changed
 
-- Target Atlas API compatibility marker `3` (`ATLAS_API = 3`).
+- Target Atlas API compatibility marker `4` (`ATLAS_API = 4`).
+- Async job states are now `queued`, `running`, `completed`, `failed`, or
+  `cancelled` across upload, re-render, and prune jobs; job-level errors are
+  structured `ErrorDetail` objects. `summary()` reports every job family
+  under `jobs`.
 - `buildSrcset()` takes an asset's `renditions` directly and keeps one
   candidate per actual width. `SrcsetEntry` is now just `{ width, url }`.
 
@@ -28,6 +39,9 @@ versioned independently of the Atlas service and its releases are tagged
 - `srcset(id)` and the `Srcset` type are removed, along with `srcset` on
   `RenditionRefresh`, because Atlas no longer has the srcset route. Build the
   string with `buildSrcset(asset.renditions)`.
+- Upload job polling no longer uses `converting`/`ready`; check for
+  `completed` (and `cancelled`) instead. `SummaryResponse.upload_jobs` is
+  replaced by `jobs` with per-family state counts.
 
 ## [0.2.1] - 2026-12-07
 

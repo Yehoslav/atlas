@@ -14,8 +14,8 @@ use axum::{
         HeaderMap, HeaderValue, StatusCode,
         header::{
             ACCEPT, ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION,
-            CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH, IF_RANGE, RANGE,
-            VARY, X_CONTENT_TYPE_OPTIONS,
+            CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH, IF_RANGE, LOCATION,
+            RANGE, RETRY_AFTER, VARY, X_CONTENT_TYPE_OPTIONS,
         },
     },
     response::{IntoResponse, Response},
@@ -42,9 +42,10 @@ use crate::{
         AssetRecord, AssetState, Kind, RenditionFormat, RenditionRecord, SourceFormat, StoredAsset,
     },
     store::{
-        ApiTokenRow, CreateUploadJob, DEFAULT_LIST_LIMIT, ListQuery, MAX_LIST_LIMIT, NewUploadJob,
-        Order, PromoteUpload, PrunedRendition, PublishAsset, ReRenderJobOutcome, ReRenderJobState,
-        Sort, StateFilter, StoreError, UploadJobRow, UploadJobState,
+        ApiTokenRow, CancelJobOutcome, CreateUploadJob, DEFAULT_LIST_LIMIT, JobKind, JobListQuery,
+        JobListRow, JobState, ListQuery, MAX_LIST_LIMIT, NewUploadJob, Order, PromoteUpload,
+        PrunedRendition, PublishAsset, ReRenderJobOutcome, Sort, StateFilter, StoreError,
+        UploadJobRow,
     },
     token,
 };
@@ -65,6 +66,12 @@ const ORIGINAL_CACHE_POLICY: &str = "public, max-age=300";
 /// from the trash, and an immutable one could outlive that restore by a year.
 const PLACEHOLDER_CACHE_POLICY: &str = "public, max-age=60";
 const MAX_ID_ATTEMPTS: usize = 5;
+/// How long a caller should wait before polling an accepted job again.
+const JOB_POLL_RETRY_AFTER_SECS: u32 = 1;
+/// How long a caller should wait before retrying a busy request.
+const BUSY_RETRY_AFTER_SECS: u32 = 5;
+/// How many accepted re-render or prune jobs may wait at once, per family.
+pub(crate) const MAX_PENDING_RENDER_JOBS: usize = 200;
 
 /// The fallback served in place of retired assets. It is a plain image rather
 /// than an error so that a page already referencing an asset URL keeps
@@ -120,7 +127,7 @@ pub(super) async fn openapi(
 /// request/response field of a consumer-visible route changes or disappears —
 /// never for an additive field or route. It is a promise to be honest about
 /// breaking changes, not a promise that there are none.
-pub(crate) const API_COMPATIBILITY: u32 = 3;
+pub(crate) const API_COMPATIBILITY: u32 = 4;
 
 /// Readiness plus the contract a consumer gates a deploy on.
 ///
@@ -614,13 +621,15 @@ impl From<&StoredAsset> for TrashEntryResponse {
     params(UploadQuery),
     responses((status = 201, description = "Created.", body = AssetResponse),
         (status = 200, description = "The bytes are already live here; deduplicated.", body = AssetResponse),
-        (status = 202, description = "With `async=true`: accepted; poll the job until the asset is ready.", body = UploadAcceptedResponse),
+        (status = 202, description = "With `async=true`: accepted; poll the job until the asset is completed.", body = UploadAcceptedResponse,
+            headers(("Location" = String, description = "Status route for the job."), ("Retry-After" = String, description = "Suggested poll delay in seconds."), ("Cache-Control" = String, description = "Always no-store."))),
         (status = 400, description = "Invalid request.", body = ErrorResponse),
         (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
         (status = 413, description = "The upload is larger than the limit.", body = ErrorResponse),
         (status = 415, description = "Unsupported media type.", body = ErrorResponse),
         (status = 422, description = "The bytes are not valid media.", body = ErrorResponse),
-        (status = 503, description = "At upload capacity, or with `async=true`, the queue of uploads waiting to convert is full.", body = ErrorResponse),
+        (status = 503, description = "At upload capacity (`upload_capacity`), or with `async=true`, the queue of uploads waiting to convert is full (`upload_queue_full`).", body = ErrorResponse,
+            headers(("Retry-After" = String, description = "Suggested retry delay in seconds."))),
         (status = 507, description = "The data volume is below the free-space floor.", body = ErrorResponse))
 )]
 pub(super) async fn upload_image(
@@ -813,7 +822,7 @@ async fn upload_into(state: AppState, kind: Kind, request: Request) -> Result<Re
     if asynchronous
         && state
             .store
-            .converting_upload_count()
+            .active_upload_count()
             .await
             .map_err(ApiError::internal)?
             >= state.max_pending_uploads
@@ -825,7 +834,7 @@ async fn upload_into(state: AppState, kind: Kind, request: Request) -> Result<Re
         .upload_slots
         .clone()
         .try_acquire_owned()
-        .map_err(|_| ApiError::unavailable("Atlas is currently at upload capacity."))?;
+        .map_err(|_| upload_capacity())?;
     let id = AssetId::generate(state.config().id_length).map_err(ApiError::internal)?;
     let staging_dir = state.staging_dir(&id);
     fs::create_dir(&staging_dir)
@@ -894,6 +903,49 @@ fn upload_queue_full() -> ApiError {
         "Too many async uploads are waiting to convert. Retry once some are ready, \
          or upload without async.",
     )
+    .with_retry_after(BUSY_RETRY_AFTER_SECS)
+}
+
+fn upload_capacity() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "upload_capacity",
+        "Atlas is currently at upload capacity.",
+    )
+    .with_retry_after(BUSY_RETRY_AFTER_SECS)
+}
+
+pub(crate) fn job_queue_full() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "job_queue_full",
+        "Too many async jobs are waiting. Retry once some have finished.",
+    )
+    .with_retry_after(BUSY_RETRY_AFTER_SECS)
+}
+
+pub(crate) fn job_accepted(location: String, body: impl Serialize) -> Response {
+    let mut response = (StatusCode::ACCEPTED, Json(body)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        LOCATION,
+        HeaderValue::from_str(&location).expect("an API path is a valid Location header"),
+    );
+    headers.insert(
+        RETRY_AFTER,
+        HeaderValue::from_str(&JOB_POLL_RETRY_AFTER_SECS.to_string())
+            .expect("a u32 is a valid Retry-After value"),
+    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+pub(crate) fn no_store(response: impl IntoResponse) -> Response {
+    let mut response = response.into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// What the route and headers decided about an upload before its body is read.
@@ -2036,9 +2088,9 @@ pub(super) async fn summary(
     authorize(&state, &headers).await?;
     let rows = state.store.summary().await.map_err(ApiError::internal)?;
     let now = crate::unix_now().map_err(ApiError::internal)?;
-    let (converting, stale) = state
+    let job_summary = state
         .store
-        .converting_upload_ages(now - STALE_UPLOAD_JOB_SECS)
+        .job_summary(now - STALE_JOB_SECS)
         .await
         .map_err(ApiError::internal)?;
     // Free space is advisory, so a filesystem Atlas cannot read must not turn
@@ -2074,29 +2126,60 @@ pub(super) async fn summary(
         data_dir_free_bytes: free_bytes,
         data_dir_total_bytes: total_bytes,
         min_free_bytes: state.config().min_free_bytes,
-        upload_jobs: UploadJobsSummary {
-            converting,
-            stale,
-            stale_after_secs: STALE_UPLOAD_JOB_SECS,
-        },
+        jobs: JobsSummaryResponse::from(job_summary),
     }))
 }
 
-/// How long an async upload may stay `converting` before the summary counts
-/// it as stale. A conversion takes seconds once it has a permit, so a job
-/// this old is either behind a very deep queue or stranded, and either is
-/// worth a look.
-const STALE_UPLOAD_JOB_SECS: i64 = 60 * 60;
+/// How long an active job may go without an update before the summary
+/// counts it as stale. Once a job has a conversion permit an asset takes
+/// seconds, so a job untouched for this long is behind a very deep queue or
+/// stranded.
+const STALE_JOB_SECS: i64 = 60 * 60;
 
-/// Async uploads still converting, for spotting a stuck queue.
+/// Counts of one job family by lifecycle state.
 #[derive(Serialize, utoipa::ToSchema)]
-pub(super) struct UploadJobsSummary {
-    /// Accepted async uploads that are not `ready` or `failed` yet.
-    converting: i64,
-    /// Those of them accepted more than `stale_after_secs` ago.
+pub(super) struct JobStateCountsResponse {
+    queued: i64,
+    running: i64,
+    completed: i64,
+    failed: i64,
+    cancelled: i64,
+}
+
+impl From<crate::store::JobStateCounts> for JobStateCountsResponse {
+    fn from(counts: crate::store::JobStateCounts) -> Self {
+        Self {
+            queued: counts.queued,
+            running: counts.running,
+            completed: counts.completed,
+            failed: counts.failed,
+            cancelled: counts.cancelled,
+        }
+    }
+}
+
+/// Async job counts across every family, for spotting a stuck queue.
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct JobsSummaryResponse {
+    upload: JobStateCountsResponse,
+    re_render: JobStateCountsResponse,
+    prune: JobStateCountsResponse,
+    /// Active jobs (queued or running) not updated for `stale_after_secs`.
     stale: i64,
-    /// The age past which a converting upload counts as stale.
+    /// The age past which an active job counts as stale.
     stale_after_secs: i64,
+}
+
+impl From<crate::store::JobSummary> for JobsSummaryResponse {
+    fn from(summary: crate::store::JobSummary) -> Self {
+        Self {
+            upload: summary.upload.into(),
+            re_render: summary.re_render.into(),
+            prune: summary.prune.into(),
+            stale: summary.stale,
+            stale_after_secs: STALE_JOB_SECS,
+        }
+    }
 }
 
 /// The summary's disk fields, from a volume reading.
@@ -2242,10 +2325,10 @@ pub(super) struct SummaryResponse {
     /// cannot read. Zero means the floor is disabled, and uploads are then
     /// refused only by the filesystem itself.
     min_free_bytes: u64,
-    /// Async uploads still converting, and how many of them are stale. A
-    /// stale count that does not fall is a job that will not finish before
+    /// Async jobs by family and state, plus how many active jobs are stale.
+    /// A stale count that does not fall is a job that will not finish before
     /// the next restart.
-    upload_jobs: UploadJobsSummary,
+    jobs: JobsSummaryResponse,
 }
 
 /// Apply an action to many assets at once.
@@ -2968,9 +3051,11 @@ const MAX_RE_RENDER_IDS: usize = 100;
 /// How many assets one asynchronous job may cover.
 ///
 /// A job snapshots its selection into durable rows at creation, so the cap
-/// bounds the work one accepted job can ever ask for. A consumer with more
-/// images shards the walk with `after`, starting one job per shard.
-const MAX_ASYNC_RE_RENDER_IDS: usize = 1000;
+/// bounds the work one accepted job can ever ask for. Explicit `ids` batches
+/// may contain at most this many items; a whole-collection walk snapshots at
+/// most this many images and returns a `next` cursor when more remain, so the
+/// caller starts one job per shard.
+pub(crate) const MAX_ASYNC_RE_RENDER_IDS: usize = 1000;
 
 /// Re-encode selected images, synchronously or as a detached job.
 ///
@@ -2985,9 +3070,12 @@ const MAX_ASYNC_RE_RENDER_IDS: usize = 1000;
     path = "/api/v1/images/re-render",
     request_body = ReRenderRequest,
     responses((status = 200, description = "The page that was re-rendered.", body = ReRenderResponse),
-        (status = 202, description = "A detached job was started.", body = ReRenderStartResponse),
+        (status = 202, description = "A detached job was started.", body = ReRenderStartResponse,
+            headers(("Location" = String, description = "Status route for the job."), ("Retry-After" = String, description = "Suggested poll delay in seconds."), ("Cache-Control" = String, description = "Always no-store."))),
         (status = 400, description = "Invalid selection.", body = ErrorResponse),
-        (status = 401, description = "Missing or invalid token.", body = ErrorResponse))
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
+        (status = 503, description = "Too many re-render jobs are waiting.", body = ErrorResponse,
+            headers(("Retry-After" = String, description = "Suggested retry delay in seconds."))))
 )]
 pub(super) async fn re_render_images(
     State(state): State<AppState>,
@@ -3152,33 +3240,48 @@ struct SkippedImage {
 #[derive(Serialize, utoipa::ToSchema)]
 struct ReRenderFailure {
     id: String,
-    error: ReRenderErrorDetail,
+    error: JobErrorResponse,
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
-struct ReRenderErrorDetail {
-    code: String,
-    message: String,
+/// The structured error carried by every async job family.
+#[derive(Clone, Serialize, utoipa::ToSchema)]
+pub(crate) struct JobErrorResponse {
+    pub(crate) code: String,
+    pub(crate) message: String,
 }
 
-/// The answer to starting an asynchronous job: nothing but the handle the
-/// caller polls. The work itself is already durable in the job rows.
+pub(crate) fn job_error_from_parts(
+    code: Option<String>,
+    message: Option<String>,
+) -> Option<JobErrorResponse> {
+    message.map(|message| JobErrorResponse {
+        code: code.unwrap_or_else(|| "internal_error".to_owned()),
+        message,
+    })
+}
+
+/// The answer to starting an asynchronous job: the handle the caller polls,
+/// plus the cursor for the next shard of a whole-collection walk.
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct ReRenderStartResponse {
     job_id: String,
+    /// Where the next async job continues a whole-collection walk; `null`
+    /// once the walk is done, and for explicit `ids`.
+    next: Option<String>,
 }
 
 /// A job's lifecycle, progress, and per-asset results.
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct ReRenderJobResponse {
     job_id: String,
-    /// `queued`, `running`, `completed` or `failed`.
+    kind: &'static str,
+    /// `queued`, `running`, `completed`, `failed` or `cancelled`.
     state: String,
     created_at: i64,
     updated_at: i64,
     /// A job-level failure, set only in the `failed` state. Per-image
     /// failures live in `results`; they do not fail the job.
-    error: Option<String>,
+    error: Option<JobErrorResponse>,
     progress: ReRenderJobProgress,
     results: Vec<ReRenderJobItemResponse>,
 }
@@ -3203,7 +3306,7 @@ struct ReRenderJobItemResponse {
     /// when it was skipped. Absent while pending and on failure.
     generation: Option<u32>,
     /// Present only for a failed item.
-    error: Option<ReRenderErrorDetail>,
+    error: Option<JobErrorResponse>,
 }
 
 pub(crate) fn encode_re_render_cursor(id: &str) -> String {
@@ -3283,7 +3386,7 @@ async fn process_re_render_items(
                 tracing::error!(asset = %id, code = error.code(), error = error.detail(), "could not re-encode an image");
                 failures.push(ReRenderFailure {
                     id: id.to_string(),
-                    error: ReRenderErrorDetail {
+                    error: JobErrorResponse {
                         code: error.code().to_owned(),
                         message: error.detail().to_owned(),
                     },
@@ -3309,47 +3412,50 @@ async fn start_re_render_job(
     if request.limit.is_some() {
         return Err(ApiError::bad_request(
             "limit_in_async_mode",
-            "limit applies to synchronous pages only; an async job processes its whole selection.",
+            format!(
+                "limit applies only to synchronous pages; an async walk processes up to \
+                 {MAX_ASYNC_RE_RENDER_IDS} images per job and returns next to continue."
+            ),
         ));
     }
-    let items = if let Some(items) = request.ids {
+    let (items, next) = if let Some(items) = request.ids {
         if request.after.is_some() {
             return Err(ApiError::bad_request(
                 "conflicting_re_render_modes",
                 "ids cannot be combined with after.",
             ));
         }
-        validate_re_render_items(items, MAX_ASYNC_RE_RENDER_IDS)?
+        (
+            validate_re_render_items(items, MAX_ASYNC_RE_RENDER_IDS)?,
+            None,
+        )
     } else {
         // The walk is snapshotted into items: the selection a job was
         // accepted for does not shift underneath it while it runs, so
         // `total` is exact and every selected asset has a results row
         // whether or not it still exists by the time the job reaches it.
+        // More live images than fit in one job become a `next` cursor for
+        // the next shard, matching the prune walk and the synchronous page.
         let after = request
             .after
             .as_deref()
             .map(decode_re_render_cursor)
             .transpose()?;
-        let (ids, _) = state
-            .store
-            .live_images_after(
-                after.as_ref(),
-                i64::try_from(MAX_ASYNC_RE_RENDER_IDS).unwrap_or(i64::MAX) + 1,
-            )
-            .await
-            .map_err(ApiError::internal)?;
-        if ids.len() > MAX_ASYNC_RE_RENDER_IDS {
-            return Err(ApiError::bad_request(
-                "too_many_ids",
-                format!(
-                    "a job may cover at most {MAX_ASYNC_RE_RENDER_IDS} live images; \
-                     start another job with after to continue."
-                ),
-            ));
-        }
-        ids.into_iter().map(|id| (id, None)).collect::<Vec<_>>()
+        let (ids, next) =
+            snapshot_re_render_walk(state, after.as_ref(), state.max_async_re_render_walk_items)
+                .await?;
+        (ids.into_iter().map(|id| (id, None)).collect(), next)
     };
 
+    if state
+        .store
+        .active_re_render_job_count()
+        .await
+        .map_err(ApiError::internal)?
+        >= state.max_pending_render_jobs
+    {
+        return Err(job_queue_full());
+    }
     let job_id = AssetId::generate(state.config().id_length)
         .map_err(ApiError::internal)?
         .to_string();
@@ -3362,7 +3468,31 @@ async fn start_re_render_job(
     prune_old_re_render_jobs(state, now).await;
     tracing::info!(job = %job_id, items = items.len(), "started an async re-render job");
     tokio::spawn(run_re_render_job(state.clone(), job_id.clone()));
-    Ok((StatusCode::ACCEPTED, Json(ReRenderStartResponse { job_id })).into_response())
+    Ok(job_accepted(
+        format!("/api/v1/images/re-render/{job_id}"),
+        ReRenderStartResponse { job_id, next },
+    ))
+}
+
+/// Snapshot one shard of an async whole-collection walk and report where the
+/// next shard starts.
+async fn snapshot_re_render_walk(
+    state: &AppState,
+    after: Option<&AssetId>,
+    limit: usize,
+) -> Result<(Vec<AssetId>, Option<String>), ApiError> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let (ids, remaining) = state
+        .store
+        .live_images_after(after, limit)
+        .await
+        .map_err(ApiError::internal)?;
+    let next = if remaining > 0 {
+        ids.last().map(|id| encode_re_render_cursor(id.as_str()))
+    } else {
+        None
+    };
+    Ok((ids, next))
 }
 
 /// Process one job to completion, detached from every connection.
@@ -3505,6 +3635,17 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                 if restore_replaced(&state, epoch) {
                     return JobItemDone::Cancelled;
                 }
+                match state.store.re_render_job_active(&job_id).await {
+                    Ok(true) => {}
+                    Ok(false) => return JobItemDone::Cancelled,
+                    Err(error) => {
+                        return JobItemDone::RecordFailed {
+                            position,
+                            id,
+                            error: format!("could not check job state: {error}"),
+                        };
+                    }
+                }
                 let outcome =
                     re_encode_conditionally(&state, &id, expect_generation, Kind::Image).await;
                 if restore_replaced(&state, epoch) {
@@ -3537,7 +3678,7 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                         };
                     }
                 };
-                if let Err(error) = state
+                match state
                     .store
                     .update_re_render_job_item(
                         &job_id,
@@ -3550,11 +3691,15 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                     )
                     .await
                 {
-                    return JobItemDone::RecordFailed {
-                        position,
-                        id,
-                        error: format!("could not record an item outcome: {error}"),
-                    };
+                    Ok(true) => {}
+                    Ok(false) => return JobItemDone::Cancelled,
+                    Err(error) => {
+                        return JobItemDone::RecordFailed {
+                            position,
+                            id,
+                            error: format!("could not record an item outcome: {error}"),
+                        };
+                    }
                 }
                 JobItemDone::Recorded {
                     id,
@@ -3575,7 +3720,7 @@ async fn run_re_render_job(state: AppState, job_id: String) {
         }
         match done {
             JobItemDone::Cancelled => {
-                tracing::info!(job = %job_id, "stopping a re-render job replaced by a restore");
+                tracing::info!(job = %job_id, "stopping a re-render job");
                 return;
             }
             JobItemDone::RecordFailed {
@@ -3627,14 +3772,16 @@ async fn run_re_render_job(state: AppState, job_id: String) {
     }
     let finished = state
         .store
-        .finish_re_render_job(&job_id, now, ReRenderJobState::Completed, None)
+        .finish_re_render_job(&job_id, now, JobState::Completed, None, None)
         .await;
     drop(finish_gate);
-    if let Err(error) = finished {
-        tracing::error!(job = %job_id, %error, "could not finish the re-render job");
-        return;
+    match finished {
+        Ok(true) => tracing::info!(job = %job_id, "re-render job completed"),
+        Ok(false) => {
+            tracing::info!(job = %job_id, "re-render job became terminal before finishing")
+        }
+        Err(error) => tracing::error!(job = %job_id, %error, "could not finish the re-render job"),
     }
-    tracing::info!(job = %job_id, "re-render job completed");
 }
 
 /// Record a job-level failure. Best effort by design: if even this cannot be
@@ -3655,7 +3802,13 @@ async fn fail_re_render_job(state: &AppState, job_id: &str, message: &str, epoch
     };
     if let Err(error) = state
         .store
-        .finish_re_render_job(job_id, now, ReRenderJobState::Failed, Some(message))
+        .finish_re_render_job(
+            job_id,
+            now,
+            JobState::Failed,
+            Some("internal_error"),
+            Some(message),
+        )
         .await
     {
         tracing::error!(job = %job_id, %error, "could not record the re-render job failure");
@@ -3696,7 +3849,8 @@ pub(crate) async fn resume_re_render_jobs(state: AppState) {
     get,
     path = "/api/v1/images/re-render/{job_id}",
     params(("job_id" = String, Path)),
-    responses((status = 200, description = "The job and its results.", body = ReRenderJobResponse),
+    responses((status = 200, description = "The job and its results.", body = ReRenderJobResponse,
+            headers(("Cache-Control" = String, description = "Always no-store."))),
         (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
         (status = 404, description = "No such job.", body = ErrorResponse))
 )]
@@ -3704,7 +3858,7 @@ pub(super) async fn get_re_render_job(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(job_id): Path<String>,
-) -> Result<Json<ReRenderJobResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     authorize(&state, &headers).await?;
     // A job id is opaque; anything Atlas has not heard of is a 404, the
     // rule asset ids already get on public media paths.
@@ -3740,22 +3894,20 @@ pub(super) async fn get_re_render_job(
             id: item.id,
             outcome: item.outcome.key().to_owned(),
             generation: item.generation.and_then(|value| u32::try_from(value).ok()),
-            error: match (item.error_code, item.error_message) {
-                (Some(code), Some(message)) => Some(ReRenderErrorDetail { code, message }),
-                _ => None,
-            },
+            error: job_error_from_parts(item.error_code, item.error_message),
         })
         .collect();
 
-    Ok(Json(ReRenderJobResponse {
+    Ok(no_store(Json(ReRenderJobResponse {
         job_id: job.id,
+        kind: JobKind::ReRender.key(),
         state: job.state.key().to_owned(),
         created_at: job.created_at,
         updated_at: job.updated_at,
-        error: job.error,
+        error: job_error_from_parts(job.error_code, job.error),
         progress,
         results,
-    }))
+    })))
 }
 
 /// What intake learned about an upload that is about to convert detached.
@@ -3772,36 +3924,31 @@ struct AcceptedUpload {
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct UploadAcceptedResponse {
     /// The asset id, reserved. Every metadata and media route answers `404`
-    /// for it until the job is `ready`.
+    /// for it until the job is `completed`.
     id: String,
     job_id: String,
 }
 
-/// An async upload's state, and on `ready` the asset a synchronous upload
+/// An async upload's state, and on `completed` the asset a synchronous upload
 /// would have answered with.
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct UploadJobResponse {
     job_id: String,
+    kind: &'static str,
     /// The asset id the `202` reserved.
     id: String,
-    /// `converting`, `ready` or `failed`.
+    /// `queued`, `running`, `completed`, `failed` or `cancelled`.
     state: String,
     created_at: i64,
     updated_at: i64,
     /// Set only in the `failed` state: the error a synchronous upload of the
     /// same bytes would have answered with.
-    error: Option<UploadJobErrorResponse>,
-    /// Set only in the `ready` state. Its `id` is the reserved one, unless
+    error: Option<JobErrorResponse>,
+    /// Set only in the `completed` state. Its `id` is the reserved one, unless
     /// identical bytes were promoted first while this upload converted; then
     /// it is that asset, marked `deduplicated`, and the reserved id stays
     /// unused.
     asset: Option<AssetResponse>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-struct UploadJobErrorResponse {
-    code: String,
-    message: String,
 }
 
 /// Write an accepted upload's job row and start converting it detached.
@@ -3881,14 +4028,13 @@ async fn accept_upload_job(
     prune_old_upload_jobs(state, created_at).await;
     tracing::info!(job = %job_id, asset = %asset_id, "accepted an async upload");
     tokio::spawn(run_upload_job(state.clone(), job_id.clone()));
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(UploadAcceptedResponse {
+    Ok(job_accepted(
+        format!("/api/v1/uploads/{job_id}"),
+        UploadAcceptedResponse {
             id: asset_id.to_string(),
             job_id,
-        }),
-    )
-        .into_response())
+        },
+    ))
 }
 
 /// Convert one accepted upload and publish it, detached from every
@@ -3902,9 +4048,10 @@ async fn accept_upload_job(
 /// run.
 async fn run_upload_job(state: AppState, job_id: String) {
     let job = match state.store.upload_job(&job_id).await {
-        Ok(Some(job)) if job.state == UploadJobState::Converting => job,
+        Ok(Some(job)) if job.state.is_active() => job,
         Ok(_) => {
-            tracing::debug!(job = %job_id, "upload job is not converting; not starting it");
+            let _ = fs::remove_dir_all(state.upload_job_dir(&job_id)).await;
+            tracing::debug!(job = %job_id, "upload job is not active; not starting it");
             return;
         }
         Err(error) => {
@@ -3915,7 +4062,7 @@ async fn run_upload_job(state: AppState, job_id: String) {
 
     let terminal = match convert_and_promote(&state, &job).await {
         Ok(PromoteUpload::Created) => {
-            tracing::info!(job = %job.id, asset = %job.asset_id, "async upload is ready");
+            tracing::info!(job = %job.id, asset = %job.asset_id, "async upload completed");
             schedule_purge(&state);
             true
         }
@@ -3923,7 +4070,7 @@ async fn run_upload_job(state: AppState, job_id: String) {
             tracing::info!(job = %job.id, asset = %existing, "async upload matched an asset promoted first");
             true
         }
-        Ok(PromoteUpload::NotConverting | PromoteUpload::DuplicateId) => true,
+        Ok(PromoteUpload::NotActive | PromoteUpload::DuplicateId) => true,
         Err(error) => {
             tracing::error!(job = %job.id, code = error.code(), error = error.detail(), "async upload failed");
             record_upload_failure(&state, &job.id, &error).await
@@ -4065,6 +4212,15 @@ async fn convert_and_promote(
         .acquire_owned()
         .await
         .map_err(ApiError::internal)?;
+    let now = crate::unix_now().map_err(ApiError::internal)?;
+    if !state
+        .store
+        .mark_upload_job_running(&job.id, now)
+        .await
+        .map_err(ApiError::internal)?
+    {
+        return Ok(PromoteUpload::NotActive);
+    }
     // Intake checked the floor, but the renditions are written now, maybe
     // long after: the job is held to it again right before it writes, the
     // way a re-render is.
@@ -4183,7 +4339,7 @@ pub(crate) async fn fail_restored_upload_jobs(state: &AppState) {
             return;
         }
     };
-    match state.store.converting_upload_jobs().await {
+    match state.store.active_upload_jobs().await {
         Ok(jobs) => {
             for job in jobs {
                 if let Err(error) = state
@@ -4210,7 +4366,7 @@ pub(crate) async fn resume_upload_jobs(state: AppState) {
     if let Ok(now) = crate::unix_now() {
         prune_old_upload_jobs(&state, now).await;
     }
-    match state.store.converting_upload_jobs().await {
+    match state.store.active_upload_jobs().await {
         Ok(jobs) => {
             for job in jobs {
                 tracing::info!(job = %job.id, asset = %job.asset_id, "resuming async upload");
@@ -4226,7 +4382,8 @@ pub(crate) async fn resume_upload_jobs(state: AppState) {
     get,
     path = "/api/v1/uploads/{job_id}",
     params(("job_id" = String, Path)),
-    responses((status = 200, description = "The upload job, and on `ready` its asset.", body = UploadJobResponse),
+    responses((status = 200, description = "The upload job, and on `completed` its asset.", body = UploadJobResponse,
+            headers(("Cache-Control" = String, description = "Always no-store."))),
         (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
         (status = 404, description = "No such job.", body = ErrorResponse))
 )]
@@ -4234,7 +4391,7 @@ pub(super) async fn get_upload_job(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(job_id): Path<String>,
-) -> Result<Json<UploadJobResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     authorize(&state, &headers).await?;
     let not_found = || {
         ApiError::new(
@@ -4252,7 +4409,7 @@ pub(super) async fn get_upload_job(
         .ok_or_else(not_found)?;
 
     let asset = match (job.state, &job.result_id) {
-        (UploadJobState::Ready, Some(result_id)) => {
+        (JobState::Completed, Some(result_id)) => {
             let stored = state
                 .store
                 .get_asset(result_id)
@@ -4260,7 +4417,7 @@ pub(super) async fn get_upload_job(
                 .map_err(ApiError::internal)?
                 .ok_or_else(|| {
                     ApiError::internal(format!(
-                        "upload job {} is ready with asset {result_id}, which has no row",
+                        "upload job {} is completed with asset {result_id}, which has no row",
                         job.id
                     ))
                 })?;
@@ -4271,28 +4428,244 @@ pub(super) async fn get_upload_job(
                 response
             })
         }
-        (UploadJobState::Ready, None) => {
+        (JobState::Completed, None) => {
             return Err(ApiError::internal(format!(
-                "upload job {} is ready without an asset",
+                "upload job {} is completed without an asset",
                 job.id
             )));
         }
         _ => None,
     };
-    let error = match (job.error_code, job.error_message) {
-        (Some(code), Some(message)) => Some(UploadJobErrorResponse { code, message }),
-        _ => None,
-    };
+    let error = job_error_from_parts(job.error_code, job.error_message);
 
-    Ok(Json(UploadJobResponse {
+    Ok(no_store(Json(UploadJobResponse {
         job_id: job.id,
+        kind: JobKind::Upload.key(),
         id: job.asset_id.to_string(),
         state: job.state.key().to_owned(),
         created_at: job.created_at,
         updated_at: job.updated_at,
         error,
         asset,
-    }))
+    })))
+}
+
+/// A job in the unified listing or status response.
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct JobSummaryResponse {
+    job_id: String,
+    kind: &'static str,
+    /// `queued`, `running`, `completed`, `failed` or `cancelled`.
+    state: String,
+    created_at: i64,
+    updated_at: i64,
+    /// Set only when the job failed.
+    error: Option<JobErrorResponse>,
+}
+
+impl From<JobListRow> for JobSummaryResponse {
+    fn from(row: JobListRow) -> Self {
+        Self {
+            job_id: row.id,
+            kind: row.kind.key(),
+            state: row.state.key().to_owned(),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            error: job_error_from_parts(row.error_code, row.error_message),
+        }
+    }
+}
+
+impl From<&JobListRow> for JobSummaryResponse {
+    fn from(row: &JobListRow) -> Self {
+        Self {
+            job_id: row.id.clone(),
+            kind: row.kind.key(),
+            state: row.state.key().to_owned(),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            error: job_error_from_parts(row.error_code.clone(), row.error_message.clone()),
+        }
+    }
+}
+
+/// Query parameters for the unified job listing.
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(super) struct JobsQuery {
+    /// `upload`, `re-render` or `prune`.
+    kind: Option<String>,
+    /// `queued`, `running`, `completed`, `failed` or `cancelled`.
+    state: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct JobListResponse {
+    jobs: Vec<JobSummaryResponse>,
+    total: i64,
+    limit: i64,
+    offset: i64,
+}
+
+/// List async jobs across upload, re-render, and prune families.
+#[utoipa::path(
+    get,
+    path = "/api/v1/jobs",
+    params(JobsQuery),
+    responses((status = 200, description = "A page of async jobs.", body = JobListResponse,
+            headers(("Cache-Control" = String, description = "Always no-store."))),
+        (status = 400, description = "Invalid filter or paging.", body = ErrorResponse),
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse))
+)]
+pub(super) async fn list_jobs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<JobsQuery>,
+) -> Result<Response, ApiError> {
+    authorize(&state, &headers).await?;
+    let kind = match query.kind.as_deref() {
+        None => None,
+        Some(value) => Some(JobKind::from_key(value).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid_kind",
+                format!(
+                    "kind value {} must be upload, re-render or prune.",
+                    echoed(value)
+                ),
+            )
+        })?),
+    };
+    let state_filter = match query.state.as_deref() {
+        None => None,
+        Some(value) => Some(JobState::from_key(value).ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid_state",
+                format!(
+                    "state value {} must be queued, running, completed, failed or cancelled.",
+                    echoed(value)
+                ),
+            )
+        })?),
+    };
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_LIST_LIMIT)
+        .clamp(1, MAX_LIST_LIMIT);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let (rows, total) = state
+        .store
+        .list_jobs(&JobListQuery {
+            kind,
+            state: state_filter,
+            limit,
+            offset,
+        })
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(no_store(Json(JobListResponse {
+        jobs: rows.into_iter().map(JobSummaryResponse::from).collect(),
+        total,
+        limit,
+        offset,
+    })))
+}
+
+fn job_not_found() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "job_not_found",
+        "The job was not found.",
+    )
+}
+
+/// Unified status for any async job family.
+#[utoipa::path(
+    get,
+    path = "/api/v1/jobs/{job_id}",
+    params(("job_id" = String, Path)),
+    responses((status = 200, description = "The job summary.", body = JobSummaryResponse,
+            headers(("Cache-Control" = String, description = "Always no-store."))),
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
+        (status = 404, description = "No such job.", body = ErrorResponse))
+)]
+pub(super) async fn get_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Result<Response, ApiError> {
+    authorize(&state, &headers).await?;
+    let id = AssetId::parse(&job_id).map_err(|_| job_not_found())?;
+    let job = state
+        .store
+        .job_by_id(id.as_str())
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(job_not_found)?;
+    Ok(no_store(Json(JobSummaryResponse::from(job))))
+}
+
+/// Cancel a queued or running job. In-flight asset work may finish, but
+/// remaining items are not started and the job never becomes completed.
+#[utoipa::path(
+    post,
+    path = "/api/v1/jobs/{job_id}/cancel",
+    params(("job_id" = String, Path)),
+    responses((status = 200, description = "The job is cancelled or already cancelled.", body = JobSummaryResponse,
+            headers(("Cache-Control" = String, description = "Always no-store."))),
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
+        (status = 404, description = "No such job.", body = ErrorResponse),
+        (status = 409, description = "The job has already finished.", body = ErrorResponse))
+)]
+pub(super) async fn cancel_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Result<Response, ApiError> {
+    authorize(&state, &headers).await?;
+    let id = AssetId::parse(&job_id).map_err(|_| job_not_found())?;
+    let job = state
+        .store
+        .job_by_id(id.as_str())
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(job_not_found)?;
+    let now = crate::unix_now().map_err(ApiError::internal)?;
+    let outcome = match job.kind {
+        JobKind::Upload => state.store.cancel_upload_job(id.as_str(), now).await,
+        JobKind::ReRender => state.store.cancel_re_render_job(id.as_str(), now).await,
+        JobKind::Prune => state.store.cancel_prune_job(id.as_str(), now).await,
+    }
+    .map_err(ApiError::internal)?;
+    match outcome {
+        CancelJobOutcome::Cancelled => {
+            if job.kind == JobKind::Upload {
+                let dir = state.upload_job_dir(id.as_str());
+                if let Err(error) = fs::remove_dir_all(&dir).await
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::error!(job = %id, %error, "could not remove a cancelled upload's original");
+                }
+            }
+            tracing::info!(job = %id, kind = job.kind.key(), "cancelled async job");
+        }
+        CancelJobOutcome::AlreadyCancelled => {}
+        CancelJobOutcome::NotCancellable(state_name) => {
+            return Err(ApiError::conflict(
+                "job_not_cancellable",
+                format!("The job is already {}.", state_name.key()),
+            ));
+        }
+        CancelJobOutcome::NotFound => return Err(job_not_found()),
+    }
+    let updated = state
+        .store
+        .job_by_id(id.as_str())
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(job_not_found)?;
+    Ok(no_store(Json(JobSummaryResponse::from(updated))))
 }
 
 /// The widths a configuration implies, and the width each one produces.
@@ -5493,10 +5866,10 @@ mod tests {
 
     use super::{
         ByteRange, CancellationToken, HashEntryResponse, ORIGINAL_FILENAME_HEADER, PLACEHOLDER_PNG,
-        StoreError, UploadJobState, WriteFailure, echoed, if_range_matches, parse_range,
-        ready_disk, rename_rejected, retry_transient, select_format, summary_disk_fields,
+        StoreError, WriteFailure, echoed, if_range_matches, parse_range, ready_disk,
+        rename_rejected, retry_transient, select_format, summary_disk_fields,
     };
-    use crate::store::PrunedRendition;
+    use crate::store::{JobState, PrunedRendition};
 
     fn rendition(format: RenditionFormat) -> RenditionRecord {
         RenditionRecord {
@@ -5854,15 +6227,24 @@ mod tests {
     }
 
     async fn send(router: &Router, request: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let (status, _, value) = send_with_headers(router, request).await;
+        (status, value)
+    }
+
+    async fn send_with_headers(
+        router: &Router,
+        request: Request<Body>,
+    ) -> (StatusCode, HeaderMap, serde_json::Value) {
         let response = router.clone().oneshot(request).await.unwrap();
         let status = response.status();
+        let headers = response.headers().clone();
         let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let value = if body.is_empty() {
             serde_json::Value::Null
         } else {
             serde_json::from_slice(&body).unwrap()
         };
-        (status, value)
+        (status, headers, value)
     }
 
     /// Poll a job by id until it reaches a terminal state, the way a consumer
@@ -8118,15 +8500,21 @@ mod tests {
             "the floor travels with the reading so a caller can render headroom"
         );
         assert_eq!(
-            body["upload_jobs"],
-            json!({"converting": 0, "stale": 0, "stale_after_secs": 3600})
+            body["jobs"],
+            json!({
+                "upload": {"queued": 0, "running": 0, "completed": 0, "failed": 0, "cancelled": 0},
+                "re_render": {"queued": 0, "running": 0, "completed": 0, "failed": 0, "cancelled": 0},
+                "prune": {"queued": 0, "running": 0, "completed": 0, "failed": 0, "cancelled": 0},
+                "stale": 0,
+                "stale_after_secs": 3600
+            })
         );
     }
 
-    /// A job converting for longer than the threshold is counted apart, so a
-    /// stranded one shows up without a restart.
+    /// Active jobs untouched for longer than the threshold are counted apart
+    /// across every family, so a stranded one shows up without a restart.
     #[tokio::test]
-    async fn the_summary_counts_stale_converting_uploads() {
+    async fn the_summary_counts_stale_jobs_across_families() {
         let directory = tempfile::tempdir().unwrap();
         let state = AppState::new(test_config(directory.path().join("atlas")))
             .await
@@ -8152,12 +8540,36 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let item = AssetId::generate(18).unwrap();
+        state
+            .store
+            .create_re_render_job(
+                &AssetId::generate(18).unwrap().to_string(),
+                now - 2 * 60 * 60,
+                &[(item.clone(), None)],
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .create_prune_job(
+                &AssetId::generate(18).unwrap().to_string(),
+                now - 60,
+                "[1]",
+                false,
+                &[item],
+            )
+            .await
+            .unwrap();
         let router = app(state);
 
         let (status, body) = send(&router, authorized("GET", "/api/v1/summary")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["upload_jobs"]["converting"], 2);
-        assert_eq!(body["upload_jobs"]["stale"], 1);
+        assert_eq!(body["jobs"]["upload"]["queued"], 2);
+        assert_eq!(body["jobs"]["upload"]["running"], 0);
+        assert_eq!(body["jobs"]["re_render"]["queued"], 1);
+        assert_eq!(body["jobs"]["prune"]["queued"], 1);
+        assert_eq!(body["jobs"]["stale"], 2);
     }
 
     /// The floor is checked before the body is read, and a full disk does not
@@ -8301,7 +8713,7 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["ok"], true);
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(body["api"], 3);
+        assert_eq!(body["api"], 4);
         assert_eq!(body["rendition_widths"], json!([320, 640]));
         let mut formats: Vec<&str> = body["formats"]
             .as_array()
@@ -8427,7 +8839,7 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["ok"], false);
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(body["api"], 3);
+        assert_eq!(body["api"], 4);
         assert_eq!(body["reason"], "metadata_database_unreachable");
         assert!(
             body.get("rendition_widths").is_none(),
@@ -8526,6 +8938,9 @@ mod tests {
             "/api/v1/images/re-render",
             "/api/v1/images/re-render/{job_id}",
             "/api/v1/images/{id}/renditions",
+            "/api/v1/jobs",
+            "/api/v1/jobs/{job_id}",
+            "/api/v1/jobs/{job_id}/cancel",
             "/api/v1/openapi.json",
             "/api/v1/settings",
             "/api/v1/summary",
@@ -9743,6 +10158,7 @@ mod tests {
         assert!(AssetId::parse(&job_id).is_ok());
         assert!(started.get("results").is_none());
         assert!(started.get("progress").is_none());
+        assert!(started["next"].is_null());
 
         let job = wait_for_re_render_job(&router, &job_id).await;
         assert_eq!(job["state"], "completed");
@@ -9834,6 +10250,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        assert!(started["next"].is_null());
         let job = wait_for_re_render_job(&router, started["job_id"].as_str().unwrap()).await;
         assert_eq!(job["state"], "completed");
         assert_eq!(
@@ -9848,6 +10265,62 @@ mod tests {
             .collect();
         assert_eq!(ids, live, "selection order is id order");
         assert!(!ids.contains(&trashed), "the trash is not re-rendered");
+    }
+
+    /// A walk larger than one job's shard returns the cursor for the next
+    /// job, so the caller can continue without losing its place.
+    #[tokio::test]
+    async fn an_async_walk_returns_a_cursor_for_the_next_shard() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        state.max_async_re_render_walk_items = 2;
+        let router = app(state);
+        let mut live = Vec::new();
+        for size in ["400x300", "500x300", "600x300"] {
+            let image = write_test_image(&directory.path().join(format!("{size}.png")), size);
+            live.push(upload_image(&router, &image).await);
+        }
+        live.sort();
+
+        let (status, started) = send(
+            &router,
+            json_request("POST", "/api/v1/images/re-render", &json!({"async": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let next = started["next"]
+            .as_str()
+            .expect("three images outlive a two-image shard");
+        assert_eq!(next, super::encode_re_render_cursor(live[1].as_str()));
+
+        let (status, continued) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/v1/images/re-render",
+                &json!({"async": true, "after": next}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{continued}");
+        assert!(continued["next"].is_null());
+
+        let first = wait_for_re_render_job(&router, started["job_id"].as_str().unwrap()).await;
+        let second = wait_for_re_render_job(&router, continued["job_id"].as_str().unwrap()).await;
+        assert_eq!(first["progress"]["total"], 2);
+        assert_eq!(second["progress"]["total"], 1);
+        let result_ids = |job: &serde_json::Value| -> Vec<String> {
+            job["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(result_ids(&first), live[..2].to_vec());
+        assert_eq!(result_ids(&second), live[2..].to_vec());
     }
 
     /// A job's shape is validated before anything is stored: the mode rules,
@@ -9997,14 +10470,17 @@ mod tests {
         )
     }
 
-    /// Poll an upload job until it is `ready` or `failed`, as a consumer
+    /// Poll an upload job until it reaches a terminal state, as a consumer
     /// whose upload request is long gone would.
     async fn wait_for_upload_job(router: &Router, job_id: &str) -> serde_json::Value {
         let uri = format!("/api/v1/uploads/{job_id}");
         for _ in 0..600 {
             let (status, job) = send(router, authorized("GET", &uri)).await;
             assert_eq!(status, StatusCode::OK, "{job}");
-            if matches!(job["state"].as_str(), Some("ready" | "failed")) {
+            if matches!(
+                job["state"].as_str(),
+                Some("completed" | "failed" | "cancelled")
+            ) {
                 return job;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -10065,14 +10541,18 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{job}");
-        assert_eq!(job["state"], "converting");
+        assert!(
+            matches!(job["state"].as_str(), Some("queued" | "running")),
+            "{job}"
+        );
+        assert_eq!(job["kind"], "upload");
         assert_eq!(job["id"], id.as_str());
         assert!(job["asset"].is_null());
         assert!(job["error"].is_null());
 
         drop(held);
         let job = wait_for_upload_job(&router, &job_id).await;
-        assert_eq!(job["state"], "ready", "{job}");
+        assert_eq!(job["state"], "completed", "{job}");
         assert_eq!(job["asset"]["id"], id.as_str());
         assert!(job["asset"].get("deduplicated").is_none(), "{job}");
         assert!(!job["asset"]["renditions"].as_array().unwrap().is_empty());
@@ -10125,12 +10605,15 @@ mod tests {
             authorized("GET", &format!("/api/v1/uploads/{}", jobs[2])),
         )
         .await;
-        assert_eq!(
-            last["state"], "converting",
-            "the sync upload waited for the whole backlog"
+        assert!(
+            matches!(last["state"].as_str(), Some("queued" | "running")),
+            "the sync upload waited for the whole backlog: {last}"
         );
         for job in &jobs {
-            assert_eq!(wait_for_upload_job(&router, job).await["state"], "ready");
+            assert_eq!(
+                wait_for_upload_job(&router, job).await["state"],
+                "completed"
+            );
         }
     }
 
@@ -10159,7 +10642,7 @@ mod tests {
 
         let router = app(AppState::new(config.clone()).await.unwrap());
         let job = wait_for_upload_job(&router, &job_id).await;
-        assert_eq!(job["state"], "ready", "{job}");
+        assert_eq!(job["state"], "completed", "{job}");
         assert_eq!(job["asset"]["id"], id.as_str());
         assert_eq!(image_total(&router).await, 1);
         let (status, _, body) = fetch(&router, &format!("/media/{id}/original")).await;
@@ -10224,8 +10707,8 @@ mod tests {
         drop(held);
         let first = wait_for_upload_job(&router, &first_job).await;
         let second = wait_for_upload_job(&router, &second_job).await;
-        assert_eq!(first["state"], "ready", "{first}");
-        assert_eq!(second["state"], "ready", "{second}");
+        assert_eq!(first["state"], "completed", "{first}");
+        assert_eq!(second["state"], "completed", "{second}");
         assert_eq!(first["asset"]["id"], second["asset"]["id"]);
         let deduplicated = [&first, &second]
             .iter()
@@ -10301,7 +10784,7 @@ mod tests {
         assert!(written.is_ok(), "{written:?}");
         assert_eq!(calls.into_inner(), 3);
         let job = store.upload_job(&job_id).await.unwrap().unwrap();
-        assert_eq!(job.state, UploadJobState::Failed);
+        assert_eq!(job.state, JobState::Failed);
     }
 
     /// A full database will not empty itself by waiting: it is tried once
@@ -10521,7 +11004,7 @@ mod tests {
             write_test_image(&directory.path().join("queued.png"), "400x300"),
         )
         .await;
-        let (status, error) = send(
+        let (status, headers, error) = send_with_headers(
             &router,
             async_upload_request(
                 "image/png",
@@ -10531,6 +11014,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
         assert_eq!(error["error"]["code"], "upload_queue_full");
+        assert_eq!(headers["retry-after"], "5");
 
         let synchronous = tokio::spawn({
             let router = router.clone();
@@ -10542,7 +11026,7 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED, "{created}");
         assert_eq!(
             wait_for_upload_job(&router, &job_id).await["state"],
-            "ready"
+            "completed"
         );
     }
 
@@ -10564,6 +11048,291 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
             assert_eq!(error["error"]["code"], "job_not_found");
         }
+    }
+
+    /// The unified listing spans every job family, filters by kind and state,
+    /// pages stably, and returns structured job errors.
+    #[tokio::test]
+    async fn unified_job_listing_covers_every_family_and_filters() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        let now = crate::unix_now().unwrap();
+        let upload_job = AssetId::generate(18).unwrap().to_string();
+        let upload_asset = AssetId::generate(18).unwrap();
+        state
+            .store
+            .create_upload_job(
+                &crate::store::NewUploadJob {
+                    id: &upload_job,
+                    asset_id: &upload_asset,
+                    created_at: now - 300,
+                    source_format: SourceFormat::Png,
+                    bytes: 1,
+                    sha256: "abc",
+                    original_name: None,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        let item = AssetId::generate(18).unwrap();
+        let re_render_job = AssetId::generate(18).unwrap().to_string();
+        state
+            .store
+            .create_re_render_job(&re_render_job, now - 200, &[(item.clone(), None)])
+            .await
+            .unwrap();
+        state
+            .store
+            .finish_re_render_job(
+                &re_render_job,
+                now - 199,
+                JobState::Failed,
+                Some("asset_changed"),
+                Some("The asset changed."),
+            )
+            .await
+            .unwrap();
+        let prune_job = AssetId::generate(18).unwrap().to_string();
+        state
+            .store
+            .create_prune_job(&prune_job, now - 100, "[1]", false, &[item])
+            .await
+            .unwrap();
+        let router = app(state);
+
+        let (status, headers, list) =
+            send_with_headers(&router, authorized("GET", "/api/v1/jobs")).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(list["total"], 3);
+        let jobs = list["jobs"].as_array().unwrap();
+        assert_eq!(
+            jobs.iter()
+                .map(|job| job["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["prune", "re-render", "upload"]
+        );
+        assert_eq!(jobs[0]["state"], "queued");
+        assert_eq!(jobs[1]["state"], "failed");
+        assert_eq!(
+            jobs[1]["error"],
+            json!({"code": "asset_changed", "message": "The asset changed."})
+        );
+        assert_eq!(jobs[2]["state"], "queued");
+
+        let (status, filtered) =
+            send(&router, authorized("GET", "/api/v1/jobs?kind=re-render")).await;
+        assert_eq!(status, StatusCode::OK, "{filtered}");
+        assert_eq!(filtered["total"], 1);
+        assert_eq!(filtered["jobs"][0]["job_id"], re_render_job);
+
+        let (_, queued) = send(&router, authorized("GET", "/api/v1/jobs?state=queued")).await;
+        assert_eq!(queued["total"], 2);
+
+        let (_, page) = send(&router, authorized("GET", "/api/v1/jobs?limit=1&offset=1")).await;
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(page["jobs"][0]["kind"], "re-render");
+
+        let (status, headers, one) = send_with_headers(
+            &router,
+            authorized("GET", &format!("/api/v1/jobs/{re_render_job}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{one}");
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(one["kind"], "re-render");
+        assert_eq!(one["state"], "failed");
+        assert_eq!(one["error"]["code"], "asset_changed");
+
+        for (query, code) in [
+            ("kind=nope", "invalid_kind"),
+            ("state=nope", "invalid_state"),
+        ] {
+            let (status, error) =
+                send(&router, authorized("GET", &format!("/api/v1/jobs?{query}"))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+            assert_eq!(error["error"]["code"], code);
+        }
+        let (status, error) = send(
+            &router,
+            authorized(
+                "GET",
+                &format!("/api/v1/jobs/{}", AssetId::generate(18).unwrap()),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+        assert_eq!(error["error"]["code"], "job_not_found");
+    }
+
+    /// Cancelling a job frees an upload's kept original, is idempotent, and
+    /// refuses a job that already finished. The same route works for every
+    /// job family.
+    #[tokio::test]
+    async fn cancelling_jobs_is_unified_and_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        let router = app(state.clone());
+        let held = hold_conversions(&state).await;
+
+        let (status, headers, accepted) = send_with_headers(
+            &router,
+            async_upload_request(
+                "image/png",
+                write_test_image(&directory.path().join("cancel.png"), "400x300"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        let job_id = accepted["job_id"].as_str().unwrap().to_owned();
+        assert_eq!(headers["location"], format!("/api/v1/uploads/{job_id}"));
+        assert_eq!(headers["retry-after"], "1");
+        assert_eq!(headers["cache-control"], "no-store");
+        let upload_dir = state.upload_job_dir(&job_id);
+        assert!(upload_dir.exists());
+
+        let (status, headers, cancelled) = send_with_headers(
+            &router,
+            authorized("POST", &format!("/api/v1/jobs/{job_id}/cancel")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{cancelled}");
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(cancelled["kind"], "upload");
+        assert_eq!(cancelled["state"], "cancelled");
+        assert!(cancelled["asset"].is_null());
+        assert!(!upload_dir.exists());
+
+        let (status, again) = send(
+            &router,
+            authorized("POST", &format!("/api/v1/jobs/{job_id}/cancel")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["state"], "cancelled");
+        let (_, polled) = send(
+            &router,
+            authorized("GET", &format!("/api/v1/uploads/{job_id}")),
+        )
+        .await;
+        assert_eq!(polled["state"], "cancelled");
+
+        // Re-render and prune jobs use the same cancel route.
+        let item = AssetId::generate(18).unwrap();
+        let re_render_id = AssetId::generate(18).unwrap().to_string();
+        state
+            .store
+            .create_re_render_job(
+                &re_render_id,
+                crate::unix_now().unwrap(),
+                &[(item.clone(), None)],
+            )
+            .await
+            .unwrap();
+        let prune_id = AssetId::generate(18).unwrap().to_string();
+        state
+            .store
+            .create_prune_job(&prune_id, crate::unix_now().unwrap(), "[1]", false, &[item])
+            .await
+            .unwrap();
+        for (id, kind) in [(&re_render_id, "re-render"), (&prune_id, "prune")] {
+            let (status, cancelled) = send(
+                &router,
+                authorized("POST", &format!("/api/v1/jobs/{id}/cancel")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{cancelled}");
+            assert_eq!(cancelled["kind"], kind);
+            assert_eq!(cancelled["state"], "cancelled");
+        }
+
+        let finished_id = AssetId::generate(18).unwrap().to_string();
+        state
+            .store
+            .create_re_render_job(&finished_id, crate::unix_now().unwrap(), &[])
+            .await
+            .unwrap();
+        state
+            .store
+            .finish_re_render_job(
+                &finished_id,
+                crate::unix_now().unwrap(),
+                JobState::Completed,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let (status, error) = send(
+            &router,
+            authorized("POST", &format!("/api/v1/jobs/{finished_id}/cancel")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["error"]["code"], "job_not_cancellable");
+
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (_, polled) = send(
+            &router,
+            authorized("GET", &format!("/api/v1/uploads/{job_id}")),
+        )
+        .await;
+        assert_eq!(polled["state"], "cancelled", "{polled}");
+        assert_eq!(image_total(&router).await, 0);
+    }
+
+    #[tokio::test]
+    async fn busy_upload_and_job_responses_carry_retry_after() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        state.max_pending_render_jobs = 1;
+        let router = app(state.clone());
+
+        let permits = state
+            .upload_slots
+            .clone()
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
+        let png = write_test_image(&directory.path().join("busy.png"), "40x30");
+        let (status, headers, error) =
+            send_with_headers(&router, upload_request("image/png", png)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+        assert_eq!(error["error"]["code"], "upload_capacity");
+        assert_eq!(headers["retry-after"], "5");
+        drop(permits);
+
+        state
+            .store
+            .create_re_render_job(
+                &AssetId::generate(18).unwrap().to_string(),
+                crate::unix_now().unwrap(),
+                &[],
+            )
+            .await
+            .unwrap();
+        let image = AssetId::generate(18).unwrap().to_string();
+        let (status, headers, error) = send_with_headers(
+            &router,
+            json_request(
+                "POST",
+                "/api/v1/images/re-render",
+                &json!({"async": true, "ids": [{"id": image}]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+        assert_eq!(error["error"]["code"], "job_queue_full");
+        assert_eq!(headers["retry-after"], "5");
     }
 
     /// Rejected values are quoted, escaped and bounded: they are arbitrary

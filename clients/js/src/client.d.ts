@@ -47,6 +47,32 @@ export class AtlasClient {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").FormatsResponse>;
     /**
+     * List upload, re-render, and prune jobs.
+     * @param {import("./types.d.ts").JobListOptions & {signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").JobListResponse>}
+     */
+    listJobs(options?: import("./types.d.ts").JobListOptions & {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").JobListResponse>;
+    /**
+     * Read the unified summary for any async job family.
+     * @param {string} jobId
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").JobSummary>}
+     */
+    job(jobId: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").JobSummary>;
+    /**
+     * Cancel a queued or running job. Already-cancelled jobs are idempotent.
+     * @param {string} jobId
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").JobSummary>}
+     */
+    cancelJob(jobId: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").JobSummary>;
+    /**
      * @param {import("./types.d.ts").AssetKind} kind
      * @param {import("./types.d.ts").ListOptions & {signal?: AbortSignal}} [options]
      */
@@ -120,15 +146,14 @@ export class AtlasClient {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").ReRenderResult>;
     /**
-     * Start a detached re-render job.
+     * Start a detached re-render job. For a whole-collection walk, `next` is the
+     * cursor for the following job when more than 1000 images remain.
      * @param {import("./types.d.ts").ReRenderOptions & {signal?: AbortSignal}} [options]
-     * @returns {Promise<{job_id: string}>}
+     * @returns {Promise<import("./types.d.ts").ReRenderStarted>}
      */
     reRenderAsync(options?: import("./types.d.ts").ReRenderOptions & {
         signal?: AbortSignal;
-    }): Promise<{
-        job_id: string;
-    }>;
+    }): Promise<import("./types.d.ts").ReRenderStarted>;
     /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").ReRenderJob>} */
     reRenderJob(jobId: string, { signal }?: {
         signal?: AbortSignal;
