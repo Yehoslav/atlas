@@ -283,6 +283,10 @@ export type ReRenderResult = {
     next: string | null;
     remaining: number;
 };
+export type ReRenderStarted = {
+    job_id: string;
+    next: string | null;
+};
 export type ReRenderJob = {
     job_id: string;
     kind: "re-render";

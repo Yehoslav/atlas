@@ -292,12 +292,13 @@ export class AtlasClient {
   }
 
   /**
-   * Start a detached re-render job.
+   * Start a detached re-render job. For a whole-collection walk, `next` is the
+   * cursor for the following job when more than 1000 images remain.
    * @param {import("./types.js").ReRenderOptions & {signal?: AbortSignal}} [options]
-   * @returns {Promise<{job_id: string}>}
+   * @returns {Promise<import("./types.js").ReRenderStarted>}
    */
   async reRenderAsync(options = {}) {
-    return /** @type {Promise<{job_id: string}>} */ (
+    return /** @type {Promise<import("./types.js").ReRenderStarted>} */ (
       this.#reRenderRequest(options, true)
     );
   }
@@ -305,7 +306,7 @@ export class AtlasClient {
   /**
    * @param {import("./types.js").ReRenderOptions & {signal?: AbortSignal}} options
    * @param {boolean} asynchronous
-   * @returns {Promise<import("./types.js").ReRenderResult | {job_id: string}>}
+   * @returns {Promise<import("./types.js").ReRenderResult | import("./types.js").ReRenderStarted>}
    */
   async #reRenderRequest(options, asynchronous) {
     /** @type {Record<string, unknown>} */

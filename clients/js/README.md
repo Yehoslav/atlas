@@ -92,7 +92,9 @@ required unless the body is a `Blob` with a type. A filename is sent as
 survive HTTP header handling. `uploadAsync()` uses the same raw upload endpoint
 with `?async=true`; it can return an asset immediately or an `UploadAccepted`
 job handle. `reRender()` and `reRenderAsync()` are separate methods for the
-synchronous page and detached-job forms.
+synchronous page and detached-job forms. `reRenderAsync()` resolves to
+`{ job_id, next }`; when a walk covers more than 1000 images, pass `next` as
+`after` to start the following job.
 
 `pruneRenditionsDryRun({ ids, generations, pruneUnconfiguredFormats })`
 reports per image what would be removed and changes nothing.

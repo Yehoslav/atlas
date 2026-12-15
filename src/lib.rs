@@ -104,6 +104,9 @@ pub struct AppState {
     pub(crate) max_pending_uploads: usize,
     /// How many re-render or prune jobs may be active at once, per family.
     pub(crate) max_pending_render_jobs: usize,
+    /// How many live images one async re-render walk job snapshots before
+    /// returning a `next` cursor for the next job.
+    pub(crate) max_async_re_render_walk_items: usize,
     /// Cancelled when the process begins shutting down, so background work
     /// stops waiting to retry instead of holding up the exit.
     pub(crate) shutdown: tokio_util::sync::CancellationToken,
@@ -194,6 +197,7 @@ impl AppState {
             settings_lock: Arc::new(Mutex::new(())),
             max_pending_uploads: api::MAX_PENDING_UPLOADS,
             max_pending_render_jobs: api::MAX_PENDING_RENDER_JOBS,
+            max_async_re_render_walk_items: api::MAX_ASYNC_RE_RENDER_IDS,
             shutdown: tokio_util::sync::CancellationToken::new(),
             last_purge: Arc::new(Mutex::new(None)),
             backup_lock: Arc::new(Mutex::new(())),

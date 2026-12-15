@@ -46,6 +46,10 @@ before this file was added are described by their git tags.
   `Cache-Control: no-store`; job status/list/cancel responses are `no-store`;
   busy `503` responses carry `Retry-After` and upload-slot contention is
   `503 upload_capacity`.
+- Async re-render walks return a `next` cursor in the `202` response when more
+  live images remain, so collections larger than 1000 can be re-rendered as
+  consecutive jobs. Each job snapshots up to 1000 images, and explicit `ids`
+  batches keep the same cap.
 
 ### Changed
 

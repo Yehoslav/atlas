@@ -174,9 +174,9 @@ test("camelCase re-render options map to the wire contract", async () => {
   let body;
   const atlas = client((_url, init) => {
     body = JSON.parse(String(init.body));
-    return Response.json({ job_id: "job-id" }, { status: 202 });
+    return Response.json({ job_id: "job-id", next: null }, { status: 202 });
   });
-  await atlas.reRenderAsync({
+  const started = await atlas.reRenderAsync({
     ids: [{ id: "asset-id", expectGeneration: 3 }],
     after: "cursor",
   });
@@ -185,6 +185,7 @@ test("camelCase re-render options map to the wire contract", async () => {
     after: "cursor",
     async: true,
   });
+  assert.deepEqual(started, { job_id: "job-id", next: null });
 });
 
 test("camelCase prune options map to the wire contract", async () => {

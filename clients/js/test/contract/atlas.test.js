@@ -233,6 +233,7 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
   const asyncRender = await atlas.reRenderAsync({
     ids: [{ id: image.id, expectGeneration: newGeneration + 1 }],
   });
+  assert.equal(asyncRender.next, null);
   const renderJob = await waitForReRender(atlas, asyncRender.job_id);
   assert.equal(renderJob.progress.re_encoded, 1);
 

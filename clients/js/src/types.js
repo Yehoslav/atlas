@@ -271,6 +271,10 @@
  * @property {string | null} next
  * @property {number} remaining
  *
+ * @typedef {Object} ReRenderStarted
+ * @property {string} job_id
+ * @property {string | null} next
+ *
  * @typedef {Object} ReRenderJob
  * @property {string} job_id
  * @property {"re-render"} kind

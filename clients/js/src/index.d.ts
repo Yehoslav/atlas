@@ -148,15 +148,14 @@ export class AtlasClient {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").ReRenderResult>;
     /**
-     * Start a detached re-render job.
+     * Start a detached re-render job. For a whole-collection walk, `next` is the
+     * cursor for the following job when more than 1000 images remain.
      * @param {import("./types.d.ts").ReRenderOptions & {signal?: AbortSignal}} [options]
-     * @returns {Promise<{job_id: string}>}
+     * @returns {Promise<import("./types.d.ts").ReRenderStarted>}
      */
     reRenderAsync(options?: import("./types.d.ts").ReRenderOptions & {
         signal?: AbortSignal;
-    }): Promise<{
-        job_id: string;
-    }>;
+    }): Promise<import("./types.d.ts").ReRenderStarted>;
     /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").ReRenderJob>} */
     reRenderJob(jobId: string, { signal }?: {
         signal?: AbortSignal;

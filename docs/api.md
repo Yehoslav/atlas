@@ -333,13 +333,14 @@ can be stored whole and served untouched instead of being re-encoded.
   without re-encoding completed assets.
 
   With `"async": true` the same selection runs as a job instead of holding the
-  request open: the answer is `202` with a `job_id`, returned as soon as the
-  selection is validated and stored, and processing continues with no connection
-  attached — a disconnect, timeout or reload cannot cancel it. Async accepts
-  the same `ids` batch (up to 1000 items) or a whole-collection walk (with an
-  optional `after`; `limit` does not apply, because a job processes its whole
-  selection, and a walk covering more than 1000 live images is refused with
-  `400 too_many_ids`). The `202` carries `Location`,
+  request open: the answer is `202` with a `job_id` and `next`, returned as
+  soon as the selection is validated and stored, and processing continues with
+  no connection attached — a disconnect, timeout or reload cannot cancel it.
+  Async accepts the same `ids` batch (up to 1000 items) or a whole-collection
+  walk (with an optional `after`; `limit` remains synchronous-only). Each async
+  walk job snapshots up to 1000 live images and returns a `next` cursor for the
+  next job, or `null` when the walk is done; `next` is also `null` for explicit
+  `ids`. The `202` carries `Location`,
   `Retry-After`, and `Cache-Control: no-store`. Poll
   `GET /api/v1/images/re-render/{job_id}` for `kind`, `state` (`queued`,
   `running`, `completed`, `failed`, or `cancelled`), `progress` (`total`,

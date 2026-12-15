@@ -16,11 +16,13 @@ versioned independently of the Atlas service and its releases are tagged
   job listing, status, and cancellation routes.
 - `PruneOptions`, `PruneResult`, `PruneDryRun`, `PruneStarted`,
   `PruneJob`, `JobKind`, `JobState`, `JobSummary`, `JobStateCounts`,
-  `JobListOptions`, and `JobListResponse` types, the optional `details` of
-  `ErrorDetail`, and the `generation_pruned`, `rendition_pruned`,
-  `invalid_target`, `invalid_limit`, `conflicting_prune_modes`,
-  `current_generation`, `job_not_cancellable`, and `job_queue_full` error
-  codes.
+  `JobListOptions`, `JobListResponse`, and `ReRenderStarted` types, the
+  optional `details` of `ErrorDetail`, and the `generation_pruned`,
+  `rendition_pruned`, `invalid_target`, `invalid_limit`,
+  `conflicting_prune_modes`, `current_generation`, `job_not_cancellable`, and
+  `job_queue_full` error codes.
+- `reRenderAsync()` resolves to `{ job_id, next }`; `next` continues a
+  whole-collection walk when more than 1000 images remain.
 
 ### Changed
 

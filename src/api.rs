@@ -3051,9 +3051,11 @@ const MAX_RE_RENDER_IDS: usize = 100;
 /// How many assets one asynchronous job may cover.
 ///
 /// A job snapshots its selection into durable rows at creation, so the cap
-/// bounds the work one accepted job can ever ask for. A consumer with more
-/// images shards the walk with `after`, starting one job per shard.
-const MAX_ASYNC_RE_RENDER_IDS: usize = 1000;
+/// bounds the work one accepted job can ever ask for. Explicit `ids` batches
+/// may contain at most this many items; a whole-collection walk snapshots at
+/// most this many images and returns a `next` cursor when more remain, so the
+/// caller starts one job per shard.
+pub(crate) const MAX_ASYNC_RE_RENDER_IDS: usize = 1000;
 
 /// Re-encode selected images, synchronously or as a detached job.
 ///
@@ -3258,11 +3260,14 @@ pub(crate) fn job_error_from_parts(
     })
 }
 
-/// The answer to starting an asynchronous job: nothing but the handle the
-/// caller polls. The work itself is already durable in the job rows.
+/// The answer to starting an asynchronous job: the handle the caller polls,
+/// plus the cursor for the next shard of a whole-collection walk.
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct ReRenderStartResponse {
     job_id: String,
+    /// Where the next async job continues a whole-collection walk; `null`
+    /// once the walk is done, and for explicit `ids`.
+    next: Option<String>,
 }
 
 /// A job's lifecycle, progress, and per-asset results.
@@ -3407,45 +3412,39 @@ async fn start_re_render_job(
     if request.limit.is_some() {
         return Err(ApiError::bad_request(
             "limit_in_async_mode",
-            "limit applies to synchronous pages only; an async job processes its whole selection.",
+            format!(
+                "limit applies only to synchronous pages; an async walk processes up to \
+                 {MAX_ASYNC_RE_RENDER_IDS} images per job and returns next to continue."
+            ),
         ));
     }
-    let items = if let Some(items) = request.ids {
+    let (items, next) = if let Some(items) = request.ids {
         if request.after.is_some() {
             return Err(ApiError::bad_request(
                 "conflicting_re_render_modes",
                 "ids cannot be combined with after.",
             ));
         }
-        validate_re_render_items(items, MAX_ASYNC_RE_RENDER_IDS)?
+        (
+            validate_re_render_items(items, MAX_ASYNC_RE_RENDER_IDS)?,
+            None,
+        )
     } else {
         // The walk is snapshotted into items: the selection a job was
         // accepted for does not shift underneath it while it runs, so
         // `total` is exact and every selected asset has a results row
         // whether or not it still exists by the time the job reaches it.
+        // More live images than fit in one job become a `next` cursor for
+        // the next shard, matching the prune walk and the synchronous page.
         let after = request
             .after
             .as_deref()
             .map(decode_re_render_cursor)
             .transpose()?;
-        let (ids, _) = state
-            .store
-            .live_images_after(
-                after.as_ref(),
-                i64::try_from(MAX_ASYNC_RE_RENDER_IDS).unwrap_or(i64::MAX) + 1,
-            )
-            .await
-            .map_err(ApiError::internal)?;
-        if ids.len() > MAX_ASYNC_RE_RENDER_IDS {
-            return Err(ApiError::bad_request(
-                "too_many_ids",
-                format!(
-                    "a job may cover at most {MAX_ASYNC_RE_RENDER_IDS} live images; \
-                     start another job with after to continue."
-                ),
-            ));
-        }
-        ids.into_iter().map(|id| (id, None)).collect::<Vec<_>>()
+        let (ids, next) =
+            snapshot_re_render_walk(state, after.as_ref(), state.max_async_re_render_walk_items)
+                .await?;
+        (ids.into_iter().map(|id| (id, None)).collect(), next)
     };
 
     if state
@@ -3471,8 +3470,29 @@ async fn start_re_render_job(
     tokio::spawn(run_re_render_job(state.clone(), job_id.clone()));
     Ok(job_accepted(
         format!("/api/v1/images/re-render/{job_id}"),
-        ReRenderStartResponse { job_id },
+        ReRenderStartResponse { job_id, next },
     ))
+}
+
+/// Snapshot one shard of an async whole-collection walk and report where the
+/// next shard starts.
+async fn snapshot_re_render_walk(
+    state: &AppState,
+    after: Option<&AssetId>,
+    limit: usize,
+) -> Result<(Vec<AssetId>, Option<String>), ApiError> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let (ids, remaining) = state
+        .store
+        .live_images_after(after, limit)
+        .await
+        .map_err(ApiError::internal)?;
+    let next = if remaining > 0 {
+        ids.last().map(|id| encode_re_render_cursor(id.as_str()))
+    } else {
+        None
+    };
+    Ok((ids, next))
 }
 
 /// Process one job to completion, detached from every connection.
@@ -10138,6 +10158,7 @@ mod tests {
         assert!(AssetId::parse(&job_id).is_ok());
         assert!(started.get("results").is_none());
         assert!(started.get("progress").is_none());
+        assert!(started["next"].is_null());
 
         let job = wait_for_re_render_job(&router, &job_id).await;
         assert_eq!(job["state"], "completed");
@@ -10229,6 +10250,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        assert!(started["next"].is_null());
         let job = wait_for_re_render_job(&router, started["job_id"].as_str().unwrap()).await;
         assert_eq!(job["state"], "completed");
         assert_eq!(
@@ -10243,6 +10265,62 @@ mod tests {
             .collect();
         assert_eq!(ids, live, "selection order is id order");
         assert!(!ids.contains(&trashed), "the trash is not re-rendered");
+    }
+
+    /// A walk larger than one job's shard returns the cursor for the next
+    /// job, so the caller can continue without losing its place.
+    #[tokio::test]
+    async fn an_async_walk_returns_a_cursor_for_the_next_shard() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap();
+        state.max_async_re_render_walk_items = 2;
+        let router = app(state);
+        let mut live = Vec::new();
+        for size in ["400x300", "500x300", "600x300"] {
+            let image = write_test_image(&directory.path().join(format!("{size}.png")), size);
+            live.push(upload_image(&router, &image).await);
+        }
+        live.sort();
+
+        let (status, started) = send(
+            &router,
+            json_request("POST", "/api/v1/images/re-render", &json!({"async": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let next = started["next"]
+            .as_str()
+            .expect("three images outlive a two-image shard");
+        assert_eq!(next, super::encode_re_render_cursor(live[1].as_str()));
+
+        let (status, continued) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/v1/images/re-render",
+                &json!({"async": true, "after": next}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{continued}");
+        assert!(continued["next"].is_null());
+
+        let first = wait_for_re_render_job(&router, started["job_id"].as_str().unwrap()).await;
+        let second = wait_for_re_render_job(&router, continued["job_id"].as_str().unwrap()).await;
+        assert_eq!(first["progress"]["total"], 2);
+        assert_eq!(second["progress"]["total"], 1);
+        let result_ids = |job: &serde_json::Value| -> Vec<String> {
+            job["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(result_ids(&first), live[..2].to_vec());
+        assert_eq!(result_ids(&second), live[2..].to_vec());
     }
 
     /// A job's shape is validated before anything is stored: the mode rules,

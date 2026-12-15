@@ -527,9 +527,10 @@ collections.
   optional expected generations for retry-safe re-encoding, or a cursor walk of
   all live images. Per-item outcomes report re-encoded, skipped and failed
   assets; walk cursors are opaque and versioned. With `async: true` the same
-  selection is accepted as a job: `202` with a `job_id` (up to 1000 items),
-  polled at `GET /api/v1/images/re-render/{job_id}` for state, progress and
-  per-asset results, surviving restarts and resuming from pending items.
+  selection is accepted as a job: `202` with a `job_id` and, for a walk, the
+  `next` cursor for the following shard (up to 1000 images per job), polled at
+  `GET /api/v1/images/re-render/{job_id}` for state, progress and per-asset
+  results, surviving restarts and resuming from pending items.
 - `POST /api/v1/images/prune-renditions` — authenticated removal of named
   superseded generations and of unconfigured formats. A dry run by default;
   `"dry_run": false` answers `202` with a `job_id`, polled at

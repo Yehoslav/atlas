@@ -49,6 +49,7 @@ export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.
  * @typedef {import("./types.js").ReRenderJob} ReRenderJob
  * @typedef {import("./types.js").ReRenderOptions} ReRenderOptions
  * @typedef {import("./types.js").ReRenderResult} ReRenderResult
+ * @typedef {import("./types.js").ReRenderStarted} ReRenderStarted
  * @typedef {import("./types.js").RequestOptions} RequestOptions
  * @typedef {import("./types.js").SettingsPatch} SettingsPatch
  * @typedef {import("./types.js").SettingsResponse} SettingsResponse
