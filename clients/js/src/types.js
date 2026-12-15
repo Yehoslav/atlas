@@ -6,8 +6,8 @@
  * @typedef {"asset_changed" | "asset_not_found" | "asset_purged" | "asset_retired" | "data_too_large" | "duplicate_id" | "empty_upload" | "insufficient_storage"} AssetErrorCode
  * @typedef {"async_not_supported" | "backup_in_progress" | "backup_not_found" | "backup_schema_too_new" | "conflicting_prune_modes" | "conflicting_re_render_modes" | "current_generation" | "job_not_cancellable" | "job_not_found" | "job_queue_full" | "limit_in_async_mode" | "restore_busy" | "restore_in_progress" | "restore_not_found"} JobErrorCode
  * @typedef {"internal_error" | "invalid_asset_id" | "invalid_asset_ids" | "invalid_backup" | "invalid_content_length" | "invalid_cursor" | "invalid_filename" | "invalid_format" | "invalid_generation" | "invalid_kind" | "invalid_limit" | "invalid_media" | "invalid_mime" | "invalid_order" | "invalid_query" | "invalid_request_body" | "invalid_sha256" | "invalid_sort" | "invalid_state" | "invalid_target" | "invalid_widths"} InvalidRequestErrorCode
- * @typedef {"multi_frame_unsupported" | "not_acceptable" | "processor_unavailable" | "rendition_format_not_found" | "rendition_not_found" | "generation_not_found" | "generation_pruned" | "rendition_pruned" | "too_many_hashes" | "too_many_ids" | "unauthorized" | "unknown_action" | "unknown_asset"} MediaApiErrorCode
- * @typedef {"upload_capacity" | "upload_queue_full" | "upload_too_large" | "unsupported_media_type" | "network_error" | "invalid_response" | "missing_token"} TransportErrorCode
+ * @typedef {"image_too_large" | "multi_frame_unsupported" | "not_acceptable" | "processing_timeout" | "processor_unavailable" | "rendition_format_not_found" | "rendition_not_found" | "generation_not_found" | "generation_pruned" | "rendition_pruned" | "too_many_hashes" | "too_many_ids" | "unauthorized" | "unknown_action" | "unknown_asset"} MediaApiErrorCode
+ * @typedef {"upload_processing_paused" | "upload_capacity" | "upload_queue_full" | "upload_too_large" | "unsupported_media_type" | "network_error" | "invalid_response" | "missing_token"} TransportErrorCode
  * @typedef {AssetErrorCode | JobErrorCode | InvalidRequestErrorCode | MediaApiErrorCode | TransportErrorCode} KnownAtlasErrorCode
  * @typedef {KnownAtlasErrorCode | (string & {})} AtlasErrorCode
  *
@@ -113,7 +113,7 @@
  * @property {number | null} data_dir_free_bytes
  * @property {number | null} data_dir_total_bytes
  * @property {number} min_free_bytes
- * @property {{upload: JobStateCounts, re_render: JobStateCounts, prune: JobStateCounts, stale: number, stale_after_secs: number}} jobs
+ * @property {{upload: JobStateCounts, re_render: JobStateCounts, prune: JobStateCounts, stale: number, stale_after_secs: number, upload_paused: UploadPaused | null}} jobs
  *
  * @typedef {Object} SettingsValues
  * @property {number} max_image_bytes
@@ -232,6 +232,10 @@
  *
  * @typedef {"upload" | "re-render" | "prune"} JobKind
  * @typedef {"queued" | "running" | "completed" | "failed" | "cancelled"} JobState
+ * @typedef {"storage_full" | "store_unavailable" | "processor_unavailable" | "conversion_io"} UploadPauseReason
+ *
+ * @typedef {Object} UploadPaused
+ * @property {UploadPauseReason} reason
  *
  * @typedef {Object} UploadJob
  * @property {string} job_id

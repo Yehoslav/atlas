@@ -50,6 +50,16 @@ before this file was added are described by their git tags.
   live images remain, so collections larger than 1000 can be re-rendered as
   consecutive jobs. Each job snapshots up to 1000 images, and explicit `ids`
   batches keep the same cap.
+- Async upload failures are classified for logging and orchestration. A
+  job-local corrupt or over-limit input fails only its own job, while the first
+  process-wide failure (storage full, unwritable store, three consecutive
+  processor spawn failures, or a disk-full or read-only conversion I/O
+  failure) logs once and pauses async upload processing: new `?async=true`
+  intake and active upload polls answer
+  `503 upload_processing_paused` (without `Retry-After`, since the pause clears
+  only on restart), queued jobs keep their originals, and
+  `summary.jobs.upload_paused` reports the reason category. A restart clears
+  the pause and resumes active uploads.
 
 ### Changed
 
@@ -64,11 +74,14 @@ before this file was added are described by their git tags.
 
 ### Removed
 
-- **Breaking:** the API compatibility marker is now `4`. Async upload job
+- **Breaking:** the API compatibility marker is now `5`. Async upload job
   states no longer use `converting`/`ready` (use `queued`/`running` and
-  `completed`); `summary.upload_jobs` is replaced by `summary.jobs`; and
+  `completed`); `summary.upload_jobs` is replaced by `summary.jobs`;
   upload-slot contention reports `upload_capacity` instead of
-  `processor_unavailable`.
+  `processor_unavailable`; decoded image dimension/pixel limits answer `413
+  image_too_large` instead of `413 upload_too_large`; and conversion timeouts
+  answer `503 processing_timeout` with `Retry-After` instead of `422
+  invalid_media`.
 - **Breaking:** `GET /api/v1/images/{id}/srcset` is removed, along with the
   `srcset` field of the `POST /api/v1/images/{id}/renditions` answer. It
   returned only relative URLs, so it could not serve a site on another

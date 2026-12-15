@@ -136,7 +136,10 @@ can be stored whole and served untouched instead of being re-encoded.
   state (`queued`, `running`, `completed`, `failed`, `cancelled`), plus how
   many active jobs are `stale`: not updated for `stale_after_secs` (an hour).
   A stale count that does not fall is a job that will not finish before the
-  next restart.
+  next restart. `jobs.upload_paused` is `null` normally, or
+  `{"reason": "storage_full"}` (equivalently `store_unavailable`,
+  `processor_unavailable`, or `conversion_io`) while process-wide failures
+  have paused async upload processing; a restart clears it.
 - `GET /api/v1/formats` — authenticated list of what each collection accepts,
   the `mime` groups they answer to, and whether they get renditions. Derived
   from the same table the upload path validates against, so it cannot
@@ -321,7 +324,9 @@ can be stored whole and served untouched instead of being re-encoded.
   generation. Otherwise Atlas re-encodes it once. To make a retry safe, set it
   to the listed generation plus one. Omit the expectation to always re-encode.
   Each item is independently reported in `re_encoded`,
-  `skipped`, or `failures`; failure entries include an error code and message.
+  `skipped`, or `failures`; failure entries include an error code and message
+  using the same media error mappings as uploads (`413 image_too_large`,
+  `503 processing_timeout`, and so on).
   The batch response has `next: null` and `remaining: 0`.
 
   To walk the whole live collection, send `{"limit":10,"after":"…"}`;
@@ -368,13 +373,18 @@ can be stored whole and served untouched instead of being re-encoded.
   `cancelled`), the reserved `id`, on `completed` the `asset` a synchronous
   upload would have answered with, and on `failed` the structured `error` it
   would have answered with. An unknown or malformed id is `404
-  job_not_found`.
+  job_not_found`. An active job while async processing is paused answers
+  `503 upload_processing_paused` with `Cache-Control: no-store` and no
+  `Retry-After`, because the pause clears only on restart; terminal states
+  still answer `200`.
 - `GET /api/v1/jobs` — authenticated listing of all async jobs with `limit`
   (default 50, max 200), `offset`, `total`, and optional `kind` (`upload`,
   `re-render`, `prune`) and `state` filters. Newest first. Each entry has
   `job_id`, `kind`, `state`, `created_at`, `updated_at`, and `error`.
 - `GET /api/v1/jobs/{job_id}` — authenticated unified summary for any job
-  family, with the same fields as a listing entry.
+  family, with the same fields as a listing entry. An active upload job while
+  async processing is paused answers `503 upload_processing_paused` with
+  `Cache-Control: no-store` and no `Retry-After`, like its upload status route.
 - `POST /api/v1/jobs/{job_id}/cancel` — authenticated cancellation of a queued
   or running job; answers the updated summary with `state: "cancelled"`.
   Repeating cancellation on a cancelled job is a `200` no-op; cancelling a
@@ -387,8 +397,12 @@ Async job ids are opaque and all three job families share the same lifecycle:
 are `{code, message}` objects. All status, listing, and cancellation responses
 carry `Cache-Control: no-store`; accepted `202` responses carry a `Location`
 header pointing at the job's status route and a `Retry-After` poll hint. Busy
-`503` responses (`upload_queue_full`, `upload_capacity`, `job_queue_full`)
-carry `Retry-After`. Durable job rows are retained until
+and retryable `503` responses (`upload_queue_full`, `upload_capacity`,
+`job_queue_full`, `processing_timeout`, `processor_unavailable`) carry
+`Retry-After`; `upload_processing_paused` does not, because it clears only on
+restart. `Retry-After` is only a hint that a new request may succeed later: a
+failed async job is terminal and never retried automatically, so the client
+must resubmit it. Durable job rows are retained until
 `ATLAS_TRASH_RETENTION_DAYS` after reaching a terminal state; queued and
 running jobs are never pruned. A pruned job id answers `404 job_not_found`,
 the same as an id Atlas never issued.
@@ -804,6 +818,30 @@ disk that fills during a write still produces a clean error. Reads, deletes and
 restores keep working below the floor — an operator needs them to free space.
 Set the floor to `0` to disable it.
 
+Conversion failures keep distinct codes so a client can tell bad bytes from
+its own limits and from a problem on the server. Going over the uploaded byte
+limit is `413 upload_too_large`; an image whose decoded dimensions or pixel
+count exceed `ATLAS_MAX_IMAGE_DIMENSION` or `ATLAS_MAX_IMAGE_PIXELS` is
+`413 image_too_large`, whose message names those decoded limits rather than
+the byte limit. Corrupt or unsupported media and an ImageMagick processing
+failure of the bytes are `422 invalid_media`; multi-frame and animation-cap
+refusals keep their own `422` codes. A conversion that exceeds its configured
+time limit is `503 processing_timeout` with `Retry-After`, because load may
+be the cause and retrying can succeed — not `422 invalid_media`. An unavailable
+ImageMagick binary is `503 processor_unavailable` with `Retry-After`; a single
+spawn failure is transient, and three consecutive async spawn failures pause
+processing; any successful ImageMagick start resets the count. A conversion
+I/O failure is the generic `500 internal_error`; only disk-full, quota, or
+read-only conditions pause async processing, while other I/O errors fail only
+the individual job. The internal cause is logged but never exposed in the
+response. Synchronous
+uploads, `/renditions`, and async upload job results all use these same
+mappings. A timeout recorded on an async upload leaves a terminal `failed` job:
+`Retry-After` says a new request may work later, not that Atlas queued a retry,
+so the client must resubmit the upload. Internally each failure is also
+classified as client input, transient, or a process-wide failure, which drives
+log levels and the async upload pause below.
+
 ### Uploading without waiting
 
 A synchronous image upload holds the request for every rendition, which for a
@@ -823,7 +861,8 @@ curl -X POST \
 - **Refusal stays synchronous.** The byte limit, the signature check, the
   multi-frame refusal and the disk floor all run before the `202`, with the
   same statuses as a synchronous upload. A decoded-size limit is only known
-  once ImageMagick reads the file, so that one fails the job instead.
+  once ImageMagick reads the file, so that one fails the job with
+  `413 image_too_large` instead.
 - **Nothing partial is visible.** The `id` is reserved, not published: every
   metadata route and every `/media` URL answers `404` for it until the job is
   `completed`, and then the asset appears with all its renditions at once.
@@ -832,7 +871,27 @@ curl -X POST \
   or `failed` with a structured `error` — the code and message a synchronous
   upload of the same bytes would have answered with. Cancellation ends in
   `cancelled` with no asset. Status responses carry `Cache-Control: no-store`
-  and no `ETag`.
+  and no `ETag`. While async processing is paused (below), polling an active
+  upload job answers `503 upload_processing_paused` with `Cache-Control:
+  no-store` and no `Retry-After` instead of a `200` that would imply progress;
+  terminal states keep answering `200`. The unified
+  `GET /api/v1/jobs/{job_id}` route does the same for an active upload job.
+- **Process-wide failures pause the queue.** A corrupt, unsupported or
+  over-limit image, or a single conversion timeout, fails only its own job and
+  the next job runs normally. A failure that affects the whole process — the
+  data volume full or below its floor, the metadata store unable to accept
+  writes (`SQLITE_FULL`, `SQLITE_READONLY`, `SQLITE_IOERR`, `SQLITE_CORRUPT`,
+  `SQLITE_NOTADB`, `SQLITE_NOMEM`), three consecutive ImageMagick spawn
+  failures, or a disk-full, quota, or read-only conversion I/O failure — trips
+  an in-memory pause on the first occurrence, logs that cause once with the
+  affected job count, and stops queued upload jobs before they convert. New `?async=true` requests answer `503 upload_processing_paused`
+  with the reason category (`storage_full`, `store_unavailable`,
+  `processor_unavailable`, or `conversion_io`) and `Cache-Control: no-store`,
+  but no `Retry-After`, before their body is read; `upload_queue_full` remains
+  the separate response for a full queue. Queued jobs stay `queued` with their
+  originals intact and can still be cancelled. The pause is not persisted and
+  clears only on restart, which resumes active upload jobs; synchronous uploads
+  and documents are unaffected while paused.
 - **Duplicates.** Bytes already live in the collection answer `200` with that
   asset at once, as a synchronous upload does; there is nothing to convert.
   Identical bytes accepted twice before either converted are reconciled when
@@ -951,7 +1010,7 @@ leave this on the loopback.
 {
   "ok": true,
   "version": "0.1.0-alpha.5",
-  "api": 3,
+  "api": 5,
   "rendition_widths": [320, 640, 960, 1280],
   "formats": ["jpeg", "png", "webp", "avif", "jxl"],
   "writable": true,
@@ -964,7 +1023,9 @@ answers a `SELECT 1`. The integrity checks are startup-only. Disk space is
 data, not readiness — `writable` is false when the data volume is below
 `ATLAS_MIN_FREE_BYTES`, and the consumer decides whether that is a reason to
 hold a deploy. A volume that cannot be read at all is reported as zero free
-and is never writable, whatever the floor says, and the log says why.
+and is never writable, whatever the floor says, and the log says why. A paused
+async upload queue is likewise data, reported by `/api/v1/summary`; `/readyz`
+does not perform a write probe to detect it.
 
 `formats` is a set, not a list: it names the rendition formats this instance
 generates, not every format it could write. A transparent source is written
@@ -977,7 +1038,7 @@ When the database does not answer, the status is `503` and the body keeps the
 contract, so "down" and "too old" are distinguishable:
 
 ```json
-{"ok":false,"version":"0.1.0-alpha.5","api":3,"reason":"metadata_database_unreachable"}
+{"ok":false,"version":"0.1.0-alpha.5","api":5,"reason":"metadata_database_unreachable"}
 ```
 
 `api` is the compatibility marker. It starts at 1 and is incremented when a
@@ -986,8 +1047,13 @@ changes or disappears — never for an additive field or route. It is a promise
 to be honest about breaking changes, not a promise that there are none.
 `version` is the crate version, the same one the image is labelled with.
 
-Current marker: **4**.
+Current marker: **5**.
 
+- `5` — decoded dimension/pixel limits answer `413 image_too_large` instead
+  of `413 upload_too_large`, and conversion timeouts answer
+  `503 processing_timeout` with `Retry-After` instead of `422 invalid_media`.
+  Async upload processing can pause with `503 upload_processing_paused` until
+  restart, and `summary.jobs.upload_paused` reports the reason.
 - `4` — async job states are unified as `queued`, `running`, `completed`,
   `failed`, and `cancelled` (upload jobs no longer use `converting`/`ready`);
   job-level errors are `{code, message}` objects across all job families;
