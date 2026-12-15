@@ -168,7 +168,10 @@ media files and media metadata only.
   it as a job with the re-render job's lifecycle. The current generation and
   the configured formats are never selected, and a format is not pruned at a
   width where it is the only rendition, because the width's URL would then
-  fall back to another width's bytes. Removed widths are not pruned at all:
+  fall back to another width's bytes. An apply job snapshots the configured
+  formats with its selected assets, and a dry run snapshots them for the
+  request, so a live settings change cannot alter what counts as
+  unconfigured mid-operation. Removed widths are not pruned at all:
   a consumer that only needs small renditions uploads a small original, and
   Atlas stores no upscaled copies. A pruned rendition leaves a tombstone, so
   its URL answers `410` rather than `404`; the rows and tombstones commit in
@@ -771,7 +774,11 @@ do with media, and only a consumer with its own content database can answer.
   swap, persist atomically, refuse fields an environment variable overrides,
   preserve startup-only process shape, and leave the running configuration
   unchanged when validation or the operator configuration fails. A corrupt
-  managed file is recoverable by deleting it.
+  managed file is recoverable by deleting it. Each conversion item captures one
+  paired configuration and processor snapshot when it starts, so a settings
+  change cannot mix widths, formats, timeouts, or limits within it; a
+  re-render batch may span a change because each image is its own item. Prune
+  jobs persist their configured formats with their selection.
 - Deleting stops public delivery before the files move; a trashed asset serves
   the placeholder; restore returns the bytes to the same URLs; purge keeps a
   tombstone and skips pinned assets.

@@ -62,6 +62,9 @@ pub(crate) struct PruneRequest {
 /// What every selected image is pruned of.
 struct Target {
     generations: Vec<u32>,
+    /// Configured formats captured for this request or job; `None` means
+    /// `prune_unconfigured_formats` was not requested.
+    rendition_formats: Vec<RenditionFormat>,
     prune_unconfigured_formats: bool,
 }
 
@@ -259,7 +262,11 @@ pub(crate) async fn prune_renditions(
     api::authorize(&state, &headers).await?;
     let request: PruneRequest = api::optional_json(&body)?;
     let dry_run = request.dry_run.unwrap_or(true);
-    let (selection, target) = validate(request, dry_run)?;
+    // Snapshot the configured formats once for this request. A dry run keeps
+    // them for every image in the page; an apply job persists them with the
+    // selected items so a later settings change cannot alter its target.
+    let config = state.config();
+    let (selection, target) = validate(request, dry_run, config.rendition_formats.clone())?;
     let (ids, next, remaining) = select(&state, selection).await?;
 
     if dry_run {
@@ -296,12 +303,15 @@ pub(crate) async fn prune_renditions(
         .to_string();
     let now = crate::unix_now().map_err(ApiError::internal)?;
     let generations = serde_json::to_string(&target.generations).map_err(ApiError::internal)?;
+    let rendition_formats =
+        serialize_rendition_formats(&target.rendition_formats).map_err(ApiError::internal)?;
     state
         .store
         .create_prune_job(
             &job_id,
             now,
             &generations,
+            &rendition_formats,
             target.prune_unconfigured_formats,
             &ids,
         )
@@ -317,7 +327,11 @@ pub(crate) async fn prune_renditions(
 }
 
 /// Check a request before anything is read or stored.
-fn validate(request: PruneRequest, dry_run: bool) -> Result<(Selection, Target), ApiError> {
+fn validate(
+    request: PruneRequest,
+    dry_run: bool,
+    rendition_formats: Vec<RenditionFormat>,
+) -> Result<(Selection, Target), ApiError> {
     if request.generations.is_empty() && !request.prune_unconfigured_formats {
         return Err(ApiError::bad_request(
             "invalid_target",
@@ -346,6 +360,7 @@ fn validate(request: PruneRequest, dry_run: bool) -> Result<(Selection, Target),
     }
     let target = Target {
         generations,
+        rendition_formats,
         prune_unconfigured_formats: request.prune_unconfigured_formats,
     };
 
@@ -466,7 +481,7 @@ async fn inspect(
         &inventory,
         &target.generations,
         target.prune_unconfigured_formats,
-        &state.config().rendition_formats,
+        &target.rendition_formats,
     )
     .map_err(|error| PruneResult::with_error(id, "failed", &error))?;
     Ok((inventory.generation, plan))
@@ -745,8 +760,17 @@ async fn run_prune_job(state: AppState, job_id: String) {
             return;
         }
     };
+    let rendition_formats =
+        match resolve_rendition_formats(&state, &job_id, job.rendition_formats.as_deref()).await {
+            Ok(formats) => formats,
+            Err(error) => {
+                fail_prune_job(&state, &job_id, &error, epoch).await;
+                return;
+            }
+        };
     let target = Target {
         generations,
+        rendition_formats,
         prune_unconfigured_formats: job.prune_unconfigured_formats,
     };
     let pending = match items
@@ -853,6 +877,68 @@ async fn run_prune_job(state: AppState, job_id: String) {
         Ok(false) => tracing::info!(job = %job_id, "prune job became terminal before finishing"),
         Err(error) => tracing::error!(job = %job_id, %error, "could not finish the prune job"),
     }
+}
+
+/// Resolve the configured formats a prune job must use.
+///
+/// Jobs created before the column existed have no snapshot. Capture one and
+/// persist it before processing any item, so an interrupted resume cannot
+/// switch formats after a later settings change. If the conditional update
+/// loses to another runner, re-read and use the persisted value.
+async fn resolve_rendition_formats(
+    state: &AppState,
+    job_id: &str,
+    stored: Option<&str>,
+) -> Result<Vec<RenditionFormat>, String> {
+    if let Some(value) = stored {
+        return parse_rendition_formats(value);
+    }
+    let formats = state.config().rendition_formats.clone();
+    let value = serialize_rendition_formats(&formats).map_err(|error| {
+        format!("could not serialize the prune job's rendition formats: {error}")
+    })?;
+    let wrote = state
+        .store
+        .set_prune_job_rendition_formats(job_id, &value)
+        .await
+        .map_err(|error| format!("could not persist the prune job's rendition formats: {error}"))?;
+    if wrote {
+        return Ok(formats);
+    }
+    let (job, _) = state
+        .store
+        .prune_job(job_id)
+        .await
+        .map_err(|error| format!("could not re-read the prune job's rendition formats: {error}"))?
+        .ok_or_else(|| format!("prune job {job_id} disappeared while resolving its formats"))?;
+    match job.rendition_formats.as_deref() {
+        Some(value) => parse_rendition_formats(value),
+        None => Err(
+            "prune job's rendition formats remained unset after a conditional update".to_owned(),
+        ),
+    }
+}
+
+/// Serialize the configured format keys snapshotted with a prune job.
+fn serialize_rendition_formats(formats: &[RenditionFormat]) -> Result<String, serde_json::Error> {
+    serde_json::to_string(
+        &formats
+            .iter()
+            .map(|format| format.key())
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Parse the configured format keys snapshotted with a prune job.
+fn parse_rendition_formats(value: &str) -> Result<Vec<RenditionFormat>, String> {
+    let keys = serde_json::from_str::<Vec<String>>(value)
+        .map_err(|error| format!("job rendition formats are unreadable: {error}"))?;
+    keys.iter()
+        .map(|key| {
+            RenditionFormat::from_database(key)
+                .ok_or_else(|| format!("job has an unknown rendition format {key:?}"))
+        })
+        .collect()
 }
 
 /// Record a job-level failure. Best effort: if even this cannot be written,
@@ -1621,6 +1707,99 @@ mod tests {
         );
     }
 
+    /// A prune job snapshots the configured formats at creation, so a
+    /// settings change during the job cannot change which formats later
+    /// items treat as unconfigured.
+    #[tokio::test]
+    async fn a_prune_job_uses_the_formats_snapshotted_at_creation() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("atlas");
+        let state = AppState::new(test_config(data_dir.clone())).await.unwrap();
+        let router = app(state.clone());
+        let id = upload(&router, "image/png", png(directory.path(), "640x480")).await;
+
+        let started = apply(
+            &router,
+            json!({"ids": [id], "prune_unconfigured_formats": true}),
+        )
+        .await;
+        let job_id = started["job_id"].as_str().unwrap();
+        let (job, _) = state.store.prune_job(job_id).await.unwrap().unwrap();
+        assert_eq!(
+            job.rendition_formats.as_deref(),
+            Some(r#"["png","webp"]"#),
+            "the created job carries the formats in force at creation"
+        );
+        let _ = wait_for_job(&router, job_id).await;
+        drop(router);
+        drop(state);
+
+        // Live settings now configure only WebP. A job whose snapshot still
+        // contains PNG and WebP must keep the PNG rendition.
+        let state = AppState::new(with_formats(&data_dir, &[RenditionFormat::Webp]))
+            .await
+            .unwrap();
+        let job_id = AssetId::generate(18).unwrap().to_string();
+        state
+            .store
+            .create_prune_job(
+                &job_id,
+                crate::unix_now().unwrap(),
+                "[]",
+                r#"["png","webp"]"#,
+                true,
+                &[AssetId::parse(&id).unwrap()],
+            )
+            .await
+            .unwrap();
+        super::run_prune_job(state.clone(), job_id.clone()).await;
+        let (job, items) = state.store.prune_job(&job_id).await.unwrap().unwrap();
+        assert_eq!(job.state, crate::store::JobState::Completed);
+        let result: Value = serde_json::from_str(items[0].result.as_deref().unwrap()).unwrap();
+        assert_eq!(result["outcome"], "unchanged", "{result}");
+        assert!(
+            !result["formats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|format| format["format"] == "png"),
+            "{result}"
+        );
+        assert!(data_dir.join("assets").join(&id).join("w320.png").exists());
+    }
+
+    /// If a legacy job's first conditional snapshot write loses to another
+    /// runner, the resume re-reads and uses the persisted formats.
+    #[tokio::test]
+    async fn a_legacy_resume_uses_the_formats_persisted_by_another_runner() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("atlas");
+        let state = AppState::new(with_formats(&data_dir, &[RenditionFormat::Jxl]))
+            .await
+            .unwrap();
+        let job_id = AssetId::generate(18).unwrap().to_string();
+        state
+            .store
+            .create_prune_job(
+                &job_id,
+                1,
+                "[]",
+                r#"["png","webp"]"#,
+                true,
+                &[AssetId::generate(18).unwrap()],
+            )
+            .await
+            .unwrap();
+
+        // `None` is the stale view a legacy runner read before another
+        // runner persisted the snapshot. The conditional update loses and
+        // the runner must adopt PNG/WebP rather than its live JXL config.
+        let formats = super::resolve_rendition_formats(&state, &job_id, None)
+            .await
+            .unwrap();
+        assert_eq!(formats, vec![RenditionFormat::Png, RenditionFormat::Webp]);
+    }
+
     /// A width whose only renditions are in an unconfigured format keeps
     /// them, and says so, instead of falling back to another width.
     #[tokio::test]
@@ -1944,7 +2123,14 @@ mod tests {
         let job_id = AssetId::generate(18).unwrap().to_string();
         state
             .store
-            .create_prune_job(&job_id, 1, "[1]", false, &[AssetId::parse(&id).unwrap()])
+            .create_prune_job(
+                &job_id,
+                1,
+                "[1]",
+                r#"["png","webp"]"#,
+                false,
+                &[AssetId::parse(&id).unwrap()],
+            )
             .await
             .unwrap();
         drop(router);

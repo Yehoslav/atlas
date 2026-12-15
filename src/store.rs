@@ -391,6 +391,9 @@ pub struct PruneJobRow {
     pub error: Option<String>,
     /// The requested generations, as a JSON array.
     pub generations: String,
+    /// The configured rendition formats at job creation, as a JSON array of
+    /// format keys. `None` for jobs created before the column existed.
+    pub rendition_formats: Option<String>,
     pub prune_unconfigured_formats: bool,
 }
 
@@ -2718,19 +2721,22 @@ impl Store {
         id: &str,
         created_at: i64,
         generations: &str,
+        rendition_formats: &str,
         prune_unconfigured_formats: bool,
         items: &[AssetId],
     ) -> Result<(), StoreError> {
         let mut transaction = self.pool.load().begin().await?;
         sqlx::query(
             "INSERT INTO prune_jobs
-                (id, created_at, updated_at, state, generations, prune_unconfigured_formats)
-             VALUES (?, ?, ?, 'queued', ?, ?)",
+                (id, created_at, updated_at, state, generations, rendition_formats,
+                 prune_unconfigured_formats)
+             VALUES (?, ?, ?, 'queued', ?, ?, ?)",
         )
         .bind(id)
         .bind(created_at)
         .bind(created_at)
         .bind(generations)
+        .bind(rendition_formats)
         .bind(prune_unconfigured_formats)
         .execute(&mut *transaction)
         .await?;
@@ -2749,6 +2755,24 @@ impl Store {
         Ok(())
     }
 
+    /// Persist the configured formats for a legacy prune job the first time
+    /// it resumes, so a later restart or settings change keeps the snapshot.
+    pub async fn set_prune_job_rendition_formats(
+        &self,
+        id: &str,
+        rendition_formats: &str,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE prune_jobs SET rendition_formats = ?
+             WHERE id = ? AND rendition_formats IS NULL",
+        )
+        .bind(rendition_formats)
+        .bind(id)
+        .execute(&**self.pool.load())
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// A prune job and its items in selection order, or `None` if Atlas has
     /// never heard of the id.
     pub async fn prune_job(
@@ -2757,7 +2781,7 @@ impl Store {
     ) -> Result<Option<(PruneJobRow, Vec<PruneJobItemRow>)>, StoreError> {
         let row = sqlx::query(
             "SELECT id, created_at, updated_at, state, error_code, error, generations,
-                    prune_unconfigured_formats
+                    rendition_formats, prune_unconfigured_formats
              FROM prune_jobs WHERE id = ?",
         )
         .bind(id)
@@ -2777,6 +2801,7 @@ impl Store {
             error_code: row.try_get("error_code")?,
             error: row.try_get("error")?,
             generations: row.try_get("generations")?,
+            rendition_formats: row.try_get("rendition_formats")?,
             prune_unconfigured_formats: row.try_get("prune_unconfigured_formats")?,
         };
         let items = sqlx::query(
@@ -4793,7 +4818,14 @@ mod tests {
         assert_eq!(items[1].outcome, ReRenderJobOutcome::Pending);
 
         store
-            .create_prune_job("prune", 2_000, "[1]", false, &[asset.clone(), asset])
+            .create_prune_job(
+                "prune",
+                2_000,
+                "[1]",
+                r#"["webp"]"#,
+                false,
+                &[asset.clone(), asset],
+            )
             .await
             .unwrap();
         store.cancel_prune_job("prune", 2_010).await.unwrap();
@@ -4827,5 +4859,39 @@ mod tests {
         );
         assert_eq!(items[1].outcome, "pending");
         assert!(items[1].result.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_legacy_prune_job_sets_its_formats_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("atlas.sqlite3"))
+            .await
+            .unwrap();
+        let asset = AssetId::generate(DEFAULT_LENGTH).unwrap();
+        store
+            .create_prune_job("legacy", 100, "[1]", r#"["png"]"#, true, &[asset])
+            .await
+            .unwrap();
+        sqlx::query("UPDATE prune_jobs SET rendition_formats = NULL WHERE id = ?")
+            .bind("legacy")
+            .execute(&**store.pool.load())
+            .await
+            .unwrap();
+
+        assert!(
+            store
+                .set_prune_job_rendition_formats("legacy", r#"["png","webp"]"#)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_prune_job_rendition_formats("legacy", r#"["jxl"]"#)
+                .await
+                .unwrap(),
+            "a second resume must not replace the first snapshot"
+        );
+        let (job, _) = store.prune_job("legacy").await.unwrap().unwrap();
+        assert_eq!(job.rendition_formats.as_deref(), Some(r#"["png","webp"]"#));
     }
 }

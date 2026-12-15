@@ -620,7 +620,10 @@ curl -X POST -H "Authorization: Bearer $ATLAS_API_TOKEN" \
   `skipped_generations` with the reason `not_found` or `already_pruned`.
 - `prune_unconfigured_formats` removes stored formats that are absent from
   the current `rendition_formats`, in the current generation and in every
-  retained one. A configured format is never selected. A format is kept at a
+  retained one. A configured format is never selected. The configured formats
+  are captured when an apply job is created, alongside its selected images, so
+  a later settings change does not alter the job's target; a dry run uses the
+  formats in force for that request. A format is kept at a
   width where it is the only stored rendition, because removing it would make
   that width's URL fall back to another width's bytes; those renditions are
   reported in `kept`. Only a format is pruned this way, never a width.
@@ -987,14 +990,17 @@ and `GET`/`PATCH /api/v1/settings` return `500` until it is fixed. `DELETE
 if that is also invalid, restore a valid file or remove `settings.toml` by
 hand before restarting.
 
-A change to widths or formats does not rewrite existing assets. A conversion
-that has already begun generating renditions keeps the widths and formats it
-started with; an async upload still queued for a conversion permit, or a
-later image of a re-render or prune job, uses the values in force when it
-starts. Jobs snapshot their selected assets at creation, not their
-configuration, so changing settings during a long job can affect later items.
-Use `POST /api/v1/images/{id}/renditions` for the formats or widths an asset
-is missing, or a re-render for a new generation. The managed file is instance
+A change to widths or formats does not rewrite existing assets. Each
+conversion captures one configuration and processor snapshot when it starts
+and keeps those widths, formats, limits, and timeouts throughout. The unit is
+each conversion item: an async upload still queued for a conversion permit,
+and each image of a re-render job, captures its own snapshot when its
+conversion starts, so a re-render batch can span a settings change while every
+image stays internally consistent. A prune apply job snapshots its selected
+assets and the configured formats at creation, so a settings change during a
+long job does not change its target; a dry run uses one format snapshot for
+the request. Use `POST /api/v1/images/{id}/renditions` for the formats or
+widths an asset is missing, or a re-render for a new generation. The managed file is instance
 configuration, not media: it is not included in backup bundles. A restore
 reports configuration differences such as different rendition widths but does
 not rewrite the target instance's live settings; assets from the bundle may
