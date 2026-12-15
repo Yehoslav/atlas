@@ -908,7 +908,7 @@ mod tests {
 
         crate::api::fail_restored_upload_jobs(&state).await;
         let job = state.store.upload_job(job_id).await.unwrap().unwrap();
-        assert_eq!(job.state, crate::store::UploadJobState::Failed);
+        assert_eq!(job.state, crate::store::JobState::Failed);
         assert_eq!(job.error_code.as_deref(), Some("restore_dropped_upload"));
     }
 

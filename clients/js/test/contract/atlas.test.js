@@ -114,7 +114,7 @@ async function waitForUpload(atlas, jobId) {
   const deadline = Date.now() + 90_000;
   while (Date.now() < deadline) {
     const job = await atlas.uploadJob(jobId);
-    if (job.state === "ready") return job;
+    if (job.state === "completed") return job;
     if (job.state === "failed") {
       throw new Error(`Async upload failed: ${JSON.stringify(job.error)}`);
     }
@@ -214,8 +214,14 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
   assert.equal(isUploadAccepted(accepted), true);
   if (!isUploadAccepted(accepted)) throw new Error("Expected an async job handle.");
   const uploadJob = await waitForUpload(atlas, accepted.job_id);
-  assert.equal(uploadJob.state, "ready");
+  assert.equal(uploadJob.state, "completed");
+  assert.equal(uploadJob.kind, "upload");
   assert.equal(uploadJob.asset?.kind, "image");
+  const jobSummary = await atlas.job(uploadJob.job_id);
+  assert.equal(jobSummary.kind, "upload");
+  assert.equal(jobSummary.state, "completed");
+  const listedJobs = await atlas.listJobs({ kind: "upload", limit: 10 });
+  assert.ok(listedJobs.jobs.some((entry) => entry.job_id === uploadJob.job_id));
 
   const newGeneration = image.generation + 1;
   const rendered = await atlas.reRender({
@@ -301,6 +307,9 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
     ["/api/v1/images", "post"],
     ["/api/v1/documents", "post"],
     ["/api/v1/uploads/{job_id}", "get"],
+    ["/api/v1/jobs", "get"],
+    ["/api/v1/jobs/{job_id}", "get"],
+    ["/api/v1/jobs/{job_id}/cancel", "post"],
     ["/api/v1/images/{id}/renditions", "post"],
     ["/api/v1/images/re-render", "post"],
     ["/api/v1/images/re-render/{job_id}", "get"],

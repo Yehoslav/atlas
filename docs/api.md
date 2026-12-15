@@ -132,9 +132,10 @@ can be stored whole and served untouched instead of being re-encoded.
   deployment setting it cannot read. Both free-space fields are `null` if the
   filesystem cannot be read: the counts are still useful without them. The
   floor itself is described under [Configuration](configuration.md).
-  `upload_jobs` counts the async uploads still `converting`, and how many of
-  them are `stale`: accepted more than `stale_after_secs` (an hour) ago. A
-  stale count that does not fall is a job that will not finish before the
+  `jobs` counts every async job family (`upload`, `re_render`, `prune`) by
+  state (`queued`, `running`, `completed`, `failed`, `cancelled`), plus how
+  many active jobs are `stale`: not updated for `stale_after_secs` (an hour).
+  A stale count that does not fall is a job that will not finish before the
   next restart.
 - `GET /api/v1/formats` — authenticated list of what each collection accepts,
   the `mime` groups they answer to, and whether they get renditions. Derived
@@ -338,16 +339,20 @@ can be stored whole and served untouched instead of being re-encoded.
   the same `ids` batch (up to 1000 items) or a whole-collection walk (with an
   optional `after`; `limit` does not apply, because a job processes its whole
   selection, and a walk covering more than 1000 live images is refused with
-  `400 too_many_ids`). Poll `GET /api/v1/images/re-render/{job_id}` for `state`
-  (`queued`, `running`, `completed`, `failed`), `progress` (`total`,
+  `400 too_many_ids`). The `202` carries `Location`,
+  `Retry-After`, and `Cache-Control: no-store`. Poll
+  `GET /api/v1/images/re-render/{job_id}` for `kind`, `state` (`queued`,
+  `running`, `completed`, `failed`, or `cancelled`), `progress` (`total`,
   `processed`, `re_encoded`, `skipped`, `failed`) and `results`: one entry per
   selected asset with its `outcome`, its `generation` when known, and a
   structured `error` for failures. Job rows are SQLite state, so results
   survive an Atlas restart; a job interrupted mid-run is picked up at startup
-  from its pending items; finished jobs are pruned after
+  from its pending items; terminal jobs are pruned after
   `ATLAS_TRASH_RETENTION_DAYS` and then answer `404 job_not_found`. A
-  job-level `error` is set only in the `failed` state — per-image failures are
-  results, not job failures.
+  job-level `error` is a `{code, message}` object set only in the `failed`
+  state — per-image failures are results, not job failures. Up to 200
+  re-render jobs may be active; past that the start call is
+  `503 job_queue_full` with `Retry-After`.
 - `GET /api/v1/images/re-render/{job_id}` — authenticated status of one
   re-render job, as described above. An unknown or malformed id is `404
   job_not_found`.
@@ -358,17 +363,34 @@ can be stored whole and served untouched instead of being re-encoded.
 - `GET /api/v1/images/prune-renditions/{job_id}` — authenticated status of
   one prune job. An unknown or malformed id is `404 job_not_found`.
 - `GET /api/v1/uploads/{job_id}` — authenticated status of one async upload:
-  `state` (`converting`, `ready`, `failed`), the reserved `id`, on `ready` the
-  `asset` a synchronous upload would have answered with, and on `failed` the
-  `error` it would have answered with. An unknown or malformed id is `404
+  `kind` (`upload`), `state` (`queued`, `running`, `completed`, `failed`, or
+  `cancelled`), the reserved `id`, on `completed` the `asset` a synchronous
+  upload would have answered with, and on `failed` the structured `error` it
+  would have answered with. An unknown or malformed id is `404
   job_not_found`.
+- `GET /api/v1/jobs` — authenticated listing of all async jobs with `limit`
+  (default 50, max 200), `offset`, `total`, and optional `kind` (`upload`,
+  `re-render`, `prune`) and `state` filters. Newest first. Each entry has
+  `job_id`, `kind`, `state`, `created_at`, `updated_at`, and `error`.
+- `GET /api/v1/jobs/{job_id}` — authenticated unified summary for any job
+  family, with the same fields as a listing entry.
+- `POST /api/v1/jobs/{job_id}/cancel` — authenticated cancellation of a queued
+  or running job; answers the updated summary with `state: "cancelled"`.
+  Repeating cancellation on a cancelled job is a `200` no-op; cancelling a
+  terminated job is `409 job_not_cancellable`. An in-flight asset conversion
+  may finish, but remaining items are not started and the job never completes.
+  An accepted upload's kept original is removed at once.
 
-Async job ids are opaque and all three job families keep durable rows that are
-retained until `ATLAS_TRASH_RETENTION_DAYS` after reaching a terminal state;
-queued and running jobs are never pruned. A pruned job id answers `404
-job_not_found`, the same as an id Atlas never issued. There is no job-list or
-cancellation route yet, so a caller that loses a `job_id` cannot recover it
-through the API.
+Async job ids are opaque and all three job families share the same lifecycle:
+`queued`, `running`, `completed`, `failed`, or `cancelled`. Job-level errors
+are `{code, message}` objects. All status, listing, and cancellation responses
+carry `Cache-Control: no-store`; accepted `202` responses carry a `Location`
+header pointing at the job's status route and a `Retry-After` poll hint. Busy
+`503` responses (`upload_queue_full`, `upload_capacity`, `job_queue_full`)
+carry `Retry-After`. Durable job rows are retained until
+`ATLAS_TRASH_RETENTION_DAYS` after reaching a terminal state; queued and
+running jobs are never pruned. A pruned job id answers `404 job_not_found`,
+the same as an id Atlas never issued.
 
 Uploads are content-addressed within their collection. If the exact bytes are
 already live there, nothing is written or converted and the response is `200`
@@ -600,14 +622,17 @@ freed, and an `error` for a skipped or failed image. The page's `files` and
 `bytes` are the totals.
 
 `"dry_run": false` runs the same selection as a job: the answer is `202` with
-the `job_id` and, for a walk, the `next` cursor. Poll
-`GET /api/v1/images/prune-renditions/{job_id}` for `state`, `progress`
+the `job_id`, for a walk the `next` cursor, and `Location` / `Retry-After` /
+`Cache-Control: no-store` headers. Poll
+`GET /api/v1/images/prune-renditions/{job_id}` for `kind`, `state`
+(`queued`, `running`, `completed`, `failed`, or `cancelled`), `progress`
 (`total`, `processed`, `pruned`, `unchanged`, `skipped`, `failed`, `files`,
 `bytes`) and the same per-image `results`, with `pruned` in place of
 `would_prune`. Jobs share the re-render lifecycle: SQLite rows, resumed at
 startup, deleted after `ATLAS_TRASH_RETENTION_DAYS` and then answering `404
 job_not_found`. An image whose prune finished just before a restart reports
-`unchanged` when the job resumes.
+`unchanged` when the job resumes. Up to 200 prune jobs may be active; past
+that the start call is `503 job_queue_full` with `Retry-After`.
 
 Pruning only deletes renditions. The original is never touched, and nothing is
 re-encoded or created, so pruning is allowed below the free-space floor.
@@ -800,16 +825,17 @@ curl -X POST \
   once ImageMagick reads the file, so that one fails the job instead.
 - **Nothing partial is visible.** The `id` is reserved, not published: every
   metadata route and every `/media` URL answers `404` for it until the job is
-  `ready`, and then the asset appears with all its renditions at once.
-- **Poll the job.** `GET /api/v1/uploads/{job_id}` answers `converting`, then
-  `ready` with `asset` — the same body a `201` carries — or `failed` with
-  `error` — the code and message a synchronous upload of the same bytes would
-  have answered with. The status is a one-shot resource: it carries no `ETag`
-  and is not meant to be cached.
+  `completed`, and then the asset appears with all its renditions at once.
+- **Poll the job.** `GET /api/v1/uploads/{job_id}` answers `queued` or
+  `running`, then `completed` with `asset` — the same body a `201` carries —
+  or `failed` with a structured `error` — the code and message a synchronous
+  upload of the same bytes would have answered with. Cancellation ends in
+  `cancelled` with no asset. Status responses carry `Cache-Control: no-store`
+  and no `ETag`.
 - **Duplicates.** Bytes already live in the collection answer `200` with that
   asset at once, as a synchronous upload does; there is nothing to convert.
   Identical bytes accepted twice before either converted are reconciled when
-  they are published: the second one becomes `ready` with the first one's
+  they are published: the second one becomes `completed` with the first one's
   asset, marked `"deduplicated": true`, and its own reserved id stays unused.
   Use `asset.id` from the poll, not the `id` from the `202`, in your records.
 - **A restart does not lose the upload.** The original is kept until the job
@@ -959,8 +985,15 @@ changes or disappears — never for an additive field or route. It is a promise
 to be honest about breaking changes, not a promise that there are none.
 `version` is the crate version, the same one the image is labelled with.
 
-Current marker: **3**.
+Current marker: **4**.
 
+- `4` — async job states are unified as `queued`, `running`, `completed`,
+  `failed`, and `cancelled` (upload jobs no longer use `converting`/`ready`);
+  job-level errors are `{code, message}` objects across all job families;
+  `summary.jobs` replaces `summary.upload_jobs` and counts every family by
+  state; job responses add `kind`; new `/api/v1/jobs` listing/status/cancel
+  routes; upload-slot contention is `503 upload_capacity` rather than
+  `processor_unavailable`.
 - `3` — `GET /api/v1/images/{id}/srcset` and
   `GET /api/v1/animations/{id}/srcset` are removed, and so is the `srcset`
   field of the `POST .../renditions` answer. Build a `srcset` from the asset's

@@ -141,16 +141,23 @@ media files and media metadata only.
 
   A job answers `202` with its id once the selection is validated and written
   to SQLite, then runs detached from the connection that asked for it: a
-  disconnect or timeout cannot cancel accepted work. Status and per-asset
-  results are polled by id and survive a restart; jobs interrupted mid-run are
-  claimed again at startup and continue from their pending items, with
-  `expect_generation` making an interrupted conversion harmless to redo.
-  Terminal job rows (re-render, async upload and prune) are pruned on the
+  disconnect or timeout cannot cancel accepted work. All three job families
+  share one lifecycle — `queued`, `running`, `completed`, `failed`, and
+  `cancelled` — and structured `{code, message}` job errors. A `202` carries
+  `Location`, `Retry-After`, and `Cache-Control: no-store`; busy `503` answers
+  carry `Retry-After`. Representation is polled by id and survives a restart;
+  jobs can be listed across families at `GET /api/v1/jobs`, inspected at
+  `GET /api/v1/jobs/{job_id}`, and cancelled while active at
+  `POST /api/v1/jobs/{job_id}/cancel`. An in-flight conversion may finish, but
+  remaining items are not started; cancelling an upload removes its kept
+  original. `GET /api/v1/summary` counts every job family by state and reports
+  stale active jobs. Jobs interrupted mid-run are claimed again at startup and
+  continue from their pending items, with `expect_generation` making an
+  interrupted conversion harmless to redo. Terminal job rows are pruned on the
   trash retention window, the same bounded-metadata bargain. This is
-  deliberately not a job queue in the scheduler sense: one
-  process runs its own accepted work under the same conversion bounds as
-  everything else, with no external queue and no multi-instance coordination —
-  those remain deferred.
+  deliberately not a job queue in the scheduler sense: one process runs its own
+  accepted work under the same conversion bounds as everything else, with no
+  external queue and no multi-instance coordination — those remain deferred.
 
   Pruning (issue #55) reclaims that disk without changing the promise. Only
   the consumer knows whether it still holds an old generation's URLs or an
@@ -176,19 +183,21 @@ media files and media metadata only.
   check against live assets — so refusal stays immediate, and only conversion
   and promotion detach. The answer is `202` with a reserved asset id and a job
   id. Publication stays atomic: the asset row, its renditions and the job's
-  `ready` state are one transaction, so until then the id is a `404`
+  `completed` state are one transaction, so until then the id is a `404`
   everywhere, exactly as a still-converting synchronous upload is invisible.
   The original waits in `uploads/{job_id}/` rather than in staging, which
   startup empties, so a restart converts it again from the same bytes; the
-  promotion refuses a job that is no longer converting, so it publishes once.
+  promotion refuses a job that is no longer active, so it publishes once.
   The hash is checked again inside that transaction, under an in-process lock,
   so identical async uploads accepted before either converted converge on the
   first one published; a synchronous upload racing them is the same best
-  effort it always was. At most 200 accepted uploads may wait (`503` beyond),
-  the same overload posture as the two-upload intake bound, which still
-  governs intake. Documents have nothing to convert and do not take the
-  flag. The original is the one thing an async upload keeps on disk outside
-  the asset directories, and only while its job is converting.
+  effort it always was. At most 200 accepted uploads may wait (`503`
+  `upload_queue_full` beyond), the same overload posture as the two-upload
+  intake bound, which still governs intake; re-render and prune jobs have the
+  same 200-active cap per family (`503 job_queue_full`). Documents have nothing
+  to convert and do not take the flag. The original is the one thing an async
+  upload keeps on disk outside the asset directories, and only while its job
+  is active.
 - Renditions are converted to sRGB through the source's embedded ICC profile
   before metadata is stripped, so a Display P3 phone photo keeps its colours
   instead of being relabelled. The target is a compact sRGB profile embedded in
@@ -532,7 +541,11 @@ collections.
 - `POST /api/v1/images?async=true` — the image upload with conversion
   detached: intake and refusal stay synchronous, the answer is `202` with the
   reserved `id` and a `job_id`, and `GET /api/v1/uploads/{job_id}` reports
-  `converting`, `ready` with the asset, or `failed` with the error.
+  `queued`/`running`, `completed` with the asset, `failed` with the structured
+  error, or `cancelled`.
+- `GET /api/v1/jobs` / `GET /api/v1/jobs/{job_id}` /
+  `POST /api/v1/jobs/{job_id}/cancel` — authenticated unified async job
+  listing, summary, and cancellation across upload, re-render, and prune jobs.
 - `GET /media/{id}/original` — public, unmodified original.
 - `GET /media/{id}/w{max_width}` — public rendition with format selected from
   `Accept`: an explicitly accepted configured format by quality, then the
@@ -565,10 +578,11 @@ server-only authenticated API entrypoint, and a separate browser-safe media
 URL/`srcset` entrypoint. TypeScript declarations are generated from JSDoc and
 published alongside the source for npm and JSR.
 
-The client targets `api: 3` and Atlas `0.1.0-alpha.5` or newer within that API
+The client targets `api: 4` and Atlas `0.1.0-alpha.5` or newer within that API
 marker. The `0.1.x` client line remains documented as targeting `api: 1`; the
 `0.2.x` line moves to `api: 2` and wraps live settings and token management;
-the next line moves to `api: 3`, where the srcset routes are gone.
+the unreleased line moves through `api: 3` (srcset routes removed) and `api: 4`
+(unified async job lifecycle, summary shape, and job list/status/cancel).
 The client exposes the existing route contract, preserves the API error
 envelope, supports caller-supplied abort signals, and performs no implicit
 retries, env loading, token persistence or caching. The client has independent
@@ -608,9 +622,9 @@ available, so Node.js consumers use JSR's npm compatibility.
 - Bound uploads to two concurrent requests, image conversions to the configured
   concurrency (default one, maximum eight), each ImageMagick invocation to 45
   seconds, and all processing for one image to 120 seconds. Asynchronous
-  re-render jobs and async upload conversions run under exactly those bounds —
+  re-render, prune and async upload jobs run under exactly those bounds —
   there is no separate pool and no persistent job queue beyond the accepted
-  work's own SQLite rows. At most 200 async uploads may wait to convert.
+  work's own SQLite rows. At most 200 jobs per family may be active.
 - Originals and generated renditions are staged together, then atomically
   promoted before metadata is committed. Startup removes incomplete staging
   data and unindexed asset directories after a crash.
@@ -631,10 +645,10 @@ still uses the conventional fallback. Two `404` codes separate "no such asset"
 (`rendition_not_found`, which lists the stored widths); a third
 (`job_not_found`) covers an unknown or already-pruned re-render, prune or upload
 job id, a fourth
-(`poster_not_found`) a poster asked of an asset that is not an animation, and `503
-upload_queue_full` refuses an async upload past the queue cap. Metadata that records a
-file that is not on disk is a `500`, not a `404`: the request was valid and
-storage is damaged.
+(`poster_not_found`) a poster asked of an asset that is not an animation, and
+`503 upload_queue_full`, `upload_capacity`, or `job_queue_full` refuses busy or
+over-cap work, with `Retry-After`. Metadata that records a file that is not on
+disk is a `500`, not a `404`: the request was valid and storage is damaged.
 
 ## Example consumers
 

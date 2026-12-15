@@ -759,7 +759,7 @@ def check_api(checks: Checks) -> None:
 
     print("\n== async upload ==", flush=True)
     # The conversion is detached: the 202 hands out an id that is not an
-    # asset yet, and the asset appears whole once the job is ready. Like
+    # asset yet, and the asset appears whole once the job is completed. Like
     # the heif section, this adds an asset, so it runs after the counts.
     status, accepted = checks.request(
         "POST",
@@ -775,10 +775,14 @@ def check_api(checks: Checks) -> None:
     deadline = time.time() + 60
     while time.time() < deadline:
         status, upload = checks.request("GET", f"/api/v1/uploads/{upload_job}")
-        if status != 200 or upload.get("state") in ("ready", "failed"):
+        if status != 200 or upload.get("state") in (
+            "completed",
+            "failed",
+            "cancelled",
+        ):
             break
         time.sleep(0.2)
-    checks.ok("upload job ready", upload.get("state"), "ready")
+    checks.ok("upload job completed", upload.get("state"), "completed")
     checks.ok(
         "  under the reserved id", (upload.get("asset") or {}).get("id"), async_id
     )

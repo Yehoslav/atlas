@@ -47,6 +47,32 @@ export class AtlasClient {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").FormatsResponse>;
     /**
+     * List upload, re-render, and prune jobs.
+     * @param {import("./types.d.ts").JobListOptions & {signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").JobListResponse>}
+     */
+    listJobs(options?: import("./types.d.ts").JobListOptions & {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").JobListResponse>;
+    /**
+     * Read the unified summary for any async job family.
+     * @param {string} jobId
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").JobSummary>}
+     */
+    job(jobId: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").JobSummary>;
+    /**
+     * Cancel a queued or running job. Already-cancelled jobs are idempotent.
+     * @param {string} jobId
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").JobSummary>}
+     */
+    cancelJob(jobId: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").JobSummary>;
+    /**
      * @param {import("./types.d.ts").AssetKind} kind
      * @param {import("./types.d.ts").ListOptions & {signal?: AbortSignal}} [options]
      */

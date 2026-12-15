@@ -138,6 +138,38 @@ test("uploads raw bytes with encoded filename and reports async accepted respons
   assert.equal(request.headers.get("authorization"), "Bearer secret");
 });
 
+test("unified job wrappers map listing, status, and cancellation routes", async () => {
+  /** @type {{url: URL, init: RequestInit, headers: Headers}[]} */
+  const requests = [];
+  const atlas = client((url, init) => {
+    requests.push({ url, init, headers: new Headers(init.headers) });
+    if (url.pathname === "/api/v1/jobs") {
+      return Response.json({ jobs: [], total: 0, limit: 10, offset: 0 });
+    }
+    return Response.json({
+      job_id: "job-id",
+      kind: "upload",
+      state: "cancelled",
+      created_at: 1,
+      updated_at: 2,
+      error: null,
+    });
+  });
+  await atlas.listJobs({ kind: "upload", state: "running", limit: 10, offset: 5 });
+  await atlas.job("job-id");
+  await atlas.cancelJob("job-id");
+
+  assert.equal(requests[0]?.url.pathname, "/api/v1/jobs");
+  assert.equal(requests[0]?.url.searchParams.get("kind"), "upload");
+  assert.equal(requests[0]?.url.searchParams.get("state"), "running");
+  assert.equal(requests[0]?.url.searchParams.get("limit"), "10");
+  assert.equal(requests[0]?.url.searchParams.get("offset"), "5");
+  assert.equal(requests[1]?.url.pathname, "/api/v1/jobs/job-id");
+  assert.equal(requests[2]?.url.pathname, "/api/v1/jobs/job-id/cancel");
+  assert.equal(requests[2]?.init.method, "POST");
+  assert.equal(requests[2]?.headers.get("authorization"), "Bearer secret");
+});
+
 test("camelCase re-render options map to the wire contract", async () => {
   let body;
   const atlas = client((_url, init) => {
@@ -462,18 +494,18 @@ test("token wrappers map creation options and revoke by public id", async () => 
   assert.equal(requests[2]?.headers.get("authorization"), "Bearer secret");
 });
 
-test("assertCompatible requires API 3 and an alpha.5-or-later server", () => {
-  assert.equal(assertCompatible({ api: 3, version: "0.1.0-alpha.5" }), true);
+test("assertCompatible requires API 4 and an alpha.5-or-later server", () => {
+  assert.equal(assertCompatible({ api: 4, version: "0.1.0-alpha.5" }), true);
   assert.equal(
-    assertCompatible({ api: 3, version: "0.1.0-alpha.10" }),
+    assertCompatible({ api: 4, version: "0.1.0-alpha.10" }),
     true,
   );
   assert.throws(
-    () => assertCompatible({ api: 2, version: "0.1.0-alpha.5" }),
-    /expected api 3/,
+    () => assertCompatible({ api: 3, version: "0.1.0-alpha.5" }),
+    /expected api 4/,
   );
   assert.throws(
-    () => assertCompatible({ api: 3, version: "0.1.0-alpha.4" }),
+    () => assertCompatible({ api: 4, version: "0.1.0-alpha.4" }),
     /older than the minimum/,
   );
 });

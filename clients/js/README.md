@@ -100,6 +100,11 @@ reports per image what would be removed and changes nothing.
 poll it with `pruneRenditionsJob(jobId)`. A URL that names a pruned
 generation or format answers `410` with `error.details`.
 
+`listJobs({ kind, state, limit, offset })`, `job(jobId)`, and
+`cancelJob(jobId)` cover the unified async job routes. All job families share
+`queued`, `running`, `completed`, `failed`, and `cancelled` states and return
+structured job errors.
+
 Live deployment settings are available through `settings()`,
 `updateSettings(patch)`, and `deleteSettings()`. They require an
 operator-equivalent token: a caller can lower safety limits and change
@@ -154,6 +159,7 @@ its `mediaBaseUrl`.
 
 | Client | Atlas `api` | Minimum Atlas |
 | --- | ---: | --- |
+| next (unreleased) | `4` | `0.1.0-alpha.5` |
 | `0.2.x` | `2` | `0.1.0-alpha.5` |
 | `0.1.x` | `1` | `0.1.0-alpha.4` |
 

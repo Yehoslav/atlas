@@ -7,6 +7,7 @@ pub struct ApiError {
     code: &'static str,
     detail: String,
     details: Option<serde_json::Value>,
+    retry_after: Option<u32>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -32,12 +33,19 @@ impl ApiError {
             code,
             detail: detail.into(),
             details: None,
+            retry_after: None,
         }
     }
 
     /// Attach machine-readable facts to the error body.
     pub fn with_details(mut self, details: serde_json::Value) -> Self {
         self.details = Some(details);
+        self
+    }
+
+    /// Tell the caller how long to wait before retrying.
+    pub fn with_retry_after(mut self, seconds: u32) -> Self {
+        self.retry_after = Some(seconds);
         self
     }
 
@@ -276,6 +284,7 @@ impl IntoResponse for ApiError {
         let code = self.code;
         let detail = self.detail;
         let details = self.details;
+        let retry_after = self.retry_after;
         match status.is_server_error() {
             true => tracing::error!(%status, code, %detail, "API request failed"),
             false => tracing::warn!(%status, code, %detail, "API request rejected"),
@@ -288,6 +297,13 @@ impl IntoResponse for ApiError {
             },
         };
         let mut response = (status, Json(response)).into_response();
+        if let Some(seconds) = retry_after {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_str(&seconds.to_string())
+                    .expect("a u32 is a valid Retry-After value"),
+            );
+        }
         match status {
             StatusCode::UNAUTHORIZED => {
                 response.headers_mut().insert(

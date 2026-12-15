@@ -34,21 +34,41 @@ before this file was added are described by their git tags.
   `410 rendition_pruned`, with `Cache-Control: no-store`. An error body may
   now carry a `details` object; the field is additive and does not change the
   compatibility marker.
+- Unified async job discovery and control: `GET /api/v1/jobs` lists upload,
+  re-render, and prune jobs with `kind`/`state` filters and pagination;
+  `GET /api/v1/jobs/{job_id}` gives a unified summary; and
+  `POST /api/v1/jobs/{job_id}/cancel` cancels a queued or running job.
+  Cancelling an upload removes its kept original; cancelling a re-render or
+  prune stops remaining items. Up to 200 re-render or prune jobs may be active
+  per family, answering `503 job_queue_full` with `Retry-After`.
+- Async `202` responses carry `Location`, `Retry-After`, and
+  `Cache-Control: no-store`; job status/list/cancel responses are `no-store`;
+  busy `503` responses carry `Retry-After` and upload-slot contention is
+  `503 upload_capacity`.
 
 ### Changed
 
 - `422 multi_frame_unsupported` now points to `/api/v1/animations`. GIF is
   accepted there alone; `images` and `documents` still answer `415`. All of
   this is additive.
+- All async job families now share the lifecycle `queued`, `running`,
+  `completed`, `failed`, and `cancelled`, return structured `{code, message}`
+  job errors, and include `kind` in their status responses.
+  `summary.jobs` replaces `summary.upload_jobs` and counts every job family
+  by state plus stale active jobs.
 
 ### Removed
 
-- **Breaking:** the API compatibility marker is now `3`.
-  `GET /api/v1/images/{id}/srcset` is removed, along with the `srcset` field
-  of the `POST /api/v1/images/{id}/renditions` answer. It returned only
-  relative URLs, so it could not serve a site on another domain, and every
-  fact it carried is already in the asset's `renditions`: build the `srcset`
-  from those.
+- **Breaking:** the API compatibility marker is now `4`. Async upload job
+  states no longer use `converting`/`ready` (use `queued`/`running` and
+  `completed`); `summary.upload_jobs` is replaced by `summary.jobs`; and
+  upload-slot contention reports `upload_capacity` instead of
+  `processor_unavailable`.
+- **Breaking:** `GET /api/v1/images/{id}/srcset` is removed, along with the
+  `srcset` field of the `POST /api/v1/images/{id}/renditions` answer. It
+  returned only relative URLs, so it could not serve a site on another
+  domain, and every fact it carried is already in the asset's `renditions`:
+  build the `srcset` from those.
 
 ## [0.1.0-alpha.5] - 2026-12-06
 

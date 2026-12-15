@@ -102,6 +102,8 @@ pub struct AppState {
     pub(crate) settings_lock: Arc<Mutex<()>>,
     /// How many accepted async uploads may wait to convert at once.
     pub(crate) max_pending_uploads: usize,
+    /// How many re-render or prune jobs may be active at once, per family.
+    pub(crate) max_pending_render_jobs: usize,
     /// Cancelled when the process begins shutting down, so background work
     /// stops waiting to retry instead of holding up the exit.
     pub(crate) shutdown: tokio_util::sync::CancellationToken,
@@ -191,6 +193,7 @@ impl AppState {
             upload_jobs_lock: Arc::new(Mutex::new(())),
             settings_lock: Arc::new(Mutex::new(())),
             max_pending_uploads: api::MAX_PENDING_UPLOADS,
+            max_pending_render_jobs: api::MAX_PENDING_RENDER_JOBS,
             shutdown: tokio_util::sync::CancellationToken::new(),
             last_purge: Arc::new(Mutex::new(None)),
             backup_lock: Arc::new(Mutex::new(())),
@@ -513,8 +516,8 @@ pub(crate) async fn recover_incomplete_storage(
     // An upload waiting to convert keeps its original; anything else here is
     // left over from a job that already finished, or from an intake that
     // crashed between moving its bytes and writing its row.
-    let converting: std::collections::HashSet<String> = store
-        .converting_upload_jobs()
+    let active: std::collections::HashSet<String> = store
+        .active_upload_jobs()
         .await?
         .into_iter()
         .map(|job| job.id)
@@ -524,7 +527,7 @@ pub(crate) async fn recover_incomplete_storage(
         let keep = entry
             .file_name()
             .to_str()
-            .is_some_and(|name| converting.contains(name));
+            .is_some_and(|name| active.contains(name));
         if !keep {
             remove_path(&entry.path()).await?;
         }
@@ -672,6 +675,9 @@ pub fn app(state: AppState) -> Router {
         .routes(routes!(prune::prune_renditions))
         .routes(routes!(prune::get_prune_job))
         .routes(routes!(api::get_upload_job))
+        .routes(routes!(api::list_jobs))
+        .routes(routes!(api::get_job))
+        .routes(routes!(api::cancel_job))
         .routes(routes!(api::asset_states))
         .routes(routes!(api::assets_by_hash))
         .routes(routes!(api::summary))

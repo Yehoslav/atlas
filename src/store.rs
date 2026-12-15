@@ -110,34 +110,130 @@ pub enum Sort {
     Filename,
 }
 
-/// The lifecycle of an asynchronous re-render job.
+/// Which async job family owns a job id.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReRenderJobState {
+pub enum JobKind {
+    Upload,
+    ReRender,
+    Prune,
+}
+
+impl JobKind {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::ReRender => "re-render",
+            Self::Prune => "prune",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Option<Self> {
+        match value {
+            "upload" => Some(Self::Upload),
+            "re-render" => Some(Self::ReRender),
+            "prune" => Some(Self::Prune),
+            _ => None,
+        }
+    }
+}
+
+/// The shared lifecycle of every asynchronous job family.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobState {
     Queued,
     Running,
     Completed,
     Failed,
+    Cancelled,
 }
 
-impl ReRenderJobState {
+impl JobState {
     pub fn key(self) -> &'static str {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
         }
     }
 
-    fn from_key(value: &str) -> Option<Self> {
+    pub fn from_key(value: &str) -> Option<Self> {
         match value {
             "queued" => Some(Self::Queued),
             "running" => Some(Self::Running),
             "completed" => Some(Self::Completed),
             "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
             _ => None,
         }
     }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+/// What cancelling a job found and did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CancelJobOutcome {
+    Cancelled,
+    AlreadyCancelled,
+    NotCancellable(JobState),
+    NotFound,
+}
+
+/// One row in the unified job listing.
+#[derive(Clone, Debug)]
+pub struct JobListRow {
+    pub kind: JobKind,
+    pub id: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub state: JobState,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+
+/// Filters for the unified job listing.
+#[derive(Clone, Copy, Debug)]
+pub struct JobListQuery {
+    pub kind: Option<JobKind>,
+    pub state: Option<JobState>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+/// Counts of one job family by lifecycle state.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct JobStateCounts {
+    pub queued: i64,
+    pub running: i64,
+    pub completed: i64,
+    pub failed: i64,
+    pub cancelled: i64,
+}
+
+impl JobStateCounts {
+    fn add(&mut self, state: JobState, count: i64) {
+        let count = count.max(0);
+        match state {
+            JobState::Queued => self.queued += count,
+            JobState::Running => self.running += count,
+            JobState::Completed => self.completed += count,
+            JobState::Failed => self.failed += count,
+            JobState::Cancelled => self.cancelled += count,
+        }
+    }
+}
+
+/// Aggregate job counts and staleness across every family.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct JobSummary {
+    pub upload: JobStateCounts,
+    pub re_render: JobStateCounts,
+    pub prune: JobStateCounts,
+    pub stale: i64,
 }
 
 /// What happened to one asset inside a job.
@@ -180,7 +276,8 @@ pub struct ReRenderJobRow {
     pub id: String,
     pub created_at: i64,
     pub updated_at: i64,
-    pub state: ReRenderJobState,
+    pub state: JobState,
+    pub error_code: Option<String>,
     pub error: Option<String>,
 }
 
@@ -249,7 +346,8 @@ pub struct PruneJobRow {
     pub id: String,
     pub created_at: i64,
     pub updated_at: i64,
-    pub state: ReRenderJobState,
+    pub state: JobState,
+    pub error_code: Option<String>,
     pub error: Option<String>,
     /// The requested generations, as a JSON array.
     pub generations: String,
@@ -270,36 +368,19 @@ pub struct PruneJobItemRow {
 /// backfilled for a row that still has none.
 const RENDITION_FILE_NAME: &str = "COALESCE(file_name, 'w' || width || '.' || CASE format WHEN 'jpeg' THEN 'jpg' ELSE format END)";
 
-/// The lifecycle of an asynchronous upload conversion.
-///
-/// There is no `queued` state apart from `converting`: an accepted upload is
-/// either waiting for a conversion permit or holding one, and the difference
-/// is not something a consumer can act on.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum UploadJobState {
-    Converting,
-    Ready,
-    Failed,
-}
-
-impl UploadJobState {
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Converting => "converting",
-            Self::Ready => "ready",
-            Self::Failed => "failed",
-        }
-    }
-
-    fn from_key(value: &str) -> Option<Self> {
-        match value {
-            "converting" => Some(Self::Converting),
-            "ready" => Some(Self::Ready),
-            "failed" => Some(Self::Failed),
-            _ => None,
-        }
-    }
-}
+/// Every job family as one relation with the common listing columns.
+const JOB_UNION: &str = "
+    SELECT 'upload' AS kind, id, created_at, updated_at, state,
+           error_code, error_message
+    FROM upload_jobs
+    UNION ALL
+    SELECT 're-render' AS kind, id, created_at, updated_at, state,
+           error_code, error AS error_message
+    FROM re_render_jobs
+    UNION ALL
+    SELECT 'prune' AS kind, id, created_at, updated_at, state,
+           error_code, error AS error_message
+    FROM prune_jobs";
 
 /// One accepted upload as stored: what intake learned about the bytes, the id
 /// it reserved, and how the conversion ended.
@@ -309,12 +390,12 @@ pub struct UploadJobRow {
     pub asset_id: AssetId,
     pub created_at: i64,
     pub updated_at: i64,
-    pub state: UploadJobState,
+    pub state: JobState,
     pub source_format: SourceFormat,
     pub bytes: u64,
     pub sha256: String,
     pub original_name: Option<String>,
-    /// The asset a `ready` job resolved to.
+    /// The asset a `completed` job resolved to.
     pub result_id: Option<AssetId>,
     pub deduplicated: bool,
     pub error_code: Option<String>,
@@ -353,9 +434,9 @@ pub enum PromoteUpload {
     Deduplicated(AssetId),
     /// The reserved id was taken by an asset after the job reserved it.
     DuplicateId,
-    /// The job is no longer converting — promoted or failed already — so
-    /// nothing was written. A second promotion is refused here.
-    NotConverting,
+    /// The job is no longer active — promoted, failed, or cancelled already —
+    /// so nothing was written. A second promotion is refused here.
+    NotActive,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1386,7 +1467,7 @@ impl Store {
         id: &str,
     ) -> Result<Option<(ReRenderJobRow, Vec<ReRenderJobItemRow>)>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, created_at, updated_at, state, error
+            "SELECT id, created_at, updated_at, state, error_code, error
              FROM re_render_jobs WHERE id = ?",
         )
         .bind(id)
@@ -1400,9 +1481,10 @@ impl Store {
             id: row.try_get("id")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
-            state: ReRenderJobState::from_key(&state).ok_or_else(|| {
+            state: JobState::from_key(&state).ok_or_else(|| {
                 StoreError::Corrupt(format!("re-render job has unknown state {state:?}"))
             })?,
+            error_code: row.try_get("error_code")?,
             error: row.try_get("error")?,
         };
 
@@ -1469,9 +1551,22 @@ impl Store {
         Ok(result.rows_affected())
     }
 
+    /// Whether a re-render job may still process items.
+    pub async fn re_render_job_active(&self, id: &str) -> Result<bool, StoreError> {
+        let active: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM re_render_jobs
+                           WHERE id = ? AND state IN ('queued', 'running'))",
+        )
+        .bind(id)
+        .fetch_one(&**self.pool.load())
+        .await?;
+        Ok(active != 0)
+    }
+
     /// Record one item's outcome. Items only ever move off `pending`, so a
     /// completed outcome is written once; the job's `updated_at` moves with
-    /// it so status polling has a freshness signal.
+    /// it so status polling has a freshness signal. Returns `false` when the
+    /// job was cancelled (or otherwise became terminal) before the write.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_re_render_job_item(
         &self,
@@ -1482,11 +1577,13 @@ impl Store {
         generation: Option<u32>,
         error_code: Option<&str>,
         error_message: Option<&str>,
-    ) -> Result<(), StoreError> {
-        sqlx::query(
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
             "UPDATE re_render_job_items
              SET outcome = ?, generation = ?, error_code = ?, error_message = ?
-             WHERE job_id = ? AND position = ?",
+             WHERE job_id = ? AND position = ?
+               AND EXISTS (SELECT 1 FROM re_render_jobs
+                           WHERE id = ? AND state IN ('queued', 'running'))",
         )
         .bind(outcome.key())
         .bind(generation.map(i64::from))
@@ -1494,47 +1591,56 @@ impl Store {
         .bind(error_message)
         .bind(job_id)
         .bind(position)
+        .bind(job_id)
         .execute(&**self.pool.load())
         .await?;
-        sqlx::query("UPDATE re_render_jobs SET updated_at = ? WHERE id = ?")
-            .bind(updated_at)
-            .bind(job_id)
-            .execute(&**self.pool.load())
-            .await?;
-        Ok(())
+        if result.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE re_render_jobs SET updated_at = ?
+             WHERE id = ? AND state IN ('queued', 'running')",
+        )
+        .bind(updated_at)
+        .bind(job_id)
+        .execute(&**self.pool.load())
+        .await?;
+        Ok(true)
     }
 
     /// Move a job to a terminal state. Only queued/running jobs move, so a
-    /// late writer cannot resurrect a finished or pruned job.
+    /// late writer cannot resurrect a finished, cancelled, or pruned job.
     pub async fn finish_re_render_job(
         &self,
         id: &str,
         updated_at: i64,
-        state: ReRenderJobState,
+        state: JobState,
+        error_code: Option<&str>,
         error: Option<&str>,
-    ) -> Result<(), StoreError> {
-        sqlx::query(
-            "UPDATE re_render_jobs SET state = ?, error = ?, updated_at = ?
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE re_render_jobs SET state = ?, error_code = ?, error = ?, updated_at = ?
              WHERE id = ? AND state IN ('queued', 'running')",
         )
         .bind(state.key())
+        .bind(error_code)
         .bind(error)
         .bind(updated_at)
         .bind(id)
         .execute(&**self.pool.load())
         .await?;
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 
     /// Drop terminal jobs last touched before `before`.
     ///
     /// Results are durable while they matter and bounded afterwards, the same
     /// bargain the trash retention window makes: a job row is metadata, and
-    /// unbounded metadata is its own leak. Running jobs are never touched.
+    /// unbounded metadata is its own leak. Active jobs are never touched.
     pub async fn prune_re_render_jobs(&self, before: i64) -> Result<usize, StoreError> {
         let result = sqlx::query(
             "DELETE FROM re_render_jobs
-             WHERE state IN ('completed', 'failed') AND updated_at < ?",
+             WHERE state IN ('completed', 'failed', 'cancelled') AND updated_at < ?",
         )
         .bind(before)
         .execute(&**self.pool.load())
@@ -1558,11 +1664,12 @@ impl Store {
         // timeout does not retry, if any other connection committed between
         // the two.
         let mut transaction = self.pool.load().begin_with("BEGIN IMMEDIATE").await?;
-        let converting: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM upload_jobs WHERE state = 'converting'")
-                .fetch_one(&mut *transaction)
-                .await?;
-        if converting >= i64::try_from(cap).unwrap_or(i64::MAX) {
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM upload_jobs WHERE state IN ('queued', 'running')",
+        )
+        .fetch_one(&mut *transaction)
+        .await?;
+        if active >= i64::try_from(cap).unwrap_or(i64::MAX) {
             return Ok(CreateUploadJob::Full);
         }
         let taken: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM assets WHERE id = ?)")
@@ -1576,7 +1683,7 @@ impl Store {
             "INSERT INTO upload_jobs
                  (id, asset_id, created_at, updated_at, state, source_format, bytes, sha256,
                   original_name)
-             VALUES (?, ?, ?, ?, 'converting', ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
         )
         .bind(job.id)
         .bind(job.asset_id.as_str())
@@ -1602,25 +1709,13 @@ impl Store {
     /// How many accepted uploads are waiting to convert, for refusing a new
     /// one before its body is read. [`Self::create_upload_job`] repeats the
     /// count where it is authoritative.
-    pub async fn converting_upload_count(&self) -> Result<usize, StoreError> {
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM upload_jobs WHERE state = 'converting'")
-                .fetch_one(&**self.pool.load())
-                .await?;
-        Ok(usize::try_from(count).unwrap_or(0))
-    }
-
-    /// How many upload jobs are converting, and how many of those were
-    /// accepted before `before`.
-    pub async fn converting_upload_ages(&self, before: i64) -> Result<(i64, i64), StoreError> {
-        let row = sqlx::query(
-            "SELECT COUNT(*) AS converting, COALESCE(SUM(created_at < ?), 0) AS stale
-             FROM upload_jobs WHERE state = 'converting'",
+    pub async fn active_upload_count(&self) -> Result<usize, StoreError> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM upload_jobs WHERE state IN ('queued', 'running')",
         )
-        .bind(before)
         .fetch_one(&**self.pool.load())
         .await?;
-        Ok((row.try_get("converting")?, row.try_get("stale")?))
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
     /// One upload job, or `None` if Atlas has never heard of the id.
@@ -1636,14 +1731,32 @@ impl Store {
         row.as_ref().map(upload_job_from_row).transpose()
     }
 
-    /// Uploads a restarted process converts again: every job still
-    /// `converting`, oldest first, so they are promoted in the order they
-    /// were accepted.
-    pub async fn converting_upload_jobs(&self) -> Result<Vec<UploadJobRow>, StoreError> {
+    /// Mark an upload job as running once it has a conversion slot. Returns
+    /// `false` when the job was cancelled or otherwise became terminal.
+    pub async fn mark_upload_job_running(
+        &self,
+        id: &str,
+        updated_at: i64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE upload_jobs SET state = 'running', updated_at = ?
+             WHERE id = ? AND state IN ('queued', 'running')",
+        )
+        .bind(updated_at)
+        .bind(id)
+        .execute(&**self.pool.load())
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Uploads a restarted process converts again: every active job, oldest
+    /// first, so they are promoted in the order they were accepted.
+    pub async fn active_upload_jobs(&self) -> Result<Vec<UploadJobRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, asset_id, created_at, updated_at, state, source_format, bytes, sha256,
                     original_name, result_id, deduplicated, error_code, error_message
-             FROM upload_jobs WHERE state = 'converting' ORDER BY created_at ASC, id ASC",
+             FROM upload_jobs WHERE state IN ('queued', 'running')
+             ORDER BY created_at ASC, id ASC",
         )
         .fetch_all(&**self.pool.load())
         .await?;
@@ -1651,9 +1764,9 @@ impl Store {
     }
 
     /// Publish a converted upload: the asset row, its renditions and the
-    /// job's `ready` state in one transaction, so a poll never sees `ready`
-    /// without the asset and the asset never exists without its job saying
-    /// so.
+    /// job's `completed` state in one transaction, so a poll never sees
+    /// `completed` without the asset and the asset never exists without its
+    /// job saying so.
     ///
     /// The hash is checked again here, against assets committed while this
     /// one converted, and the caller holds the upload-jobs lock: two async
@@ -1674,8 +1787,12 @@ impl Store {
                 .bind(job_id)
                 .fetch_optional(&mut *transaction)
                 .await?;
-        if state.as_deref() != Some(UploadJobState::Converting.key()) {
-            return Ok(PromoteUpload::NotConverting);
+        let active = state
+            .as_deref()
+            .and_then(JobState::from_key)
+            .is_some_and(JobState::is_active);
+        if !active {
+            return Ok(PromoteUpload::NotActive);
         }
 
         let kind = asset.kind.unwrap_or(Kind::Image);
@@ -1692,9 +1809,9 @@ impl Store {
             }
         };
         sqlx::query(
-            "UPDATE upload_jobs SET state = 'ready', result_id = ?, deduplicated = ?,
+            "UPDATE upload_jobs SET state = 'completed', result_id = ?, deduplicated = ?,
                                     updated_at = ?
-             WHERE id = ?",
+             WHERE id = ? AND state IN ('queued', 'running')",
         )
         .bind(result_id.as_str())
         .bind(deduplicated)
@@ -1709,8 +1826,8 @@ impl Store {
         })
     }
 
-    /// Record why a conversion failed. Only a converting job moves, so a late
-    /// failure cannot overwrite a promotion.
+    /// Record why a conversion failed. Only an active job moves, so a late
+    /// failure cannot overwrite a promotion or cancellation.
     pub async fn fail_upload_job(
         &self,
         id: &str,
@@ -1721,7 +1838,7 @@ impl Store {
         sqlx::query(
             "UPDATE upload_jobs SET state = 'failed', error_code = ?, error_message = ?,
                                     updated_at = ?
-             WHERE id = ? AND state = 'converting'",
+             WHERE id = ? AND state IN ('queued', 'running')",
         )
         .bind(code)
         .bind(message)
@@ -1738,7 +1855,7 @@ impl Store {
     pub async fn prune_upload_jobs(&self, before: i64) -> Result<usize, StoreError> {
         let result = sqlx::query(
             "DELETE FROM upload_jobs
-             WHERE state IN ('ready', 'failed') AND updated_at < ?",
+             WHERE state IN ('completed', 'failed', 'cancelled') AND updated_at < ?",
         )
         .bind(before)
         .execute(&**self.pool.load())
@@ -2600,7 +2717,7 @@ impl Store {
         id: &str,
     ) -> Result<Option<(PruneJobRow, Vec<PruneJobItemRow>)>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, created_at, updated_at, state, error, generations,
+            "SELECT id, created_at, updated_at, state, error_code, error, generations,
                     prune_unconfigured_formats
              FROM prune_jobs WHERE id = ?",
         )
@@ -2615,9 +2732,10 @@ impl Store {
             id: row.try_get("id")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
-            state: ReRenderJobState::from_key(&state).ok_or_else(|| {
+            state: JobState::from_key(&state).ok_or_else(|| {
                 StoreError::Corrupt(format!("prune job has unknown state {state:?}"))
             })?,
+            error_code: row.try_get("error_code")?,
             error: row.try_get("error")?,
             generations: row.try_get("generations")?,
             prune_unconfigured_formats: row.try_get("prune_unconfigured_formats")?,
@@ -2672,7 +2790,20 @@ impl Store {
         Ok(result.rows_affected())
     }
 
+    /// Whether a prune job may still process items.
+    pub async fn prune_job_active(&self, id: &str) -> Result<bool, StoreError> {
+        let active: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM prune_jobs
+                           WHERE id = ? AND state IN ('queued', 'running'))",
+        )
+        .bind(id)
+        .fetch_one(&**self.pool.load())
+        .await?;
+        Ok(active != 0)
+    }
+
     /// Record one item's outcome and result, and move the job's `updated_at`.
+    /// Returns `false` when the job was cancelled or became terminal first.
     pub async fn update_prune_job_item(
         &self,
         job_id: &str,
@@ -2680,25 +2811,35 @@ impl Store {
         updated_at: i64,
         outcome: &str,
         result: &str,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let mut transaction = self.pool.load().begin().await?;
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE prune_job_items SET outcome = ?, result = ?
-             WHERE job_id = ? AND position = ?",
+             WHERE job_id = ? AND position = ?
+               AND EXISTS (SELECT 1 FROM prune_jobs
+                           WHERE id = ? AND state IN ('queued', 'running'))",
         )
         .bind(outcome)
         .bind(result)
         .bind(job_id)
         .bind(position)
+        .bind(job_id)
         .execute(&mut *transaction)
         .await?;
-        sqlx::query("UPDATE prune_jobs SET updated_at = ? WHERE id = ?")
-            .bind(updated_at)
-            .bind(job_id)
-            .execute(&mut *transaction)
-            .await?;
+        if updated.rows_affected() == 0 {
+            transaction.commit().await?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE prune_jobs SET updated_at = ?
+             WHERE id = ? AND state IN ('queued', 'running')",
+        )
+        .bind(updated_at)
+        .bind(job_id)
+        .execute(&mut *transaction)
+        .await?;
         transaction.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Move a prune job to a terminal state, unless it already is in one.
@@ -2706,20 +2847,22 @@ impl Store {
         &self,
         id: &str,
         updated_at: i64,
-        state: ReRenderJobState,
+        state: JobState,
+        error_code: Option<&str>,
         error: Option<&str>,
-    ) -> Result<(), StoreError> {
-        sqlx::query(
-            "UPDATE prune_jobs SET state = ?, error = ?, updated_at = ?
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE prune_jobs SET state = ?, error_code = ?, error = ?, updated_at = ?
              WHERE id = ? AND state IN ('queued', 'running')",
         )
         .bind(state.key())
+        .bind(error_code)
         .bind(error)
         .bind(updated_at)
         .bind(id)
         .execute(&**self.pool.load())
         .await?;
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 
     /// Drop terminal prune jobs last touched before `before`, the same
@@ -2727,12 +2870,183 @@ impl Store {
     pub async fn delete_old_prune_jobs(&self, before: i64) -> Result<usize, StoreError> {
         let result = sqlx::query(
             "DELETE FROM prune_jobs
-             WHERE state IN ('completed', 'failed') AND updated_at < ?",
+             WHERE state IN ('completed', 'failed', 'cancelled') AND updated_at < ?",
         )
         .bind(before)
         .execute(&**self.pool.load())
         .await?;
         Ok(result.rows_affected() as usize)
+    }
+
+    /// How many re-render jobs are still active.
+    pub async fn active_re_render_job_count(&self) -> Result<usize, StoreError> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM re_render_jobs WHERE state IN ('queued', 'running')",
+        )
+        .fetch_one(&**self.pool.load())
+        .await?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// How many prune jobs are still active.
+    pub async fn active_prune_job_count(&self) -> Result<usize, StoreError> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM prune_jobs WHERE state IN ('queued', 'running')",
+        )
+        .fetch_one(&**self.pool.load())
+        .await?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// One page of the unified job listing across every family.
+    pub async fn list_jobs(
+        &self,
+        query: &JobListQuery,
+    ) -> Result<(Vec<JobListRow>, i64), StoreError> {
+        let kind = query.kind.map(JobKind::key);
+        let state = query.state.map(JobState::key);
+        let filter = "WHERE (? IS NULL OR kind = ?) AND (? IS NULL OR state = ?)";
+        let total_sql = format!("SELECT COUNT(*) FROM ({JOB_UNION}) {filter}");
+        let total: i64 = sqlx::query_scalar(&total_sql)
+            .bind(kind)
+            .bind(kind)
+            .bind(state)
+            .bind(state)
+            .fetch_one(&**self.pool.load())
+            .await?;
+        let list_sql = format!(
+            "SELECT kind, id, created_at, updated_at, state, error_code, error_message
+             FROM ({JOB_UNION}) {filter}
+             ORDER BY created_at DESC, id DESC
+             LIMIT ? OFFSET ?"
+        );
+        let rows = sqlx::query(&list_sql)
+            .bind(kind)
+            .bind(kind)
+            .bind(state)
+            .bind(state)
+            .bind(query.limit)
+            .bind(query.offset)
+            .fetch_all(&**self.pool.load())
+            .await?;
+        let jobs = rows
+            .iter()
+            .map(job_list_row_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((jobs, total))
+    }
+
+    /// One job by id across every family, for unified status and cancel.
+    pub async fn job_by_id(&self, id: &str) -> Result<Option<JobListRow>, StoreError> {
+        let sql = format!(
+            "SELECT kind, id, created_at, updated_at, state, error_code, error_message
+             FROM ({JOB_UNION})
+             WHERE id = ?
+             ORDER BY kind ASC
+             LIMIT 1"
+        );
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&**self.pool.load())
+            .await?;
+        row.as_ref().map(job_list_row_from_row).transpose()
+    }
+
+    /// Counts by kind and state across all job families, plus how many active
+    /// jobs have not been updated since `before`.
+    pub async fn job_summary(&self, before: i64) -> Result<JobSummary, StoreError> {
+        let sql = format!(
+            "SELECT kind, state, COUNT(*) AS count
+             FROM ({JOB_UNION})
+             GROUP BY kind, state"
+        );
+        let rows = sqlx::query(&sql).fetch_all(&**self.pool.load()).await?;
+        let mut summary = JobSummary::default();
+        for row in rows {
+            let kind: String = row.try_get("kind")?;
+            let state: String = row.try_get("state")?;
+            let count: i64 = row.try_get("count")?;
+            let kind = JobKind::from_key(&kind)
+                .ok_or_else(|| StoreError::Corrupt(format!("job has unknown kind {kind:?}")))?;
+            let state = JobState::from_key(&state)
+                .ok_or_else(|| StoreError::Corrupt(format!("job has unknown state {state:?}")))?;
+            let counts = match kind {
+                JobKind::Upload => &mut summary.upload,
+                JobKind::ReRender => &mut summary.re_render,
+                JobKind::Prune => &mut summary.prune,
+            };
+            counts.add(state, count);
+        }
+        let stale_sql = format!(
+            "SELECT COUNT(*) FROM ({JOB_UNION})
+             WHERE state IN ('queued', 'running') AND updated_at < ?"
+        );
+        summary.stale = sqlx::query_scalar(&stale_sql)
+            .bind(before)
+            .fetch_one(&**self.pool.load())
+            .await?;
+        Ok(summary)
+    }
+
+    async fn cancel_job_in_table(
+        &self,
+        table: &str,
+        id: &str,
+        now: i64,
+    ) -> Result<CancelJobOutcome, StoreError> {
+        let mut transaction = self.pool.load().begin_with("BEGIN IMMEDIATE").await?;
+        let update = format!(
+            "UPDATE {table} SET state = 'cancelled', updated_at = ?
+             WHERE id = ? AND state IN ('queued', 'running')"
+        );
+        let result = sqlx::query(&update)
+            .bind(now)
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+        if result.rows_affected() == 1 {
+            transaction.commit().await?;
+            return Ok(CancelJobOutcome::Cancelled);
+        }
+        let current: Option<String> =
+            sqlx::query_scalar(&format!("SELECT state FROM {table} WHERE id = ?"))
+                .bind(id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+        transaction.commit().await?;
+        let Some(current) = current else {
+            return Ok(CancelJobOutcome::NotFound);
+        };
+        let state = JobState::from_key(&current)
+            .ok_or_else(|| StoreError::Corrupt(format!("job has unknown state {current:?}")))?;
+        Ok(match state {
+            JobState::Cancelled => CancelJobOutcome::AlreadyCancelled,
+            other => CancelJobOutcome::NotCancellable(other),
+        })
+    }
+
+    pub async fn cancel_upload_job(
+        &self,
+        id: &str,
+        now: i64,
+    ) -> Result<CancelJobOutcome, StoreError> {
+        self.cancel_job_in_table("upload_jobs", id, now).await
+    }
+
+    pub async fn cancel_re_render_job(
+        &self,
+        id: &str,
+        now: i64,
+    ) -> Result<CancelJobOutcome, StoreError> {
+        self.cancel_job_in_table("re_render_jobs", id, now).await
+    }
+
+    pub async fn cancel_prune_job(
+        &self,
+        id: &str,
+        now: i64,
+    ) -> Result<CancelJobOutcome, StoreError> {
+        self.cancel_job_in_table("prune_jobs", id, now).await
     }
 }
 
@@ -2761,13 +3075,29 @@ fn prune_row(row: &sqlx::sqlite::SqliteRow, generation: u32) -> Result<PruneRow,
     })
 }
 
+fn job_list_row_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<JobListRow, StoreError> {
+    let kind: String = row.try_get("kind")?;
+    let state: String = row.try_get("state")?;
+    Ok(JobListRow {
+        kind: JobKind::from_key(&kind)
+            .ok_or_else(|| StoreError::Corrupt(format!("job has unknown kind {kind:?}")))?,
+        id: row.try_get("id")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        state: JobState::from_key(&state)
+            .ok_or_else(|| StoreError::Corrupt(format!("job has unknown state {state:?}")))?,
+        error_code: row.try_get("error_code")?,
+        error_message: row.try_get("error_message")?,
+    })
+}
+
 fn upload_job_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<UploadJobRow, StoreError> {
     let id: String = row.try_get("id")?;
     let corrupt = |what: &str| StoreError::Corrupt(format!("upload job {id:?} has {what}"));
     let asset_id = AssetId::parse(&row.try_get::<String, _>("asset_id")?)
         .map_err(|_| corrupt("an invalid asset id"))?;
     let state = row.try_get::<String, _>("state")?;
-    let state = UploadJobState::from_key(&state).ok_or_else(|| corrupt("an unknown state"))?;
+    let state = JobState::from_key(&state).ok_or_else(|| corrupt("an unknown state"))?;
     let source_format = SourceFormat::from_database(&row.try_get::<String, _>("source_format")?)
         .ok_or_else(|| corrupt("an unknown source format"))?;
     let result_id = row
@@ -3055,8 +3385,8 @@ mod tests {
     use sqlx::{Acquire, Row};
 
     use super::{
-        InsertApiToken, InsertOutcome, PublishAsset, ReRenderJobOutcome, ReRenderJobState,
-        RevokeApiToken, Store, StoreError,
+        InsertApiToken, InsertOutcome, JobState, PublishAsset, ReRenderJobOutcome, RevokeApiToken,
+        Store, StoreError,
     };
     use crate::{
         MIGRATION_FILES,
@@ -4217,9 +4547,10 @@ mod tests {
             .await
             .unwrap();
         let (job, items) = store.re_render_job("jobone").await.unwrap().unwrap();
-        assert_eq!(job.state, ReRenderJobState::Queued);
+        assert_eq!(job.state, JobState::Queued);
         assert_eq!(job.created_at, 1_000);
         assert!(job.error.is_none());
+        assert!(job.error_code.is_none());
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].id, first.to_string());
         assert_eq!(items[0].expect_generation, Some(2));
@@ -4244,7 +4575,7 @@ mod tests {
             1
         );
         let (job, _) = store.re_render_job("jobone").await.unwrap().unwrap();
-        assert_eq!(job.state, ReRenderJobState::Running);
+        assert_eq!(job.state, JobState::Running);
 
         store
             .update_re_render_job_item(
@@ -4278,20 +4609,31 @@ mod tests {
         assert_eq!(items[1].generation, None);
         assert_eq!(items[1].error_code.as_deref(), Some("asset_not_found"));
 
-        store
-            .finish_re_render_job("jobone", 1_005, ReRenderJobState::Completed, None)
-            .await
-            .unwrap();
+        assert!(
+            store
+                .finish_re_render_job("jobone", 1_005, JobState::Completed, None, None)
+                .await
+                .unwrap()
+        );
         // Terminal jobs are not resumable, and a late writer cannot move
         // one: the WHERE guard makes finish idempotent in spirit.
         assert!(store.resumable_re_render_jobs().await.unwrap().is_empty());
-        store
-            .finish_re_render_job("jobone", 1_006, ReRenderJobState::Failed, Some("late"))
-            .await
-            .unwrap();
+        assert!(
+            !store
+                .finish_re_render_job(
+                    "jobone",
+                    1_006,
+                    JobState::Failed,
+                    Some("internal_error"),
+                    Some("late"),
+                )
+                .await
+                .unwrap()
+        );
         let (job, _) = store.re_render_job("jobone").await.unwrap().unwrap();
-        assert_eq!(job.state, ReRenderJobState::Completed);
+        assert_eq!(job.state, JobState::Completed);
         assert!(job.error.is_none());
+        assert!(job.error_code.is_none());
 
         // Pruning removes terminal jobs past the cutoff — and only those.
         // A queued job with old timestamps must survive: it has not run.

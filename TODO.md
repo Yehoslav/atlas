@@ -234,9 +234,13 @@ Placed at `examples/family-album/`.
 
 ### Async jobs
 
-- [ ] **List and cancel async jobs, and report all job families in summary.**
-      Tracked in #60.
-- [ ] **Unify async job states, errors, and polling headers.** Tracked in #63.
+- [x] **List and cancel async jobs, and report all job families in summary.**
+      Done in #60: unified `GET /api/v1/jobs` listing, `GET /api/v1/jobs/{id}`,
+      `POST /api/v1/jobs/{id}/cancel`, and per-family state counts in summary.
+- [x] **Unify async job states, errors, and polling headers.** Done in #63:
+      shared `queued`/`running`/`completed`/`failed`/`cancelled` lifecycle,
+      structured job errors, `Location`/`Retry-After`/`Cache-Control: no-store`,
+      and `upload_capacity` / `job_queue_full` busy codes.
 - [ ] **Return a continuation cursor for async re-render walks over 1000
       images.** Tracked in #61.
 - [ ] **Snapshot conversion configuration per operation/job.** Tracked in #59.

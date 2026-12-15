@@ -26,7 +26,7 @@ use crate::{
     error::{ApiError, ErrorResponse},
     ident::AssetId,
     model::{AssetState, Kind, RenditionFormat},
-    store::{PruneInventory, PruneKey, PruneRow, ReRenderJobState},
+    store::{JobKind, JobState, PruneInventory, PruneKey, PruneRow},
 };
 
 /// How many explicit images a dry run may report on in one request.
@@ -180,12 +180,13 @@ impl PruneResult {
 #[derive(Serialize, utoipa::ToSchema)]
 pub(crate) struct PruneJobResponse {
     job_id: String,
-    /// `queued`, `running`, `completed` or `failed`.
+    kind: &'static str,
+    /// `queued`, `running`, `completed`, `failed` or `cancelled`.
     state: String,
     created_at: i64,
     updated_at: i64,
     /// A job-level failure, set only in the `failed` state.
-    error: Option<String>,
+    error: Option<api::JobErrorResponse>,
     generations: Vec<u32>,
     prune_unconfigured_formats: bool,
     progress: PruneJobProgress,
@@ -243,9 +244,12 @@ impl Plan {
     path = "/api/v1/images/prune-renditions",
     request_body = PruneRequest,
     responses((status = 200, description = "The dry run: what applying would remove.", body = PruneDryRunResponse),
-        (status = 202, description = "An apply job was started.", body = PruneStartResponse),
+        (status = 202, description = "An apply job was started.", body = PruneStartResponse,
+            headers(("Location" = String, description = "Status route for the job."), ("Retry-After" = String, description = "Suggested poll delay in seconds."), ("Cache-Control" = String, description = "Always no-store."))),
         (status = 400, description = "Invalid selection or target.", body = ErrorResponse),
-        (status = 401, description = "Missing or invalid token.", body = ErrorResponse))
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
+        (status = 503, description = "Too many apply jobs are waiting.", body = ErrorResponse,
+            headers(("Retry-After" = String, description = "Suggested retry delay in seconds."))))
 )]
 pub(crate) async fn prune_renditions(
     State(state): State<AppState>,
@@ -278,6 +282,15 @@ pub(crate) async fn prune_renditions(
         .into_response());
     }
 
+    if state
+        .store
+        .active_prune_job_count()
+        .await
+        .map_err(ApiError::internal)?
+        >= state.max_pending_render_jobs
+    {
+        return Err(api::job_queue_full());
+    }
     let job_id = AssetId::generate(state.config().id_length)
         .map_err(ApiError::internal)?
         .to_string();
@@ -297,11 +310,10 @@ pub(crate) async fn prune_renditions(
     delete_old_prune_jobs(&state, now).await;
     tracing::info!(job = %job_id, items = ids.len(), "started a rendition prune job");
     tokio::spawn(run_prune_job(state.clone(), job_id.clone()));
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(PruneStartResponse { job_id, next }),
-    )
-        .into_response())
+    Ok(api::job_accepted(
+        format!("/api/v1/images/prune-renditions/{job_id}"),
+        PruneStartResponse { job_id, next },
+    ))
 }
 
 /// Check a request before anything is read or stored.
@@ -756,11 +768,28 @@ async fn run_prune_job(state: AppState, job_id: String) {
 
     tracing::info!(job = %job_id, pending = pending.len(), "prune job running");
     for (position, id) in pending {
-        let recorded = {
+        let recorded: Result<bool, String> = {
             let _gate = state.restore_gate.read().await;
             if replaced(&state) {
                 tracing::info!(job = %job_id, "stopping a prune job replaced by a restore");
                 return;
+            }
+            match state.store.prune_job_active(&job_id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::info!(job = %job_id, "stopping a cancelled prune job");
+                    return;
+                }
+                Err(error) => {
+                    fail_prune_job(
+                        &state,
+                        &job_id,
+                        &format!("could not check job state: {error}"),
+                        epoch,
+                    )
+                    .await;
+                    return;
+                }
             }
             let result = apply(&state, &id, &target).await;
             match result.outcome.as_str() {
@@ -783,15 +812,22 @@ async fn run_prune_job(state: AppState, job_id: String) {
         };
         // A result that cannot be recorded stops the job: going on would
         // prune images whose results nobody can see.
-        if let Err(error) = recorded {
-            fail_prune_job(
-                &state,
-                &job_id,
-                &format!("could not record an item result: {error}"),
-                epoch,
-            )
-            .await;
-            return;
+        match recorded {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(job = %job_id, "stopping a cancelled prune job");
+                return;
+            }
+            Err(error) => {
+                fail_prune_job(
+                    &state,
+                    &job_id,
+                    &format!("could not record an item result: {error}"),
+                    epoch,
+                )
+                .await;
+                return;
+            }
         }
     }
 
@@ -808,10 +844,11 @@ async fn run_prune_job(state: AppState, job_id: String) {
     }
     match state
         .store
-        .finish_prune_job(&job_id, now, ReRenderJobState::Completed, None)
+        .finish_prune_job(&job_id, now, JobState::Completed, None, None)
         .await
     {
-        Ok(()) => tracing::info!(job = %job_id, "prune job completed"),
+        Ok(true) => tracing::info!(job = %job_id, "prune job completed"),
+        Ok(false) => tracing::info!(job = %job_id, "prune job became terminal before finishing"),
         Err(error) => tracing::error!(job = %job_id, %error, "could not finish the prune job"),
     }
 }
@@ -833,7 +870,13 @@ async fn fail_prune_job(state: &AppState, job_id: &str, message: &str, epoch: u6
     };
     if let Err(error) = state
         .store
-        .finish_prune_job(job_id, now, ReRenderJobState::Failed, Some(message))
+        .finish_prune_job(
+            job_id,
+            now,
+            JobState::Failed,
+            Some("internal_error"),
+            Some(message),
+        )
         .await
     {
         tracing::error!(job = %job_id, %error, "could not record the prune job failure");
@@ -872,7 +915,8 @@ pub(crate) async fn resume_prune_jobs(state: AppState) {
     get,
     path = "/api/v1/images/prune-renditions/{job_id}",
     params(("job_id" = String, Path)),
-    responses((status = 200, description = "The job and its results.", body = PruneJobResponse),
+    responses((status = 200, description = "The job and its results.", body = PruneJobResponse,
+            headers(("Cache-Control" = String, description = "Always no-store."))),
         (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
         (status = 404, description = "No such job.", body = ErrorResponse))
 )]
@@ -880,7 +924,7 @@ pub(crate) async fn get_prune_job(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(job_id): Path<String>,
-) -> Result<Json<PruneJobResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     api::authorize(&state, &headers).await?;
     let not_found = || {
         ApiError::new(
@@ -926,17 +970,18 @@ pub(crate) async fn get_prune_job(
         files: results.iter().map(|result| result.files).sum(),
         bytes: results.iter().map(|result| result.bytes).sum(),
     };
-    Ok(Json(PruneJobResponse {
+    Ok(api::no_store(Json(PruneJobResponse {
         job_id: job.id,
+        kind: JobKind::Prune.key(),
         state: job.state.key().to_owned(),
         created_at: job.created_at,
         updated_at: job.updated_at,
-        error: job.error,
+        error: api::job_error_from_parts(job.error_code, job.error),
         generations,
         prune_unconfigured_formats: job.prune_unconfigured_formats,
         progress,
         results,
-    }))
+    })))
 }
 
 #[cfg(test)]
@@ -1842,6 +1887,47 @@ mod tests {
         drop(state);
         let state = AppState::new(test_config(data_dir)).await.unwrap();
         assert_eq!(tombstones(state).await, 0);
+    }
+
+    /// A started prune job carries the unified poll headers and job kind.
+    #[tokio::test]
+    async fn a_prune_job_uses_the_shared_job_contract() {
+        let directory = tempfile::tempdir().unwrap();
+        let router = app(AppState::new(test_config(directory.path().join("atlas")))
+            .await
+            .unwrap());
+        let id = upload(&router, "image/png", png(directory.path(), "640x480")).await;
+        re_encode(&router, &id).await;
+        let body = json!({"ids": [id], "generations": [1], "dry_run": false});
+        let response = router
+            .clone()
+            .oneshot(request("POST", PRUNE, Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let headers = response.headers().clone();
+        let started: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let job_id = started["job_id"].as_str().unwrap();
+        assert_eq!(
+            headers["location"],
+            format!("/api/v1/images/prune-renditions/{job_id}")
+        );
+        assert_eq!(headers["retry-after"], "1");
+        assert_eq!(headers["cache-control"], "no-store");
+
+        let job = wait_for_job(&router, job_id).await;
+        assert_eq!(job["kind"], "prune");
+        assert_eq!(job["state"], "completed");
+        assert!(job["error"].is_null());
+
+        let status_response = router
+            .clone()
+            .oneshot(request("GET", &format!("{PRUNE}/{job_id}"), None))
+            .await
+            .unwrap();
+        assert_eq!(status_response.headers()["cache-control"], "no-store");
     }
 
     /// A job the previous process left queued runs after a restart.
