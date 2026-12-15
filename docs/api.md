@@ -377,9 +377,9 @@ can be stored whole and served untouched instead of being re-encoded.
 - `POST /api/v1/jobs/{job_id}/cancel` — authenticated cancellation of a queued
   or running job; answers the updated summary with `state: "cancelled"`.
   Repeating cancellation on a cancelled job is a `200` no-op; cancelling a
-  terminated job is `409 job_not_cancellable`. An in-flight asset conversion
-  may finish, but remaining items are not started and the job never completes.
-  An accepted upload's kept original is removed at once.
+  terminated job is `409 job_not_cancellable`. An in-flight item may finish
+  and record its result, but remaining items are not started and the job never
+  completes. An accepted upload's kept original is removed at once.
 
 Async job ids are opaque and all three job families share the same lifecycle:
 `queued`, `running`, `completed`, `failed`, or `cancelled`. Job-level errors

@@ -1565,8 +1565,10 @@ impl Store {
 
     /// Record one item's outcome. Items only ever move off `pending`, so a
     /// completed outcome is written once; the job's `updated_at` moves with
-    /// it so status polling has a freshness signal. Returns `false` when the
-    /// job was cancelled (or otherwise became terminal) before the write.
+    /// it while the job is active so polling has a freshness signal. Returns
+    /// `false` when the item was no longer pending. Cancel only stops new
+    /// items from starting, so an item already in flight still records its
+    /// outcome even if the job became terminal meanwhile.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_re_render_job_item(
         &self,
@@ -1581,9 +1583,7 @@ impl Store {
         let result = sqlx::query(
             "UPDATE re_render_job_items
              SET outcome = ?, generation = ?, error_code = ?, error_message = ?
-             WHERE job_id = ? AND position = ?
-               AND EXISTS (SELECT 1 FROM re_render_jobs
-                           WHERE id = ? AND state IN ('queued', 'running'))",
+             WHERE job_id = ? AND position = ? AND outcome = 'pending'",
         )
         .bind(outcome.key())
         .bind(generation.map(i64::from))
@@ -1591,7 +1591,6 @@ impl Store {
         .bind(error_message)
         .bind(job_id)
         .bind(position)
-        .bind(job_id)
         .execute(&**self.pool.load())
         .await?;
         if result.rows_affected() == 0 {
@@ -2802,8 +2801,11 @@ impl Store {
         Ok(active != 0)
     }
 
-    /// Record one item's outcome and result, and move the job's `updated_at`.
-    /// Returns `false` when the job was cancelled or became terminal first.
+    /// Record one item's outcome and result, and move the job's `updated_at`
+    /// while the job is active. Returns `false` when the item was no longer
+    /// pending. The write is deliberately not gated on the job's state: a
+    /// prune that already deleted files must keep its record after a cancel,
+    /// which only stops new items from starting.
     pub async fn update_prune_job_item(
         &self,
         job_id: &str,
@@ -2815,15 +2817,12 @@ impl Store {
         let mut transaction = self.pool.load().begin().await?;
         let updated = sqlx::query(
             "UPDATE prune_job_items SET outcome = ?, result = ?
-             WHERE job_id = ? AND position = ?
-               AND EXISTS (SELECT 1 FROM prune_jobs
-                           WHERE id = ? AND state IN ('queued', 'running'))",
+             WHERE job_id = ? AND position = ? AND outcome = 'pending'",
         )
         .bind(outcome)
         .bind(result)
         .bind(job_id)
         .bind(position)
-        .bind(job_id)
         .execute(&mut *transaction)
         .await?;
         if updated.rows_affected() == 0 {
@@ -4661,5 +4660,97 @@ mod tests {
                 .try_get(0)
                 .unwrap();
         assert_eq!(orphans, 0);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_job_still_records_an_item_already_in_flight() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("atlas.sqlite3"))
+            .await
+            .unwrap();
+        let asset = AssetId::generate(DEFAULT_LENGTH).unwrap();
+
+        store
+            .create_re_render_job(
+                "rerender",
+                1_000,
+                &[(asset.clone(), None), (asset.clone(), None)],
+            )
+            .await
+            .unwrap();
+        store.cancel_re_render_job("rerender", 1_010).await.unwrap();
+        assert!(!store.re_render_job_active("rerender").await.unwrap());
+        assert!(
+            store
+                .update_re_render_job_item(
+                    "rerender",
+                    0,
+                    1_011,
+                    ReRenderJobOutcome::ReEncoded,
+                    Some(2),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap(),
+            "an in-flight item records its outcome after cancel"
+        );
+        assert!(
+            !store
+                .update_re_render_job_item(
+                    "rerender",
+                    0,
+                    1_012,
+                    ReRenderJobOutcome::Failed,
+                    None,
+                    Some("asset_not_found"),
+                    Some("late"),
+                )
+                .await
+                .unwrap(),
+            "an item moves off pending once"
+        );
+        let (job, items) = store.re_render_job("rerender").await.unwrap().unwrap();
+        assert_eq!(job.state, JobState::Cancelled);
+        assert_eq!(job.updated_at, 1_010, "a terminal job keeps its timestamp");
+        assert_eq!(items[0].outcome, ReRenderJobOutcome::ReEncoded);
+        assert_eq!(items[0].generation, Some(2));
+        assert_eq!(items[1].outcome, ReRenderJobOutcome::Pending);
+
+        store
+            .create_prune_job("prune", 2_000, "[1]", false, &[asset.clone(), asset])
+            .await
+            .unwrap();
+        store.cancel_prune_job("prune", 2_010).await.unwrap();
+        assert!(!store.prune_job_active("prune").await.unwrap());
+        assert!(
+            store
+                .update_prune_job_item(
+                    "prune",
+                    0,
+                    2_011,
+                    "pruned",
+                    r#"{"outcome":"pruned","files":2}"#,
+                )
+                .await
+                .unwrap(),
+            "a prune that already deleted files keeps its record after cancel"
+        );
+        assert!(
+            !store
+                .update_prune_job_item("prune", 0, 2_012, "failed", r#"{"outcome":"failed"}"#,)
+                .await
+                .unwrap()
+        );
+        let (job, items) = store.prune_job("prune").await.unwrap().unwrap();
+        assert_eq!(job.state, JobState::Cancelled);
+        assert_eq!(job.updated_at, 2_010, "a terminal job keeps its timestamp");
+        assert_eq!(items[0].outcome, "pruned");
+        assert_eq!(
+            items[0].result.as_deref(),
+            Some(r#"{"outcome":"pruned","files":2}"#)
+        );
+        assert_eq!(items[1].outcome, "pending");
+        assert!(items[1].result.is_none());
     }
 }

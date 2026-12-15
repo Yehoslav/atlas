@@ -39,7 +39,8 @@ before this file was added are described by their git tags.
   `GET /api/v1/jobs/{job_id}` gives a unified summary; and
   `POST /api/v1/jobs/{job_id}/cancel` cancels a queued or running job.
   Cancelling an upload removes its kept original; cancelling a re-render or
-  prune stops remaining items. Up to 200 re-render or prune jobs may be active
+  prune stops remaining items, while an item already in flight records its
+  result. Up to 200 re-render or prune jobs may be active
   per family, answering `503 job_queue_full` with `Retry-After`.
 - Async `202` responses carry `Location`, `Retry-After`, and
   `Cache-Control: no-store`; job status/list/cancel responses are `no-store`;

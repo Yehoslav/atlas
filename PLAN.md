@@ -148,9 +148,9 @@ media files and media metadata only.
   carry `Retry-After`. Representation is polled by id and survives a restart;
   jobs can be listed across families at `GET /api/v1/jobs`, inspected at
   `GET /api/v1/jobs/{job_id}`, and cancelled while active at
-  `POST /api/v1/jobs/{job_id}/cancel`. An in-flight conversion may finish, but
-  remaining items are not started; cancelling an upload removes its kept
-  original. `GET /api/v1/summary` counts every job family by state and reports
+  `POST /api/v1/jobs/{job_id}/cancel`. An in-flight item may finish and record
+  its result, but remaining items are not started; cancelling an upload
+  removes its kept original. `GET /api/v1/summary` counts every job family by state and reports
   stale active jobs. Jobs interrupted mid-run are claimed again at startup and
   continue from their pending items, with `expect_generation` making an
   interrupted conversion harmless to redo. Terminal job rows are pruned on the

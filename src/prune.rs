@@ -811,11 +811,13 @@ async fn run_prune_job(state: AppState, job_id: String) {
             }
         };
         // A result that cannot be recorded stops the job: going on would
-        // prune images whose results nobody can see.
+        // prune images whose results nobody can see. A cancellation does not
+        // make this fail — the item was already in flight and must keep its
+        // record — so `false` means the item was no longer pending.
         match recorded {
             Ok(true) => {}
             Ok(false) => {
-                tracing::info!(job = %job_id, "stopping a cancelled prune job");
+                tracing::info!(job = %job_id, "stopping prune job: item is no longer pending");
                 return;
             }
             Err(error) => {
