@@ -63,6 +63,11 @@ before this file was added are described by their git tags.
 
 ### Changed
 
+- A conversion captures one paired configuration and processor snapshot when
+  it starts, so a live settings change cannot mix widths, formats, timeouts,
+  or limits within one operation. Prune apply jobs snapshot the configured
+  formats at creation alongside their selection, and dry runs use one snapshot
+  for the request; migration `0016` adds `prune_jobs.rendition_formats`.
 - `422 multi_frame_unsupported` now points to `/api/v1/animations`. GIF is
   accepted there alone; `images` and `documents` still answer `415`. All of
   this is additive.

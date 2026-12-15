@@ -92,11 +92,13 @@ the new value.
 
 Changing `variant_widths` or `rendition_formats` does not rewrite existing
 assets or alter a conversion that has already begun generating renditions:
-that conversion keeps the widths and formats it started with. An async upload
-still waiting for a conversion permit, and each later image of a re-render or
-prune job, uses the values in force when it starts; because jobs snapshot
-their selected assets at creation, a settings change during a long job can
-affect later items but not the selection. Use
+each conversion captures one configuration and processor snapshot when it
+starts and keeps those widths, formats, limits, and timeouts throughout. An
+async upload still waiting for a conversion permit uses the values in force
+when it starts, and each later image of a re-render job does the same. A prune
+apply job snapshots the configured formats at creation alongside its selected
+assets, so a settings change during the job does not change which formats it
+treats as unconfigured; a dry run snapshots the formats for its request. Use
 `POST /api/v1/images/{id}/renditions` to add missing widths or formats, or a
 re-render for a new generation.
 

@@ -49,6 +49,16 @@ pub use ident::AssetId as PublicAssetId;
 /// at startup, so this only bounds how often trash is swept on a busy host.
 const PURGE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// One consistent configuration and processor pair for a conversion.
+///
+/// A conversion captures this once when it starts, so a live settings change
+/// cannot mix widths, formats, limits, or timeouts within one operation.
+#[derive(Clone)]
+pub(crate) struct ConversionSnapshot {
+    pub config: Config,
+    pub processor: Arc<ImageProcessor>,
+}
+
 /// Shared service state.
 ///
 /// # Locking
@@ -86,6 +96,8 @@ pub struct AppState {
     pub(crate) store: Store,
     /// Rebuilt when image limits, timeouts, or the executable change.
     image_processor: Arc<ArcSwap<ImageProcessor>>,
+    /// The paired configuration and processor a conversion starts with.
+    conversion: Arc<ArcSwap<ConversionSnapshot>>,
     pub(crate) upload_slots: Arc<Semaphore>,
     /// Replaced when `conversion_concurrency` changes. In-flight conversions
     /// keep the semaphore they acquired from; only new work sees the new one.
@@ -192,10 +204,16 @@ impl AppState {
             .with_processor_failure_streak(processor_failure_streak.clone());
 
         let conversion_concurrency = config.conversion_concurrency;
+        let processor = Arc::new(image_processor);
+        let conversion = Arc::new(ArcSwap::from_pointee(ConversionSnapshot {
+            config: config.clone(),
+            processor: processor.clone(),
+        }));
         let state = Self {
             config: Arc::new(ArcSwap::from_pointee(config)),
             store,
-            image_processor: Arc::new(ArcSwap::from_pointee(image_processor)),
+            image_processor: Arc::new(ArcSwap::from_pointee((*processor).clone())),
+            conversion,
             upload_slots: Arc::new(Semaphore::new(2)),
             conversion_slots: Arc::new(ArcSwap::from_pointee(Arc::new(Semaphore::new(
                 conversion_concurrency,
@@ -318,6 +336,10 @@ impl AppState {
 
     pub(crate) fn image_processor(&self) -> Arc<ImageProcessor> {
         self.image_processor.load_full()
+    }
+
+    pub(crate) fn conversion_snapshot(&self) -> Arc<ConversionSnapshot> {
+        self.conversion.load_full()
     }
 
     pub(crate) fn processor_failure_streak(&self) -> Arc<AtomicU32> {

@@ -391,6 +391,9 @@ pub struct PruneJobRow {
     pub error: Option<String>,
     /// The requested generations, as a JSON array.
     pub generations: String,
+    /// The configured rendition formats at job creation, as a JSON array of
+    /// format keys. `None` for jobs created before the column existed.
+    pub rendition_formats: Option<String>,
     pub prune_unconfigured_formats: bool,
 }
 
@@ -2718,19 +2721,22 @@ impl Store {
         id: &str,
         created_at: i64,
         generations: &str,
+        rendition_formats: &str,
         prune_unconfigured_formats: bool,
         items: &[AssetId],
     ) -> Result<(), StoreError> {
         let mut transaction = self.pool.load().begin().await?;
         sqlx::query(
             "INSERT INTO prune_jobs
-                (id, created_at, updated_at, state, generations, prune_unconfigured_formats)
-             VALUES (?, ?, ?, 'queued', ?, ?)",
+                (id, created_at, updated_at, state, generations, rendition_formats,
+                 prune_unconfigured_formats)
+             VALUES (?, ?, ?, 'queued', ?, ?, ?)",
         )
         .bind(id)
         .bind(created_at)
         .bind(created_at)
         .bind(generations)
+        .bind(rendition_formats)
         .bind(prune_unconfigured_formats)
         .execute(&mut *transaction)
         .await?;
@@ -2757,7 +2763,7 @@ impl Store {
     ) -> Result<Option<(PruneJobRow, Vec<PruneJobItemRow>)>, StoreError> {
         let row = sqlx::query(
             "SELECT id, created_at, updated_at, state, error_code, error, generations,
-                    prune_unconfigured_formats
+                    rendition_formats, prune_unconfigured_formats
              FROM prune_jobs WHERE id = ?",
         )
         .bind(id)
@@ -2777,6 +2783,7 @@ impl Store {
             error_code: row.try_get("error_code")?,
             error: row.try_get("error")?,
             generations: row.try_get("generations")?,
+            rendition_formats: row.try_get("rendition_formats")?,
             prune_unconfigured_formats: row.try_get("prune_unconfigured_formats")?,
         };
         let items = sqlx::query(
@@ -4793,7 +4800,14 @@ mod tests {
         assert_eq!(items[1].outcome, ReRenderJobOutcome::Pending);
 
         store
-            .create_prune_job("prune", 2_000, "[1]", false, &[asset.clone(), asset])
+            .create_prune_job(
+                "prune",
+                2_000,
+                "[1]",
+                r#"["webp"]"#,
+                false,
+                &[asset.clone(), asset],
+            )
             .await
             .unwrap();
         store.cancel_prune_job("prune", 2_010).await.unwrap();

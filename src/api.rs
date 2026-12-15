@@ -30,12 +30,12 @@ use tokio_util::{io::ReaderStream, sync::CancellationToken};
 use tracing::Instrument;
 
 use crate::{
-    AppState, disk,
+    AppState, Config, disk,
     error::{ApiError, ErrorResponse, FailureClass, UploadPauseReason},
     filename,
     ident::AssetId,
     media::{
-        ImageDimensions, MediaError, detect_multiframe, sha256_bytes, sha256_file,
+        ImageDimensions, ImageProcessor, MediaError, detect_multiframe, sha256_bytes, sha256_file,
         validate_signature,
     },
     model::{
@@ -1218,17 +1218,25 @@ async fn convert_original_with_permit(
     staging_dir: &std::path::Path,
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<(ImageDimensions, Vec<RenditionRecord>), ApiError> {
-    tokio::time::timeout(processing_timeout(state, kind), async {
-        let dimensions =
-            inspect_original(state, kind, original_path, source_format, staging_dir).await?;
-        let renditions = state
-            .image_processor()
+    let snapshot = state.conversion_snapshot();
+    let config = &snapshot.config;
+    tokio::time::timeout(processing_timeout(config, kind), async {
+        let dimensions = inspect_original(
+            &snapshot.processor,
+            kind,
+            original_path,
+            source_format,
+            staging_dir,
+        )
+        .await?;
+        let renditions = snapshot
+            .processor
             .generate(
                 original_path,
                 source_format,
                 dimensions,
-                &state.config().variant_widths,
-                &state.config().rendition_formats,
+                &config.variant_widths,
+                &config.rendition_formats,
                 staging_dir,
             )
             .await?;
@@ -1242,13 +1250,12 @@ async fn convert_original_with_permit(
 /// Inspect an original the way its collection reads it: a still must be one
 /// frame, an animation more than one.
 async fn inspect_original(
-    state: &AppState,
+    processor: &ImageProcessor,
     kind: Kind,
     original_path: &std::path::Path,
     source_format: SourceFormat,
     staging_dir: &std::path::Path,
 ) -> Result<ImageDimensions, MediaError> {
-    let processor = state.image_processor();
     match kind {
         Kind::Animation => {
             processor
@@ -1265,10 +1272,10 @@ async fn inspect_original(
 
 /// How long one asset's whole conversion may take. An animation decodes
 /// every frame at every width, so it has its own limit.
-fn processing_timeout(state: &AppState, kind: Kind) -> std::time::Duration {
+fn processing_timeout(config: &Config, kind: Kind) -> std::time::Duration {
     match kind {
-        Kind::Animation => state.config().animation_processing_timeout,
-        Kind::Image | Kind::Document => state.config().image_processing_timeout,
+        Kind::Animation => config.animation_processing_timeout,
+        Kind::Image | Kind::Document => config.image_processing_timeout,
     }
 }
 
@@ -2643,6 +2650,11 @@ async fn refresh_kind(
         .acquire_owned()
         .await
         .map_err(ApiError::internal)?;
+    // Snapshot the configuration and processor once this operation starts;
+    // a settings change while it runs cannot mix widths or formats within it.
+    let snapshot = state.conversion_snapshot();
+    let config = &snapshot.config;
+    let processor = &snapshot.processor;
 
     // Reload after waiting for the conversion slot: another re-render may
     // have added the profiles while this request was queued.
@@ -2666,26 +2678,24 @@ async fn refresh_kind(
     // it is private temporary data, so clear it before beginning this run.
     let staging = fresh_staging_dir(&state, &id).await?;
 
-    let dimensions = match inspect_original(&state, kind, &original, source_format, &staging).await
-    {
-        Ok(dimensions) => dimensions,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&staging).await;
-            return Err(map_media_error(error, kind));
-        }
-    };
+    let dimensions =
+        match inspect_original(processor, kind, &original, source_format, &staging).await {
+            Ok(dimensions) => dimensions,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staging).await;
+                return Err(map_media_error(error, kind));
+            }
+        };
 
     // A configured profile or format is metadata, even when a small image
     // means that several profiles all resolve to the same actual width. Add
     // rows for every configured profile and format. Existing actual
     // representations reuse their existing files; only a representation that
     // is genuinely absent goes through ImageMagick.
-    let wanted = implied_widths(&state.config().variant_widths, dimensions.width);
+    let wanted = implied_widths(&config.variant_widths, dimensions.width);
     // An animation's formats include its poster's, so a poster width it is
     // missing is repaired like a rendition width.
-    let generation_formats = match state
-        .image_processor()
-        .output_formats(&state.config().rendition_formats, &dimensions)
+    let generation_formats = match processor.output_formats(&config.rendition_formats, &dimensions)
     {
         Ok(formats) => formats,
         Err(error) => {
@@ -2733,13 +2743,13 @@ async fn refresh_kind(
             Vec::new()
         } else {
             match tokio::time::timeout(
-                processing_timeout(&state, kind),
-                state.image_processor().generate(
+                processing_timeout(config, kind),
+                processor.generate(
                     &original,
                     source_format,
                     dimensions,
                     &to_generate,
-                    &state.config().rendition_formats,
+                    &config.rendition_formats,
                     &staging,
                 ),
             )
@@ -2845,20 +2855,24 @@ async fn refresh_kind(
     let _ = fs::remove_dir_all(&staging).await;
 
     let asset = load_asset(&state, &id, Some(kind)).await?;
-    Ok(Json(refresh_response(&state, &asset, added)))
+    Ok(Json(refresh_response(
+        &asset,
+        added,
+        &config.variant_widths,
+    )))
 }
 
 /// What both modes of the renditions operation answer with.
 fn refresh_response(
-    state: &AppState,
     asset: &StoredAsset,
     added: Vec<u32>,
+    widths: &[u32],
 ) -> RenditionRefreshResponse {
     let response = AssetResponse::from(asset);
     RenditionRefreshResponse {
         id: asset.asset.id.to_string(),
         generation: asset.asset.generation,
-        widths: state.config().variant_widths.clone(),
+        widths: widths.to_vec(),
         added,
         renditions: response.renditions,
         animation: response.animation,
@@ -2974,18 +2988,30 @@ async fn re_encode_conditionally(
         .acquire_owned()
         .await
         .map_err(ApiError::internal)?;
+    // Capture one configuration/processor pair for this whole re-encode,
+    // starting after the conversion permit is held.
+    let snapshot = state.conversion_snapshot();
     // Nothing about this asset changed while waiting for the permit: every
     // operation on it needs the guard this task has held all along, so the
     // loaded state is still current.
     let staging = fresh_staging_dir(state, id).await?;
-    let result = re_encode_staged(state, &asset, &staging).await;
+    let result = re_encode_staged(
+        state,
+        &asset,
+        &staging,
+        &snapshot.config,
+        &snapshot.processor,
+    )
+    .await;
     // Startup sweeps staging too, but there is no reason to leave it behind.
     let _ = fs::remove_dir_all(&staging).await;
     let added = result?;
 
     let asset = load_asset(state, id, Some(kind)).await?;
     Ok(ReEncodeOutcome::ReEncoded(refresh_response(
-        state, &asset, added,
+        &asset,
+        added,
+        &snapshot.config.variant_widths,
     )))
 }
 
@@ -2995,6 +3021,8 @@ async fn re_encode_staged(
     state: &AppState,
     asset: &StoredAsset,
     staging: &std::path::Path,
+    config: &Config,
+    processor: &ImageProcessor,
 ) -> Result<Vec<u32>, ApiError> {
     let id = &asset.asset.id;
     let source_format = asset.asset.source_format;
@@ -3007,24 +3035,23 @@ async fn re_encode_staged(
         .renditions
         .iter()
         .map(|rendition| rendition.max_width)
-        .chain(state.config().variant_widths.iter().copied())
+        .chain(config.variant_widths.iter().copied())
         .collect();
     profiles.sort_unstable();
     profiles.dedup();
 
     let kind = asset_kind(asset);
     let (dimensions, mut generated) =
-        tokio::time::timeout(processing_timeout(state, kind), async {
+        tokio::time::timeout(processing_timeout(config, kind), async {
             let dimensions =
-                inspect_original(state, kind, &original, source_format, staging).await?;
-            let generated = state
-                .image_processor()
+                inspect_original(processor, kind, &original, source_format, staging).await?;
+            let generated = processor
                 .generate(
                     &original,
                     source_format,
                     dimensions,
                     &profiles,
-                    &state.config().rendition_formats,
+                    &config.rendition_formats,
                     staging,
                 )
                 .await?;
@@ -8862,6 +8889,7 @@ mod tests {
                 &AssetId::generate(18).unwrap().to_string(),
                 now - 60,
                 "[1]",
+                r#"["jpeg","png","webp","avif","jxl"]"#,
                 false,
                 &[item],
             )
@@ -11318,6 +11346,54 @@ mod tests {
         );
     }
 
+    /// A conversion captures one configuration snapshot when it starts, so
+    /// changing live settings cannot mix widths and formats within it.
+    #[tokio::test]
+    async fn a_conversion_uses_its_starting_configuration_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = test_config(directory.path().join("atlas"));
+        config.variant_widths = vec![320];
+        config.rendition_formats = vec![RenditionFormat::Png];
+        let state = AppState::new(config.clone()).await.unwrap();
+        let original = directory.path().join("original.png");
+        tokio::fs::write(
+            &original,
+            write_test_image(&directory.path().join("source.png"), "640x480"),
+        )
+        .await
+        .unwrap();
+        let staging = state
+            .config()
+            .data_dir
+            .join("staging")
+            .join("snapshot-test");
+        tokio::fs::create_dir_all(&staging).await.unwrap();
+
+        // Change the live configuration without swapping the conversion
+        // snapshot: the operation must use the snapshot it started with.
+        let mut live = config;
+        live.variant_widths = vec![640];
+        live.rendition_formats = vec![RenditionFormat::Webp];
+        state.config.store(std::sync::Arc::new(live));
+
+        let (_, renditions) = super::convert_original(
+            &state,
+            crate::model::Kind::Image,
+            &original,
+            SourceFormat::Png,
+            &staging,
+        )
+        .await
+        .unwrap();
+        assert!(!renditions.is_empty());
+        assert!(
+            renditions.iter().all(|rendition| rendition.max_width == 320
+                && rendition.width == 320
+                && rendition.format == RenditionFormat::Png),
+            "{renditions:?}"
+        );
+    }
+
     /// The decoded pixel limit is not the byte limit: both paths answer
     /// `413 image_too_large` with a message about decoded limits and neither
     /// pauses the async queue.
@@ -11834,7 +11910,14 @@ mod tests {
         let prune_job = AssetId::generate(18).unwrap().to_string();
         state
             .store
-            .create_prune_job(&prune_job, now - 100, "[1]", false, &[item])
+            .create_prune_job(
+                &prune_job,
+                now - 100,
+                "[1]",
+                r#"["jpeg","png","webp","avif","jxl"]"#,
+                false,
+                &[item],
+            )
             .await
             .unwrap();
         let router = app(state);
@@ -11974,7 +12057,14 @@ mod tests {
         let prune_id = AssetId::generate(18).unwrap().to_string();
         state
             .store
-            .create_prune_job(&prune_id, crate::unix_now().unwrap(), "[1]", false, &[item])
+            .create_prune_job(
+                &prune_id,
+                crate::unix_now().unwrap(),
+                "[1]",
+                r#"["jpeg","png","webp","avif","jxl"]"#,
+                false,
+                &[item],
+            )
             .await
             .unwrap();
         for (id, kind) in [(&re_render_id, "re-render"), (&prune_id, "prune")] {

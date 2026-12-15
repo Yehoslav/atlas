@@ -21,7 +21,7 @@ use serde::Serialize;
 use tokio::sync::Semaphore;
 
 use crate::{
-    AppState, Config, api,
+    AppState, Config, ConversionSnapshot, api,
     config::{SettingsFile, environment_overrides, environment_variable},
     error::ApiError,
     media::ImageProcessor,
@@ -247,8 +247,15 @@ async fn apply(state: &AppState) -> Result<(), ApiError> {
         .with_animation_support(animation_support);
 
     let concurrency = next.conversion_concurrency;
+    let processor = std::sync::Arc::new(processor);
+    state
+        .conversion
+        .store(std::sync::Arc::new(ConversionSnapshot {
+            config: next.clone(),
+            processor: processor.clone(),
+        }));
     state.config.store(std::sync::Arc::new(next));
-    state.image_processor.store(std::sync::Arc::new(processor));
+    state.image_processor.store(processor);
     state
         .conversion_slots
         .store(std::sync::Arc::new(std::sync::Arc::new(Semaphore::new(
@@ -530,6 +537,12 @@ mod tests {
             3,
             "the live conversion semaphore was replaced"
         );
+        let conversion = state.conversion_snapshot();
+        assert_eq!(
+            conversion.config.rendition_formats,
+            vec![RenditionFormat::Webp]
+        );
+        assert_eq!(conversion.config.variant_widths, vec![320]);
 
         let settings_path = SettingsFile::path(&data_dir);
         let contents = std::fs::read_to_string(&settings_path).unwrap();
