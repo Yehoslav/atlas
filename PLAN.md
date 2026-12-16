@@ -623,7 +623,7 @@ published alongside the source for npm and JSR.
 The client targets `api: 5` and Atlas `0.1.0-alpha.6` or newer within that API
 marker. The `0.1.x` client line remains documented as targeting `api: 1`; the
 `0.2.x` line moves to `api: 2` and wraps live settings and token management;
-the unreleased line moves through `api: 3` (srcset routes removed), `api: 4`
+the `0.3.x` line moves through `api: 3` (srcset routes removed), `api: 4`
 (unified async job lifecycle, summary shape, and job list/status/cancel), and
 `api: 5` (conversion failure mappings and the paused upload queue).
 The client covers every alpha.6 route: the `images`, `documents`, and
