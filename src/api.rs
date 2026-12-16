@@ -676,15 +676,18 @@ pub(super) async fn upload_document(
     post,
     path = "/api/v1/animations",
     request_body(content(("image/*")), description = "The file bytes."),
+    params(UploadQuery),
     responses((status = 201, description = "Created.", body = AssetResponse),
         (status = 200, description = "The bytes are already live here; deduplicated.", body = AssetResponse),
-        (status = 400, description = "Invalid request; `async` is not supported here.", body = ErrorResponse),
+        (status = 202, description = "With `async=true`: accepted; poll the job until the asset is completed.", body = UploadAcceptedResponse,
+            headers(("Location" = String, description = "Status route for the job."), ("Retry-After" = String, description = "Suggested poll delay in seconds."), ("Cache-Control" = String, description = "Always no-store."))),
+        (status = 400, description = "Invalid request.", body = ErrorResponse),
         (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
         (status = 413, description = "The upload exceeds the byte limit (`upload_too_large`) or decoded image limits (`image_too_large`).", body = ErrorResponse),
         (status = 415, description = "A format this instance does not accept as an animation.", body = ErrorResponse),
         (status = 422, description = "A single frame, an animation past its caps, or bytes that are not valid media.", body = ErrorResponse),
-        (status = 503, description = "At upload capacity (`upload_capacity`), conversion timed out (`processing_timeout`), or processor unavailable (`processor_unavailable`).", body = ErrorResponse,
-            headers(("Retry-After" = String, description = "Suggested retry delay in seconds."))),
+        (status = 503, description = "At upload capacity (`upload_capacity`), async queue full (`upload_queue_full`), conversion timed out (`processing_timeout`), or processor unavailable (`processor_unavailable`), which carry `Retry-After`; or async processing paused (`upload_processing_paused`), which clears only on restart and has no `Retry-After`.", body = ErrorResponse,
+            headers(("Retry-After" = String, description = "Suggested retry delay in seconds, except for `upload_processing_paused`."))),
         (status = 507, description = "The data volume is below the free-space floor.", body = ErrorResponse))
 )]
 pub(super) async fn upload_animation(
@@ -707,10 +710,10 @@ pub(crate) const MAX_PENDING_UPLOADS: usize = 200;
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub(super) struct UploadQuery {
-    /// Images only. `true` answers `202` once intake has checked the bytes,
-    /// and converts them detached from the request. While async processing is
-    /// paused, `true` answers `503 upload_processing_paused` before reading the
-    /// body.
+    /// Images and animations. `true` answers `202` once intake has checked
+    /// the bytes, and converts them detached from the request. While async
+    /// processing is paused, `true` answers `503 upload_processing_paused`
+    /// before reading the body.
     #[serde(rename = "async")]
     #[param(rename = "async")]
     asynchronous: Option<bool>,
@@ -731,24 +734,13 @@ async fn upload_into(state: AppState, kind: Kind, request: Request) -> Result<Re
         )
     })?;
     let asynchronous = query.asynchronous.unwrap_or(false);
-    match (asynchronous, kind) {
-        (false, _) | (true, Kind::Image) => {}
-        // A document is stored untouched: intake is the whole request, and
-        // there is nothing to detach.
-        (true, Kind::Document) => {
-            return Err(ApiError::bad_request(
-                "async_not_supported",
-                "async applies to images only; a document upload has no conversion to detach.",
-            ));
-        }
-        // An upload job records an image's conversion; an animation converts
-        // while its request waits, under its own time limit.
-        (true, Kind::Animation) => {
-            return Err(ApiError::bad_request(
-                "async_not_supported",
-                "async applies to images only; an animation converts while the upload waits.",
-            ));
-        }
+    // A document is stored untouched: intake is the whole request, and there
+    // is nothing to detach.
+    if asynchronous && kind == Kind::Document {
+        return Err(ApiError::bad_request(
+            "async_not_supported",
+            "async applies to images and animations only; a document upload has no conversion to detach.",
+        ));
     }
     let headers = request.headers();
     let content_type = headers
@@ -1084,6 +1076,7 @@ async fn create_asset(
             state,
             AcceptedUpload {
                 asset_id: id,
+                kind,
                 source_format,
                 bytes,
                 sha256: original_sha256,
@@ -3201,13 +3194,43 @@ pub(super) async fn re_render_images(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    re_render_kind(state, headers, body, Kind::Image).await
+}
+
+/// Re-encode selected animations, synchronously or as a detached job.
+#[utoipa::path(
+    post,
+    path = "/api/v1/animations/re-render",
+    request_body = ReRenderRequest,
+    responses((status = 200, description = "The page that was re-rendered.", body = ReRenderResponse),
+        (status = 202, description = "A detached job was started.", body = ReRenderStartResponse,
+            headers(("Location" = String, description = "Status route for the job."), ("Retry-After" = String, description = "Suggested poll delay in seconds."), ("Cache-Control" = String, description = "Always no-store."))),
+        (status = 400, description = "Invalid selection.", body = ErrorResponse),
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
+        (status = 503, description = "Too many re-render jobs are waiting.", body = ErrorResponse,
+            headers(("Retry-After" = String, description = "Suggested retry delay in seconds."))))
+)]
+pub(super) async fn re_render_animations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    re_render_kind(state, headers, body, Kind::Animation).await
+}
+
+async fn re_render_kind(
+    state: AppState,
+    headers: HeaderMap,
+    body: Bytes,
+    kind: Kind,
+) -> Result<Response, ApiError> {
     authorize(&state, &headers).await?;
     let request: ReRenderRequest = optional_json(&body)?;
     // Both modes write renditions, so the same floor as an upload applies
     // before any work is queued or started.
     ensure_free_space(&state)?;
     if request.asynchronous.unwrap_or(false) {
-        return start_re_render_job(&state, request).await;
+        return start_re_render_job(&state, request, kind).await;
     }
     if let Some(items) = request.ids {
         if request.limit.is_some() || request.after.is_some() {
@@ -3216,7 +3239,7 @@ pub(super) async fn re_render_images(
                 "ids cannot be combined with limit or after.",
             ));
         }
-        return re_render_ids(&state, items)
+        return re_render_ids(&state, items, kind)
             .await
             .map(Json)
             .map(IntoResponse::into_response);
@@ -3234,13 +3257,13 @@ pub(super) async fn re_render_images(
 
     let (ids, remaining) = state
         .store
-        .live_images_after(after.as_ref(), limit)
+        .live_assets_after(kind, after.as_ref(), limit)
         .await
         .map_err(ApiError::internal)?;
 
     if ids.is_empty() && remaining > 0 {
         return Err(ApiError::internal(
-            "re-render page selected no IDs while live images remain",
+            "re-render page selected no IDs while live assets remain",
         ));
     }
     let next = if remaining > 0 {
@@ -3253,7 +3276,7 @@ pub(super) async fn re_render_images(
         None
     };
     let (re_encoded, skipped, failures) =
-        process_re_render_items(&state, ids.into_iter().map(|id| (id, None)).collect()).await;
+        process_re_render_items(&state, ids.into_iter().map(|id| (id, None)).collect(), kind).await;
     tracing::info!(
         count = re_encoded.len(),
         failed = failures.len(),
@@ -3339,14 +3362,14 @@ pub(super) struct ReEncodedImage {
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub(super) struct ReRenderResponse {
-    /// How many images this page re-encoded.
+    /// How many assets this page re-encoded.
     count: usize,
     re_encoded: Vec<ReEncodedImage>,
     skipped: Vec<SkippedImage>,
     failures: Vec<ReRenderFailure>,
     /// Where the next page starts; `null` once the walk is done.
     next: Option<String>,
-    /// Live images after this page, not yet visited by this walk.
+    /// Live assets after this page, not yet visited by this walk.
     remaining: i64,
 }
 
@@ -3454,9 +3477,10 @@ pub(crate) fn decode_re_render_cursor(value: &str) -> Result<AssetId, ApiError> 
 async fn re_render_ids(
     state: &AppState,
     items: Vec<ReRenderItem>,
+    kind: Kind,
 ) -> Result<ReRenderResponse, ApiError> {
     let items = validate_re_render_items(items, MAX_RE_RENDER_IDS)?;
-    let (re_encoded, skipped, failures) = process_re_render_items(state, items).await;
+    let (re_encoded, skipped, failures) = process_re_render_items(state, items, kind).await;
     Ok(ReRenderResponse {
         count: re_encoded.len(),
         re_encoded,
@@ -3470,11 +3494,12 @@ async fn re_render_ids(
 async fn process_re_render_items(
     state: &AppState,
     items: Vec<(AssetId, Option<u32>)>,
+    kind: Kind,
 ) -> (Vec<ReEncodedImage>, Vec<SkippedImage>, Vec<ReRenderFailure>) {
     let concurrency = state.config().conversion_concurrency;
     let mut outcomes = futures_util::stream::iter(items)
         .map(|(id, expect_generation)| async move {
-            let result = re_encode_conditionally(state, &id, expect_generation, Kind::Image).await;
+            let result = re_encode_conditionally(state, &id, expect_generation, kind).await;
             (id, result)
         })
         .buffer_unordered(concurrency)
@@ -3548,6 +3573,7 @@ async fn process_re_render_items(
 async fn start_re_render_job(
     state: &AppState,
     request: ReRenderRequest,
+    kind: Kind,
 ) -> Result<Response, ApiError> {
     if request.limit.is_some() {
         return Err(ApiError::bad_request(
@@ -3581,9 +3607,13 @@ async fn start_re_render_job(
             .as_deref()
             .map(decode_re_render_cursor)
             .transpose()?;
-        let (ids, next) =
-            snapshot_re_render_walk(state, after.as_ref(), state.max_async_re_render_walk_items)
-                .await?;
+        let (ids, next) = snapshot_re_render_walk(
+            state,
+            after.as_ref(),
+            state.max_async_re_render_walk_items,
+            kind,
+        )
+        .await?;
         (ids.into_iter().map(|id| (id, None)).collect(), next)
     };
 
@@ -3602,14 +3632,14 @@ async fn start_re_render_job(
     let now = crate::unix_now().map_err(ApiError::internal)?;
     state
         .store
-        .create_re_render_job(&job_id, now, &items)
+        .create_re_render_job(&job_id, now, kind, &items)
         .await
         .map_err(ApiError::internal)?;
     prune_old_re_render_jobs(state, now).await;
     tracing::info!(job = %job_id, items = items.len(), "started an async re-render job");
     tokio::spawn(run_re_render_job(state.clone(), job_id.clone()));
     Ok(job_accepted(
-        format!("/api/v1/images/re-render/{job_id}"),
+        format!("/api/v1/{}/re-render/{job_id}", kind.slug()),
         ReRenderStartResponse { job_id, next },
     ))
 }
@@ -3620,11 +3650,12 @@ async fn snapshot_re_render_walk(
     state: &AppState,
     after: Option<&AssetId>,
     limit: usize,
+    kind: Kind,
 ) -> Result<(Vec<AssetId>, Option<String>), ApiError> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let (ids, remaining) = state
         .store
-        .live_images_after(after, limit)
+        .live_assets_after(kind, after, limit)
         .await
         .map_err(ApiError::internal)?;
     let next = if remaining > 0 {
@@ -3709,8 +3740,8 @@ async fn run_re_render_job(state: AppState, job_id: String) {
     }
     let items = state.store.re_render_job(&job_id).await;
     drop(items_gate);
-    let items = match items {
-        Ok(Some((_, items))) => items,
+    let (kind, items) = match items {
+        Ok(Some((job, items))) => (job.kind, items),
         Ok(None) => {
             tracing::warn!(job = %job_id, "re-render job disappeared before it ran");
             return;
@@ -3788,8 +3819,7 @@ async fn run_re_render_job(state: AppState, job_id: String) {
                         };
                     }
                 }
-                let outcome =
-                    re_encode_conditionally(&state, &id, expect_generation, Kind::Image).await;
+                let outcome = re_encode_conditionally(&state, &id, expect_generation, kind).await;
                 if restore_replaced(&state, epoch) {
                     return JobItemDone::Cancelled;
                 }
@@ -4025,6 +4055,33 @@ pub(super) async fn get_re_render_job(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> Result<Response, ApiError> {
+    get_re_render_job_kind(state, headers, job_id, Kind::Image).await
+}
+
+/// Progress and per-asset results for one animation re-render job, by id.
+#[utoipa::path(
+    get,
+    path = "/api/v1/animations/re-render/{job_id}",
+    params(("job_id" = String, Path)),
+    responses((status = 200, description = "The job and its results.", body = ReRenderJobResponse,
+            headers(("Cache-Control" = String, description = "Always no-store."))),
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
+        (status = 404, description = "No such job.", body = ErrorResponse))
+)]
+pub(super) async fn get_animation_re_render_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Result<Response, ApiError> {
+    get_re_render_job_kind(state, headers, job_id, Kind::Animation).await
+}
+
+async fn get_re_render_job_kind(
+    state: AppState,
+    headers: HeaderMap,
+    job_id: String,
+    kind: Kind,
+) -> Result<Response, ApiError> {
     authorize(&state, &headers).await?;
     // A job id is opaque; anything Atlas has not heard of is a 404, the
     // rule asset ids already get on public media paths.
@@ -4041,6 +4098,7 @@ pub(super) async fn get_re_render_job(
         .re_render_job(id.as_str())
         .await
         .map_err(ApiError::internal)?
+        .filter(|(job, _)| job.kind == kind)
         .ok_or_else(not_found)?;
 
     // The items are the source of truth: progress is counted from the
@@ -4079,6 +4137,7 @@ pub(super) async fn get_re_render_job(
 /// What intake learned about an upload that is about to convert detached.
 struct AcceptedUpload {
     asset_id: AssetId,
+    kind: Kind,
     source_format: SourceFormat,
     bytes: u64,
     sha256: String,
@@ -4154,6 +4213,7 @@ async fn accept_upload_job(
                             id: &job_id,
                             asset_id: &asset_id,
                             created_at,
+                            kind: upload.kind,
                             source_format: upload.source_format,
                             bytes: upload.bytes,
                             sha256: &upload.sha256,
@@ -4557,7 +4617,7 @@ async fn convert_and_promote(
             .map_err(ApiError::conversion_io)?;
         convert_original_with_permit(
             state,
-            Kind::Image,
+            job.kind,
             &staged_original,
             job.source_format,
             &staging_dir,
@@ -4585,7 +4645,7 @@ async fn convert_and_promote(
         // in, whatever order its conversions finish.
         created_at: job.created_at,
         original_name: job.original_name.clone(),
-        kind: Some(Kind::Image),
+        kind: Some(job.kind),
         deleted_at: None,
         purged_at: None,
         pinned: false,
@@ -6197,7 +6257,7 @@ mod tests {
     use crate::{
         AppState, Config, app, disk,
         ident::AssetId,
-        model::{AssetState, RenditionFormat, RenditionRecord, SourceFormat},
+        model::{AssetState, Kind, RenditionFormat, RenditionRecord, SourceFormat},
     };
 
     use serde_json::json;
@@ -6589,7 +6649,15 @@ mod tests {
     /// drives one: the start request is long gone, and each poll is a fresh
     /// authenticated read.
     async fn wait_for_re_render_job(router: &Router, job_id: &str) -> serde_json::Value {
-        let uri = format!("/api/v1/images/re-render/{job_id}");
+        wait_for_re_render_job_at(router, "images", job_id).await
+    }
+
+    async fn wait_for_re_render_job_at(
+        router: &Router,
+        collection: &str,
+        job_id: &str,
+    ) -> serde_json::Value {
+        let uri = format!("/api/v1/{collection}/re-render/{job_id}");
         for _ in 0..600 {
             let (status, job) = send(router, authorized("GET", &uri)).await;
             assert_eq!(status, StatusCode::OK, "{job}");
@@ -8869,6 +8937,7 @@ mod tests {
                         id: &job_id,
                         asset_id: &asset_id,
                         created_at,
+                        kind: Kind::Image,
                         source_format: SourceFormat::Png,
                         bytes: 1,
                         sha256: &job_id,
@@ -8885,6 +8954,7 @@ mod tests {
             .create_re_render_job(
                 &AssetId::generate(18).unwrap().to_string(),
                 now - 2 * 60 * 60,
+                Kind::Image,
                 &[(item.clone(), None)],
             )
             .await
@@ -8894,6 +8964,7 @@ mod tests {
             .create_prune_job(
                 &AssetId::generate(18).unwrap().to_string(),
                 now - 60,
+                Kind::Image,
                 "[1]",
                 r#"["jpeg","png","webp","avif","jxl"]"#,
                 false,
@@ -9264,6 +9335,10 @@ mod tests {
             "/api/v1/assets/by-hash",
             "/api/v1/assets/state",
             "/api/v1/animations",
+            "/api/v1/animations/prune-renditions",
+            "/api/v1/animations/prune-renditions/{job_id}",
+            "/api/v1/animations/re-render",
+            "/api/v1/animations/re-render/{job_id}",
             "/api/v1/animations/{id}/renditions",
             "/api/v1/backups",
             "/api/v1/backups/restore",
@@ -10769,7 +10844,12 @@ mod tests {
         let job_id = AssetId::generate(18).unwrap().to_string();
         let now = crate::unix_now().unwrap();
         store
-            .create_re_render_job(&job_id, now, &[(AssetId::parse(&image).unwrap(), Some(2))])
+            .create_re_render_job(
+                &job_id,
+                now,
+                Kind::Image,
+                &[(AssetId::parse(&image).unwrap(), Some(2))],
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -11097,6 +11177,7 @@ mod tests {
                     id: &job_id,
                     asset_id: &asset_id,
                     created_at: 1_700_000_000,
+                    kind: Kind::Image,
                     source_format: SourceFormat::Png,
                     bytes: 1,
                     sha256: "abc",
@@ -11657,6 +11738,7 @@ mod tests {
                     id: &job_id,
                     asset_id: &asset_id,
                     created_at: crate::unix_now().unwrap(),
+                    kind: Kind::Image,
                     source_format: SourceFormat::Png,
                     bytes: 1,
                     sha256: "paused-job",
@@ -11949,6 +12031,7 @@ mod tests {
                     id: &upload_job,
                     asset_id: &upload_asset,
                     created_at: now - 300,
+                    kind: Kind::Image,
                     source_format: SourceFormat::Png,
                     bytes: 1,
                     sha256: "abc",
@@ -11962,7 +12045,12 @@ mod tests {
         let re_render_job = AssetId::generate(18).unwrap().to_string();
         state
             .store
-            .create_re_render_job(&re_render_job, now - 200, &[(item.clone(), None)])
+            .create_re_render_job(
+                &re_render_job,
+                now - 200,
+                Kind::Image,
+                &[(item.clone(), None)],
+            )
             .await
             .unwrap();
         state
@@ -11982,6 +12070,7 @@ mod tests {
             .create_prune_job(
                 &prune_job,
                 now - 100,
+                Kind::Image,
                 "[1]",
                 r#"["jpeg","png","webp","avif","jxl"]"#,
                 false,
@@ -12119,6 +12208,7 @@ mod tests {
             .create_re_render_job(
                 &re_render_id,
                 crate::unix_now().unwrap(),
+                Kind::Image,
                 &[(item.clone(), None)],
             )
             .await
@@ -12129,6 +12219,7 @@ mod tests {
             .create_prune_job(
                 &prune_id,
                 crate::unix_now().unwrap(),
+                Kind::Image,
                 "[1]",
                 r#"["jpeg","png","webp","avif","jxl"]"#,
                 false,
@@ -12150,7 +12241,7 @@ mod tests {
         let finished_id = AssetId::generate(18).unwrap().to_string();
         state
             .store
-            .create_re_render_job(&finished_id, crate::unix_now().unwrap(), &[])
+            .create_re_render_job(&finished_id, crate::unix_now().unwrap(), Kind::Image, &[])
             .await
             .unwrap();
         state
@@ -12211,6 +12302,7 @@ mod tests {
             .create_re_render_job(
                 &AssetId::generate(18).unwrap().to_string(),
                 crate::unix_now().unwrap(),
+                Kind::Image,
                 &[],
             )
             .await
@@ -14265,7 +14357,7 @@ mod tests {
             }
         }
 
-        // An animation converts while its upload waits.
+        // An animation can convert detached like an image.
         let gif = write_animation(&path("async.gif"), "GIF", &["red", "lime"], 10, 0);
         let request = Request::builder()
             .method("POST")
@@ -14275,8 +14367,17 @@ mod tests {
             .body(Body::from(gif))
             .unwrap();
         let (status, body) = send(&router, request).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"]["code"], "async_not_supported");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let job = wait_for_upload_job(&router, body["job_id"].as_str().unwrap()).await;
+        assert_eq!(job["state"], "completed", "{job}");
+        assert_eq!(job["asset"]["id"], body["id"]);
+        assert_eq!(job["asset"]["kind"], "animation", "{job}");
+        assert!(
+            job["asset"]["animation"]["posters"]
+                .as_array()
+                .is_some_and(|posters| !posters.is_empty()),
+            "{job}"
+        );
     }
 
     /// Every animation cap is enforced, and the refusal names the cap, since
@@ -14923,5 +15024,109 @@ mod tests {
         let (status, again) = send(&router, animation_renditions_request(&id, "")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(again["added"], json!([]));
+    }
+
+    /// Animations re-encode through their own batch and walk routes, and a
+    /// walk selects animations only; the images route does not see them.
+    #[tokio::test]
+    async fn animations_re_render_in_batches_and_walks() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = test_config(directory.path().join("atlas"));
+        config.variant_widths = vec![32];
+        let router = app(AppState::new(config).await.unwrap());
+        let first = write_animation(
+            &directory.path().join("first.gif"),
+            "GIF",
+            &["red", "lime"],
+            10,
+            0,
+        );
+        let second = write_animation(
+            &directory.path().join("second.gif"),
+            "GIF",
+            &["blue", "lime"],
+            10,
+            0,
+        );
+        let (status, body) = send(&router, animation_upload("image/gif", first)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let first_id = body["id"].as_str().unwrap().to_owned();
+        let (status, body) = send(&router, animation_upload("image/gif", second)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let second_id = body["id"].as_str().unwrap().to_owned();
+        upload_image(
+            &router,
+            &write_test_image(&directory.path().join("still.png"), "64x48"),
+        )
+        .await;
+
+        let batch = json!({"ids": [
+            {"id": first_id, "expect_generation": 2},
+            {"id": second_id, "expect_generation": 1}
+        ]});
+        let (status, result) = send(
+            &router,
+            json_request("POST", "/api/v1/animations/re-render", &batch),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["count"], 1);
+        assert_eq!(
+            result["re_encoded"],
+            json!([{"id": first_id, "generation": 2}])
+        );
+        assert_eq!(
+            result["skipped"],
+            json!([{"id": second_id, "generation": 1}])
+        );
+        assert_eq!(result["failures"], json!([]));
+
+        let (status, started) = send(
+            &router,
+            json_request(
+                "POST",
+                "/api/v1/animations/re-render",
+                &json!({"async": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let job_id = started["job_id"].as_str().unwrap();
+        let job = wait_for_re_render_job_at(&router, "animations", job_id).await;
+        assert_eq!(job["state"], "completed", "{job}");
+        assert_eq!(
+            job["progress"],
+            json!({"total": 2, "processed": 2, "re_encoded": 2, "skipped": 0, "failed": 0})
+        );
+        let result_ids: Vec<_> = job["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect();
+        let mut expected = vec![first_id.clone(), second_id.clone()];
+        expected.sort();
+        assert_eq!(result_ids, expected);
+
+        let (status, error) = send(
+            &router,
+            authorized("GET", &format!("/api/v1/images/re-render/{job_id}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error["error"]["code"], "job_not_found");
+
+        let (_, first) = send(
+            &router,
+            authorized("GET", &asset_uri("animations", &first_id)),
+        )
+        .await;
+        let (_, second) = send(
+            &router,
+            authorized("GET", &asset_uri("animations", &second_id)),
+        )
+        .await;
+        assert_eq!(first["generation"], 3, "{first}");
+        assert_eq!(second["generation"], 2, "{second}");
     }
 }

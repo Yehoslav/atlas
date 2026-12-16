@@ -856,7 +856,7 @@ mod tests {
                 .any(|warning| {
                     let warning = warning.as_str().unwrap();
                     warning.contains("shallow")
-                        && warning.contains("POST /api/v1/animations/{id}/renditions")
+                        && warning.contains("POST /api/v1/animations/re-render")
                 })
         );
         let upload_id = report["upload_id"].as_str().unwrap().to_owned();
@@ -895,6 +895,7 @@ mod tests {
                     id: job_id,
                     asset_id: &asset_id,
                     created_at: now,
+                    kind: crate::model::Kind::Image,
                     source_format: crate::model::SourceFormat::Png,
                     bytes: 10,
                     sha256: "abc",

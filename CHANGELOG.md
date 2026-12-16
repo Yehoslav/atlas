@@ -28,7 +28,7 @@ before this file was added are described by their git tags.
   configured. It is a dry run unless `"dry_run": false` is sent, which starts
   a job polled at `GET /api/v1/images/prune-renditions/{job_id}`. The
   original, the current generation's configured formats and the bare URL are
-  never touched. Still images only: an animation or a document fails with
+  never touched. A document has nothing to prune and fails with
   `asset_not_found`.
 - A pruned generation answers `410 generation_pruned` and a pruned format
   `410 rendition_pruned`, with `Cache-Control: no-store`. An error body may
@@ -50,6 +50,16 @@ before this file was added are described by their git tags.
   live images remain, so collections larger than 1000 can be re-rendered as
   consecutive jobs. Each job snapshots up to 1000 images, and explicit `ids`
   batches keep the same cap.
+- Animations work through the detached and bulk paths: `POST
+  /api/v1/animations?async=true` accepts an animation upload job, `POST
+  /api/v1/animations/re-render` re-encodes animation batches and walks (with
+  matching status routes and async jobs), and `POST
+  /api/v1/animations/prune-renditions` prunes animation generations and
+  unconfigured formats (with matching status routes). Unconfigured-format
+  pruning never touches JPEG/PNG poster rows, while whole-generation pruning
+  removes them with their generation. Migration `0017` records the asset
+  collection on upload, re-render, and prune job rows; existing jobs default
+  to images.
 - Async upload failures are classified for logging and orchestration. A
   job-local corrupt or over-limit input fails only its own job, while the first
   process-wide failure (storage full, unwritable store, three consecutive

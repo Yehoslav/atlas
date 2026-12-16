@@ -317,6 +317,7 @@ pub struct ReRenderJobRow {
     pub created_at: i64,
     pub updated_at: i64,
     pub state: JobState,
+    pub kind: Kind,
     pub error_code: Option<String>,
     pub error: Option<String>,
 }
@@ -389,6 +390,8 @@ pub struct PruneJobRow {
     pub state: JobState,
     pub error_code: Option<String>,
     pub error: Option<String>,
+    /// The asset collection this job prunes.
+    pub kind: Kind,
     /// The requested generations, as a JSON array.
     pub generations: String,
     /// The configured rendition formats at job creation, as a JSON array of
@@ -434,6 +437,7 @@ pub struct UploadJobRow {
     pub created_at: i64,
     pub updated_at: i64,
     pub state: JobState,
+    pub kind: Kind,
     pub source_format: SourceFormat,
     pub bytes: u64,
     pub sha256: String,
@@ -450,6 +454,7 @@ pub struct NewUploadJob<'a> {
     pub id: &'a str,
     pub asset_id: &'a AssetId,
     pub created_at: i64,
+    pub kind: Kind,
     pub source_format: SourceFormat,
     pub bytes: u64,
     pub sha256: &'a str,
@@ -1425,20 +1430,23 @@ impl Store {
             .collect())
     }
 
-    /// Live images in id order, after `after`, for walking the whole
-    /// collection a page at a time. Also how many live images follow the
-    /// page, so a caller can tell how far along it is.
-    pub async fn live_images_after(
+    /// Live assets of one collection in id order, after `after`, for walking
+    /// the whole collection a page at a time. Also how many live assets of
+    /// that kind follow the page, so a caller can tell how far along it is.
+    pub async fn live_assets_after(
         &self,
+        kind: Kind,
         after: Option<&AssetId>,
         limit: i64,
     ) -> Result<(Vec<AssetId>, i64), StoreError> {
         let after = after.map(AssetId::as_str).unwrap_or("");
+        let kind_key = kind.key();
         let rows = sqlx::query(
             "SELECT id FROM assets
-             WHERE kind = 'image' AND deleted_at IS NULL AND id > ?
+             WHERE kind = ? AND deleted_at IS NULL AND id > ?
              ORDER BY id ASC LIMIT ?",
         )
+        .bind(kind_key)
         .bind(after)
         .bind(limit)
         .fetch_all(&**self.pool.load())
@@ -1447,18 +1455,19 @@ impl Store {
             .into_iter()
             .map(|row| {
                 let id: String = row.try_get("id").map_err(|error| {
-                    StoreError::Corrupt(format!("live image has a non-text asset id: {error}"))
+                    StoreError::Corrupt(format!("live asset has a non-text asset id: {error}"))
                 })?;
                 AssetId::parse(&id).map_err(|error| {
-                    StoreError::Corrupt(format!("live image has invalid asset id {id:?}: {error}"))
+                    StoreError::Corrupt(format!("live asset has invalid asset id {id:?}: {error}"))
                 })
             })
             .collect::<Result<_, _>>()?;
 
         let last = ids.last().map(AssetId::as_str).unwrap_or(after);
         let remaining: i64 = sqlx::query(
-            "SELECT COUNT(*) FROM assets WHERE kind = 'image' AND deleted_at IS NULL AND id > ?",
+            "SELECT COUNT(*) FROM assets WHERE kind = ? AND deleted_at IS NULL AND id > ?",
         )
+        .bind(kind_key)
         .bind(last)
         .fetch_one(&**self.pool.load())
         .await?
@@ -1474,16 +1483,18 @@ impl Store {
         &self,
         id: &str,
         created_at: i64,
+        kind: Kind,
         items: &[(AssetId, Option<u32>)],
     ) -> Result<(), StoreError> {
         let mut transaction = self.pool.load().begin().await?;
         sqlx::query(
-            "INSERT INTO re_render_jobs (id, created_at, updated_at, state)
-             VALUES (?, ?, ?, 'queued')",
+            "INSERT INTO re_render_jobs (id, created_at, updated_at, state, kind)
+             VALUES (?, ?, ?, 'queued', ?)",
         )
         .bind(id)
         .bind(created_at)
         .bind(created_at)
+        .bind(kind.key())
         .execute(&mut *transaction)
         .await?;
         for (position, (asset_id, expect_generation)) in items.iter().enumerate() {
@@ -1510,7 +1521,7 @@ impl Store {
         id: &str,
     ) -> Result<Option<(ReRenderJobRow, Vec<ReRenderJobItemRow>)>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, created_at, updated_at, state, error_code, error
+            "SELECT id, created_at, updated_at, state, kind, error_code, error
              FROM re_render_jobs WHERE id = ?",
         )
         .bind(id)
@@ -1520,12 +1531,16 @@ impl Store {
             return Ok(None);
         };
         let state = row.try_get::<String, _>("state")?;
+        let kind = row.try_get::<String, _>("kind")?;
         let job = ReRenderJobRow {
             id: row.try_get("id")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
             state: JobState::from_key(&state).ok_or_else(|| {
                 StoreError::Corrupt(format!("re-render job has unknown state {state:?}"))
+            })?,
+            kind: Kind::from_key(&kind).ok_or_else(|| {
+                StoreError::Corrupt(format!("re-render job has unknown kind {kind:?}"))
             })?,
             error_code: row.try_get("error_code")?,
             error: row.try_get("error")?,
@@ -1723,14 +1738,15 @@ impl Store {
         }
         let insert = sqlx::query(
             "INSERT INTO upload_jobs
-                 (id, asset_id, created_at, updated_at, state, source_format, bytes, sha256,
+                 (id, asset_id, created_at, updated_at, state, kind, source_format, bytes, sha256,
                   original_name)
-             VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
         )
         .bind(job.id)
         .bind(job.asset_id.as_str())
         .bind(job.created_at)
         .bind(job.created_at)
+        .bind(job.kind.key())
         .bind(job.source_format.key())
         .bind(i64::try_from(job.bytes).unwrap_or(i64::MAX))
         .bind(job.sha256)
@@ -1763,7 +1779,7 @@ impl Store {
     /// One upload job, or `None` if Atlas has never heard of the id.
     pub async fn upload_job(&self, id: &str) -> Result<Option<UploadJobRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, asset_id, created_at, updated_at, state, source_format, bytes, sha256,
+            "SELECT id, asset_id, created_at, updated_at, state, kind, source_format, bytes, sha256,
                     original_name, result_id, deduplicated, error_code, error_message
              FROM upload_jobs WHERE id = ?",
         )
@@ -1795,7 +1811,7 @@ impl Store {
     /// first, so they are promoted in the order they were accepted.
     pub async fn active_upload_jobs(&self) -> Result<Vec<UploadJobRow>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id, asset_id, created_at, updated_at, state, source_format, bytes, sha256,
+            "SELECT id, asset_id, created_at, updated_at, state, kind, source_format, bytes, sha256,
                     original_name, result_id, deduplicated, error_code, error_message
              FROM upload_jobs WHERE state IN ('queued', 'running')
              ORDER BY created_at ASC, id ASC",
@@ -2716,10 +2732,12 @@ impl Store {
 
     /// Persist a prune job and one pending item per selected asset, in one
     /// transaction, so a job is never half-created.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_prune_job(
         &self,
         id: &str,
         created_at: i64,
+        kind: Kind,
         generations: &str,
         rendition_formats: &str,
         prune_unconfigured_formats: bool,
@@ -2728,13 +2746,14 @@ impl Store {
         let mut transaction = self.pool.load().begin().await?;
         sqlx::query(
             "INSERT INTO prune_jobs
-                (id, created_at, updated_at, state, generations, rendition_formats,
+                (id, created_at, updated_at, state, kind, generations, rendition_formats,
                  prune_unconfigured_formats)
-             VALUES (?, ?, ?, 'queued', ?, ?, ?)",
+             VALUES (?, ?, ?, 'queued', ?, ?, ?, ?)",
         )
         .bind(id)
         .bind(created_at)
         .bind(created_at)
+        .bind(kind.key())
         .bind(generations)
         .bind(rendition_formats)
         .bind(prune_unconfigured_formats)
@@ -2780,7 +2799,7 @@ impl Store {
         id: &str,
     ) -> Result<Option<(PruneJobRow, Vec<PruneJobItemRow>)>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, created_at, updated_at, state, error_code, error, generations,
+            "SELECT id, created_at, updated_at, state, kind, error_code, error, generations,
                     rendition_formats, prune_unconfigured_formats
              FROM prune_jobs WHERE id = ?",
         )
@@ -2791,12 +2810,16 @@ impl Store {
             return Ok(None);
         };
         let state = row.try_get::<String, _>("state")?;
+        let kind = row.try_get::<String, _>("kind")?;
         let job = PruneJobRow {
             id: row.try_get("id")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
             state: JobState::from_key(&state).ok_or_else(|| {
                 StoreError::Corrupt(format!("prune job has unknown state {state:?}"))
+            })?,
+            kind: Kind::from_key(&kind).ok_or_else(|| {
+                StoreError::Corrupt(format!("prune job has unknown kind {kind:?}"))
             })?,
             error_code: row.try_get("error_code")?,
             error: row.try_get("error")?,
@@ -3162,6 +3185,8 @@ fn upload_job_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<UploadJobRow, St
         .map_err(|_| corrupt("an invalid asset id"))?;
     let state = row.try_get::<String, _>("state")?;
     let state = JobState::from_key(&state).ok_or_else(|| corrupt("an unknown state"))?;
+    let kind = row.try_get::<String, _>("kind")?;
+    let kind = Kind::from_key(&kind).ok_or_else(|| corrupt("an unknown kind"))?;
     let source_format = SourceFormat::from_database(&row.try_get::<String, _>("source_format")?)
         .ok_or_else(|| corrupt("an unknown source format"))?;
     let result_id = row
@@ -3173,6 +3198,7 @@ fn upload_job_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<UploadJobRow, St
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
         state,
+        kind,
         source_format,
         bytes: row.try_get::<i64, _>("bytes")?.max(0) as u64,
         sha256: row.try_get("sha256")?,
@@ -4601,10 +4627,13 @@ mod tests {
         store.mark_deleted(&trashed, 1_700_000_100).await.unwrap();
         ids.sort_by(|left, right| left.as_str().cmp(right.as_str()));
 
-        let (page, remaining) = store.live_images_after(None, 2).await.unwrap();
+        let (page, remaining) = store.live_assets_after(Kind::Image, None, 2).await.unwrap();
         assert_eq!(page, ids[..2]);
         assert_eq!(remaining, 1);
-        let (page, remaining) = store.live_images_after(Some(&ids[1]), 2).await.unwrap();
+        let (page, remaining) = store
+            .live_assets_after(Kind::Image, Some(&ids[1]), 2)
+            .await
+            .unwrap();
         assert_eq!(page, ids[2..]);
         assert_eq!(remaining, 0);
     }
@@ -4623,7 +4652,10 @@ mod tests {
             .await
             .unwrap();
 
-        let error = store.live_images_after(None, 10).await.unwrap_err();
+        let error = store
+            .live_assets_after(Kind::Image, None, 10)
+            .await
+            .unwrap_err();
         assert!(matches!(error, StoreError::Corrupt(_)));
         assert!(error.to_string().contains("bad-id"));
     }
@@ -4641,6 +4673,7 @@ mod tests {
             .create_re_render_job(
                 "jobone",
                 1_000,
+                Kind::Image,
                 &[(first.clone(), Some(2)), (second.clone(), None)],
             )
             .await
@@ -4737,7 +4770,7 @@ mod tests {
         // Pruning removes terminal jobs past the cutoff — and only those.
         // A queued job with old timestamps must survive: it has not run.
         store
-            .create_re_render_job("jobtwo", 100, &[(first, None)])
+            .create_re_render_job("jobtwo", 100, Kind::Image, &[(first, None)])
             .await
             .unwrap();
         sqlx::query("UPDATE re_render_jobs SET updated_at = 500 WHERE id = 'jobone'")
@@ -4774,6 +4807,7 @@ mod tests {
             .create_re_render_job(
                 "rerender",
                 1_000,
+                Kind::Image,
                 &[(asset.clone(), None), (asset.clone(), None)],
             )
             .await
@@ -4821,6 +4855,7 @@ mod tests {
             .create_prune_job(
                 "prune",
                 2_000,
+                Kind::Image,
                 "[1]",
                 r#"["webp"]"#,
                 false,
@@ -4869,7 +4904,15 @@ mod tests {
             .unwrap();
         let asset = AssetId::generate(DEFAULT_LENGTH).unwrap();
         store
-            .create_prune_job("legacy", 100, "[1]", r#"["png"]"#, true, &[asset])
+            .create_prune_job(
+                "legacy",
+                100,
+                Kind::Image,
+                "[1]",
+                r#"["png"]"#,
+                true,
+                &[asset],
+            )
             .await
             .unwrap();
         sqlx::query("UPDATE prune_jobs SET rendition_formats = NULL WHERE id = ?")

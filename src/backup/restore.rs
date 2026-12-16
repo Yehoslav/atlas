@@ -306,8 +306,8 @@ async fn validate(
         warnings.push(
             "This is a shallow bundle: renditions were not copied. Restored images and \
              animations have no renditions until they are regenerated. \
-             POST /api/v1/images/re-render regenerates the images; it skips animations, \
-             and each one is regenerated with POST /api/v1/animations/{id}/renditions."
+             POST /api/v1/images/re-render regenerates the images, and \
+             POST /api/v1/animations/re-render regenerates the animations."
                 .to_owned(),
         );
     }
