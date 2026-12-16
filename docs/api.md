@@ -16,16 +16,17 @@ without adding routes or changing the server's compatibility marker.
 ## Implemented prototype API
 
 Every route below that reads, changes, or renders an asset is *typed*: the
-collection is part of the path, `images` or `documents`. A mistake is a `404`
-rather than a silent no-op, and a reader can see which collection a call acts
-on. Only the two mixed-set endpoints (`state` and `trash`) are untyped, because
-they exist precisely to span collections.
+collection is part of the path, `images`, `documents` or `animations`. A
+mistake is a `404` rather than a silent no-op, and a reader can see which
+collection a call acts on. Only the two mixed-set endpoints (`state` and
+`trash`) are untyped, because they exist precisely to span collections.
 
-An asset's **kind** is what it is used for — `images` get renditions,
-`documents` do not — while its **format** is its media type: a JPEG, a PNG, a
-PDF, an MP4. The two are independent. `POST /api/v1/documents` accepts any
-allowlisted format, images and video included, so a diagram, a scan or a clip
-can be stored whole and served untouched instead of being re-encoded.
+An asset's **kind** is what it is used for — `images` and `animations` get
+renditions, `documents` do not — while its **format** is its media type: a
+JPEG, a PNG, a PDF, an MP4. The two are independent. `POST /api/v1/documents`
+accepts any allowlisted format, images and video included, so a diagram, a
+scan or a clip can be stored whole and served untouched instead of being
+re-encoded.
 
 - `GET /healthz` — local process health. Answers `{"status":"ok"}` and touches
   nothing, so Compose can restart on it without a locked database becoming a
@@ -182,13 +183,13 @@ can be stored whole and served untouched instead of being re-encoded.
   only expiring credentials. Revoking an already revoked token is a `204`
   no-op.
 - `POST /api/v1/assets/state` — authenticated batch state lookup for ids the
-  caller already has, across both collections. Not a listing.
+  caller already has, across every collection. Not a listing.
 - `POST /api/v1/assets/by-hash` — authenticated batch lookup of up to 500
   SHA-256 hashes, answering which byte strings this instance already has.
   Body `{"hashes":["…"],"kind":"image"}`; `kind` is optional and narrows the
   question to one collection. Results are per hash and per collection,
-  because dedup keys on `(sha256, kind)`: the same bytes can be present as a
-  document and absent as an image. Each match carries `id`, `kind` and
+  because dedup keys on `(sha256, kind)`: the same bytes can be present in one
+  collection and absent in another. Each match carries `id`, `kind` and
   `state`; an empty `matches` list is the `missing` answer, and a `deleted`
   or `purged` match is not something an upload would deduplicate against.
   Hashes are 64 hexadecimal characters, compared case-insensitively and
@@ -196,7 +197,7 @@ can be stored whole and served untouched instead of being re-encoded.
   500 is `400 too_many_hashes`, and an unknown `kind` is `400 invalid_kind`.
   A hash whose matching row cannot be read comes back with `error` set and no
   matches; the rest of the batch is answered normally. An unreadable `kind`
-  spoils both collections, while an unreadable `id` spoils only the collection
+  spoils every collection, while an unreadable `id` spoils only the collection
   the row names.
 - `DELETE /api/v1/{kind}/{id}` — authenticated move to the trash. Returns `204`.
 - `POST /api/v1/{kind}/{id}/restore` — authenticated restore from the trash.
@@ -222,7 +223,7 @@ can be stored whole and served untouched instead of being re-encoded.
   `GET /api/v1/{kind}/{id}` and deliberately absent from listings, so a page of
   assets cannot grow into a page of blobs.
 - `GET /api/v1/trash` — authenticated listing of trashed and purged assets from
-  both collections, paged with `limit` (default 200, max 500) and `offset`.
+  every collection, paged with `limit` (default 200, max 500) and `offset`.
 - `POST /api/v1/backups` — authenticated creation of a consistent backup
   bundle and the only route that writes one. The response is `201` with the
   backup `id`, its `bytes`, `created_at`, and the `manifest` written inside the
@@ -1167,8 +1168,8 @@ curl -X POST http://127.0.0.1:3000/api/v1/assets/by-hash \
 ]}
 ```
 
-Dedup keys on `(sha256, kind)`, so one hash can be present in both
-collections or only one; the optional `kind` field narrows the lookup. An
+Dedup keys on `(sha256, kind)`, so one hash can be present in more than
+one collection or only one; the optional `kind` field narrows the lookup. An
 empty `matches` list is the `missing` answer. Only an `active` match is what an
 upload would deduplicate against: a `deleted` or `purged` match says the bytes
 are here, but a re-upload would create a new asset. A malformed hash is a

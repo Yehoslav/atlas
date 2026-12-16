@@ -294,8 +294,9 @@ becomes a document management system.
 
 ### Kind is where the caller chose; format is what the bytes are
 
-Two collections, `images` and `documents`, in the API. They differ in what they
-offer, not in how they are stored:
+Collections such as `images` and `documents` in the API differ in what they
+offer, not in how they are stored; `animations` joins them under the rule
+below:
 
 - **Kind** is the caller's choice, expressed in the URL path. It decides which
   *operations* exist, whether renditions are generated, and whether the file is
@@ -439,10 +440,10 @@ operator configuration.
 
 ## Implemented prototype API
 
-Asset routes are typed by collection, `images` or `documents`, so a wrong
-collection is a `404` rather than a silent no-op. Only the two mixed-set
-endpoints (`state` and `trash`) are untyped, because they exist to span
-collections.
+Asset routes are typed by collection, `images`, `documents` or `animations`,
+so a wrong collection is a `404` rather than a silent no-op. Only the two
+mixed-set endpoints (`state` and `trash`) are untyped, because they exist to
+span collections.
 
 - `GET /healthz` — process health.
 - `GET /readyz` — unauthenticated readiness and the compatibility contract:
@@ -502,7 +503,7 @@ collections.
 - `POST /api/v1/assets/by-hash` — authenticated batch lookup for up to 500
   SHA-256 hashes, per collection, answering the best match and its state
   (`active`, `deleted`, `purged`) or an empty result. Dedup keys on
-  `(sha256, kind)`, so the same bytes can answer in both collections. A hash
+  `(sha256, kind)`, so the same bytes can answer in any collection. A hash
   whose row cannot be read is answered with a per-hash error, not as missing.
   This assumes the single-consumer deployment: the token can read the whole
   library, so presence is not a new disclosure. Multiple consumers will need a
@@ -520,7 +521,7 @@ collections.
   Atlas caps it, stores it and returns it verbatim; it never reads, validates,
   searches or logs the value, and listings omit it.
 - `GET /api/v1/trash` — authenticated listing of trashed and purged assets from
-  both collections, paged with `limit` (default 200, max 500) and `offset`, with
+  every collection, paged with `limit` (default 200, max 500) and `offset`, with
   a `total`.
 - `POST /api/v1/backups` — authenticated creation of a consistent tar bundle:
   a `VACUUM INTO` database snapshot first, then `assets/` and `trash/`, a

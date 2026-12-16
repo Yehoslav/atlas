@@ -244,7 +244,10 @@ Placed at `examples/family-album/`.
 - [x] **Return a continuation cursor for async re-render walks over 1000
       images.** Done in #61: each async walk job snapshots up to 1000 live
       images and returns a `next` cursor for the following job.
-- [ ] **Snapshot conversion configuration per operation/job.** Tracked in #59.
+- [x] **Snapshot conversion configuration per operation/job.** Done in #59:
+      each conversion item captures one paired configuration and processor
+      snapshot, and prune jobs persist the configured formats they were
+      created with.
 
 ## Things that got through, and why
 
