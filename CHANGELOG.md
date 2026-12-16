@@ -6,7 +6,7 @@ Notable changes to Atlas are recorded here. The format follows
 client under `clients/js/` has its own version and release history. Releases
 before this file was added are described by their git tags.
 
-## [Unreleased]
+## [0.1.0-alpha.6] - 2026-12-16
 
 ### Added
 
@@ -161,4 +161,5 @@ before this file was added are described by their git tags.
 - The JavaScript client refuses redirects, keeps media URLs on the configured
   base, and reports unparsable responses through the Atlas error type.
 
+[0.1.0-alpha.6]: https://github.com/yehoslav/atlas/releases/tag/0.1.0-alpha.6
 [0.1.0-alpha.5]: https://github.com/yehoslav/atlas/releases/tag/0.1.0-alpha.5

@@ -620,7 +620,7 @@ server-only authenticated API entrypoint, and a separate browser-safe media
 URL/`srcset` entrypoint. TypeScript declarations are generated from JSDoc and
 published alongside the source for npm and JSR.
 
-The client targets `api: 5` and Atlas `0.1.0-alpha.5` or newer within that API
+The client targets `api: 5` and Atlas `0.1.0-alpha.6` or newer within that API
 marker. The `0.1.x` client line remains documented as targeting `api: 1`; the
 `0.2.x` line moves to `api: 2` and wraps live settings and token management;
 the unreleased line moves through `api: 3` (srcset routes removed), `api: 4`
