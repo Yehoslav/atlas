@@ -27,6 +27,14 @@ export class AtlasClient {
     api: number | undefined;
     minAtlasVersion: string | undefined;
     /**
+     * Read `/healthz` without authentication. It touches no database.
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").HealthResponse>}
+     */
+    healthz({ signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").HealthResponse>;
+    /**
      * Read `/readyz` without authentication. A 503 is a valid readiness answer.
      * @param {{signal?: AbortSignal}} [options]
      * @returns {Promise<import("./types.d.ts").ReadyResponse>}
@@ -48,6 +56,14 @@ export class AtlasClient {
     formats({ signal }?: {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").FormatsResponse>;
+    /**
+     * Read the served OpenAPI 3.1 document without authentication.
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").OpenApiDocument>}
+     */
+    openapi({ signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").OpenApiDocument>;
     /**
      * List upload, re-render, and prune jobs.
      * @param {import("./types.d.ts").JobListOptions & {signal?: AbortSignal}} [options]
@@ -113,14 +129,15 @@ export class AtlasClient {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").Asset>;
     /**
-     * Upload an image with detached conversion. A deduplicated response may be
-     * an asset immediately; otherwise the caller receives a job handle.
-     * @param {"image"} kind
+     * Upload an image or animation with detached conversion. A deduplicated
+     * response may be an asset immediately; otherwise the caller receives a job
+     * handle.
+     * @param {import("./types.d.ts").ConvertibleKind} kind
      * @param {import("./types.d.ts").AtlasBody} body
      * @param {{filename?: string, contentType?: string, signal?: AbortSignal}} [options]
      * @returns {Promise<import("./types.d.ts").Asset | import("./types.d.ts").UploadAccepted>}
      */
-    uploadAsync(kind: "image", body: import("./types.d.ts").AtlasBody, options?: {
+    uploadAsync(kind: import("./types.d.ts").ConvertibleKind, body: import("./types.d.ts").AtlasBody, options?: {
         filename?: string;
         contentType?: string;
         signal?: AbortSignal;
@@ -132,10 +149,11 @@ export class AtlasClient {
     /**
      * Add missing profiles, or re-encode into a new generation.
      * @param {string} id
-     * @param {{reEncode?: boolean, signal?: AbortSignal}} [options]
+     * @param {{kind?: import("./types.d.ts").ConvertibleKind, reEncode?: boolean, signal?: AbortSignal}} [options]
      * @returns {Promise<import("./types.d.ts").RenditionRefresh>}
      */
-    renditions(id: string, { reEncode, signal }?: {
+    renditions(id: string, { kind, reEncode, signal }?: {
+        kind?: import("./types.d.ts").ConvertibleKind;
         reEncode?: boolean;
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").RenditionRefresh>;
@@ -156,8 +174,9 @@ export class AtlasClient {
     reRenderAsync(options?: import("./types.d.ts").ReRenderOptions & {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").ReRenderStarted>;
-    /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").ReRenderJob>} */
-    reRenderJob(jobId: string, { signal }?: {
+    /** @param {string} jobId @param {{kind?: import("./types.d.ts").ConvertibleKind, signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").ReRenderJob>} */
+    reRenderJob(jobId: string, { kind, signal }?: {
+        kind?: import("./types.d.ts").ConvertibleKind;
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").ReRenderJob>;
     /**
@@ -176,8 +195,9 @@ export class AtlasClient {
     pruneRenditions(options: import("./types.d.ts").PruneOptions & {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").PruneStarted>;
-    /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").PruneJob>} */
-    pruneRenditionsJob(jobId: string, { signal }?: {
+    /** @param {string} jobId @param {{kind?: import("./types.d.ts").ConvertibleKind, signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").PruneJob>} */
+    pruneRenditionsJob(jobId: string, { kind, signal }?: {
+        kind?: import("./types.d.ts").ConvertibleKind;
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").PruneJob>;
     /** @param {string[]} ids @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").StateResponse>} */
@@ -278,6 +298,64 @@ export class AtlasClient {
         signal?: AbortSignal;
     }): Promise<void>;
     /**
+     * Create a consistent tar backup bundle. A shallow bundle keeps only the
+     * database snapshot and originals, omitting renditions.
+     * @param {import("./types.d.ts").CreateBackupOptions & {signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").CreatedBackup>}
+     */
+    createBackup({ shallow, signal }?: import("./types.d.ts").CreateBackupOptions & {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").CreatedBackup>;
+    /**
+     * List stored backup bundles, newest first.
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").BackupsResponse>}
+     */
+    listBackups({ signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").BackupsResponse>;
+    /**
+     * Stream one stored backup archive. Returns the raw Response so large
+     * bundles can be piped without buffering in memory; pass `headers` for
+     * conditional or byte-range requests.
+     * @param {string} id
+     * @param {{headers?: import("./types.d.ts").AtlasHeaders, signal?: AbortSignal}} [options]
+     * @returns {Promise<Response>}
+     */
+    downloadBackup(id: string, { headers, signal }?: {
+        headers?: import("./types.d.ts").AtlasHeaders;
+        signal?: AbortSignal;
+    }): Promise<Response>;
+    /**
+     * Remove one stored backup bundle.
+     * @param {string} id
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<void>}
+     */
+    deleteBackup(id: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<void>;
+    /**
+     * Upload a backup archive for validation. Nothing live is changed; the
+     * report carries the `upload_id` to pass to `applyRestore()`.
+     * @param {import("./types.d.ts").AtlasBody} body
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").RestoreReport>}
+     */
+    uploadRestore(body: import("./types.d.ts").AtlasBody, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").RestoreReport>;
+    /**
+     * Replace the live database and media with a previously validated restore
+     * upload. The caller must have uploaded the bundle with `uploadRestore()`.
+     * @param {string} uploadId
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").AppliedRestore>}
+     */
+    applyRestore(uploadId: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").AppliedRestore>;
+    /**
      * Public original URL for one asset, using this client's media base.
      * @param {string} id
      * @returns {string}
@@ -295,11 +373,64 @@ export class AtlasClient {
         format?: import("./types.d.ts").RenditionFormat;
     }): string;
     /**
+     * Public poster URL for one animation, using this client's media base.
+     * @param {{id: string, width: number, generation?: number, format?: import("./types.d.ts").RenditionFormat}} options
+     * @returns {string}
+     */
+    posterUrl(options: {
+        id: string;
+        width: number;
+        generation?: number;
+        format?: import("./types.d.ts").RenditionFormat;
+    }): string;
+    /**
      * Build a srcset from an asset's renditions, using this client's media base.
      * @param {import("./types.d.ts").SrcsetEntry[]} entries
      * @returns {string}
      */
     buildSrcset(entries: import("./types.d.ts").SrcsetEntry[]): string;
+    /**
+     * Fetch a public original as a raw Response without sending the API token.
+     * Accepts headers for conditional and byte-range requests. Redirects are
+     * not followed; configure `mediaBaseUrl` at the final endpoint.
+     * @param {string} id
+     * @param {{headers?: import("./types.d.ts").AtlasHeaders, signal?: AbortSignal}} [options]
+     * @returns {Promise<Response>}
+     */
+    fetchOriginal(id: string, { headers, signal }?: {
+        headers?: import("./types.d.ts").AtlasHeaders;
+        signal?: AbortSignal;
+    }): Promise<Response>;
+    /**
+     * Fetch a public rendition as a raw Response without sending the API token.
+     * Accepts headers for conditional and byte-range requests. Redirects are
+     * not followed; configure `mediaBaseUrl` at the final endpoint.
+     * @param {{id: string, width: number, generation?: number, format?: import("./types.d.ts").RenditionFormat, headers?: import("./types.d.ts").AtlasHeaders, signal?: AbortSignal}} options
+     * @returns {Promise<Response>}
+     */
+    fetchMedia({ id, width, generation, format, headers, signal }: {
+        id: string;
+        width: number;
+        generation?: number;
+        format?: import("./types.d.ts").RenditionFormat;
+        headers?: import("./types.d.ts").AtlasHeaders;
+        signal?: AbortSignal;
+    }): Promise<Response>;
+    /**
+     * Fetch a public animation poster as a raw Response without sending the API
+     * token. Accepts headers for conditional and byte-range requests. Redirects
+     * are not followed; configure `mediaBaseUrl` at the final endpoint.
+     * @param {{id: string, width: number, generation?: number, format?: import("./types.d.ts").RenditionFormat, headers?: import("./types.d.ts").AtlasHeaders, signal?: AbortSignal}} options
+     * @returns {Promise<Response>}
+     */
+    fetchPoster({ id, width, generation, format, headers, signal }: {
+        id: string;
+        width: number;
+        generation?: number;
+        format?: import("./types.d.ts").RenditionFormat;
+        headers?: import("./types.d.ts").AtlasHeaders;
+        signal?: AbortSignal;
+    }): Promise<Response>;
     /**
      * Low-level escape hatch. The request path must remain relative to this
      * Atlas base URL; authenticated requests receive the configured bearer token.
@@ -347,4 +478,4 @@ export function assertCompatible(ready: {
     minAtlasVersion?: string;
 }): true;
 export const ATLAS_API: 5;
-export const MIN_ATLAS_VERSION: "0.1.0-alpha.5";
+export const MIN_ATLAS_VERSION: "0.1.0-alpha.6";

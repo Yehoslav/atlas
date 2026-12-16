@@ -70,6 +70,23 @@ test("ready is unauthenticated and returns a 503 compatibility body", async () =
   assert.equal(requestHeaders.get("authorization"), null);
 });
 
+test("healthz and openapi are unauthenticated", async () => {
+  /** @type {Headers[]} */
+  const requestHeaders = [];
+  const atlas = client((url, init) => {
+    requestHeaders.push(new Headers(init.headers));
+    if (url.pathname === "/healthz") {
+      return Response.json({ status: "ok" });
+    }
+    return Response.json({ openapi: "3.1.0", paths: {} });
+  });
+  assert.deepEqual(await atlas.healthz(), { status: "ok" });
+  const document = await atlas.openapi();
+  assert.equal(document.openapi, "3.1.0");
+  assert.equal(requestHeaders[0]?.get("authorization"), null);
+  assert.equal(requestHeaders[1]?.get("authorization"), null);
+});
+
 test("list maps camelCase filter options to Atlas query names", async () => {
   /** @type {URL | undefined} */
   let requested;
@@ -136,6 +153,151 @@ test("uploads raw bytes with encoded filename and reports async accepted respons
     "100%25%20photo%20%C3%BC.jpg",
   );
   assert.equal(request.headers.get("authorization"), "Bearer secret");
+});
+
+test("animation kind maps to the animations collection", async () => {
+  /** @type {string[]} */
+  const requests = [];
+  const atlas = client((url, init) => {
+    requests.push(`${init.method ?? "GET"} ${url.pathname}${url.search}`);
+    if (url.pathname === "/api/v1/summary") {
+      return Response.json({ animations: { count: 1, bytes: 2 } });
+    }
+    if (url.pathname === "/api/v1/formats") {
+      return Response.json({ animations: { formats: ["image/gif"] } });
+    }
+    if (url.pathname === "/api/v1/animations" && init.method === "POST") {
+      return url.searchParams.get("async") === "true"
+        ? Response.json({ id: "asset-id", job_id: "job-id" }, { status: 202 })
+        : Response.json({ ...asset, kind: "animation" }, { status: 201 });
+    }
+    if (url.pathname === "/api/v1/animations" && !init.method) {
+      return Response.json({ assets: [], total: 0, limit: 50, offset: 0 });
+    }
+    if (url.pathname === "/api/v1/animations/actions") {
+      return Response.json({ results: [] });
+    }
+    if (url.pathname === "/api/v1/animations/asset-id" && init.method === "DELETE") {
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ ...asset, kind: "animation" });
+  });
+
+  const accepted = await atlas.uploadAsync(
+    "animation",
+    new Blob(["gif"], { type: "image/gif" }),
+  );
+  assert.ok(isUploadAccepted(accepted));
+  await atlas.upload(
+    "animation",
+    new Blob(["gif"], { type: "image/gif" }),
+  );
+  await atlas.list("animation");
+  await atlas.get("animation", "asset-id");
+  const found = await atlas.find("animation", "asset-id");
+  assert.equal(found?.kind, "animation");
+  await atlas.actions("animation", "pin", ["asset-id"]);
+  await atlas.delete("animation", "asset-id");
+  await atlas.summary();
+  await atlas.formats();
+
+  assert.deepEqual(requests, [
+    "POST /api/v1/animations?async=true",
+    "POST /api/v1/animations",
+    "GET /api/v1/animations",
+    "GET /api/v1/animations/asset-id",
+    "GET /api/v1/animations/asset-id",
+    "POST /api/v1/animations/actions",
+    "DELETE /api/v1/animations/asset-id",
+    "GET /api/v1/summary",
+    "GET /api/v1/formats",
+  ]);
+});
+
+test("collection helpers reject inherited property names", async () => {
+  const atlas = client(() => Response.json({ assets: [] }));
+  for (const kind of ["constructor", "toString", "__proto__"]) {
+    await assert.rejects(
+      atlas.list(/** @type {any} */ (kind)),
+      /kind must be "image", "document" or "animation"/,
+    );
+  }
+});
+
+test("collection-specific wrappers select images or animations", async () => {
+  /** @type {{method: string, path: string, body: unknown}[]} */
+  const requests = [];
+  const atlas = client((url, init) => {
+    requests.push({
+      method: init.method ?? "GET",
+      path: url.pathname,
+      body: init.body ? JSON.parse(String(init.body)) : undefined,
+    });
+    if (url.pathname.endsWith("/renditions")) {
+      return Response.json({ id: "asset-id", animation: { posters: [] } });
+    }
+    if (url.pathname.endsWith("/re-render") || url.pathname.endsWith("/prune-renditions")) {
+      return Response.json({ job_id: "job-id", next: null }, { status: 202 });
+    }
+    return Response.json({ job_id: "job-id", state: "completed" });
+  });
+
+  await atlas.renditions("asset-id", { kind: "animation", reEncode: true });
+  await atlas.renditions("asset-id");
+  await atlas.reRender({ kind: "animation", ids: [{ id: "asset-id" }] });
+  await atlas.reRenderAsync({ kind: "animation", after: "cursor" });
+  await atlas.reRenderJob("job-id", { kind: "animation" });
+  await atlas.pruneRenditionsDryRun({
+    kind: "animation",
+    ids: ["asset-id"],
+    generations: [1],
+  });
+  await atlas.pruneRenditions({ kind: "animation", after: "cursor" });
+  await atlas.pruneRenditionsJob("job-id", { kind: "animation" });
+  await atlas.reRenderJob("job-id");
+  await atlas.pruneRenditionsJob("job-id");
+
+  assert.deepEqual(requests, [
+    {
+      method: "POST",
+      path: "/api/v1/animations/asset-id/renditions",
+      body: { re_encode: true },
+    },
+    {
+      method: "POST",
+      path: "/api/v1/images/asset-id/renditions",
+      body: {},
+    },
+    {
+      method: "POST",
+      path: "/api/v1/animations/re-render",
+      body: { ids: [{ id: "asset-id" }] },
+    },
+    {
+      method: "POST",
+      path: "/api/v1/animations/re-render",
+      body: { after: "cursor", async: true },
+    },
+    { method: "GET", path: "/api/v1/animations/re-render/job-id", body: undefined },
+    {
+      method: "POST",
+      path: "/api/v1/animations/prune-renditions",
+      body: { dry_run: true, ids: ["asset-id"], generations: [1] },
+    },
+    {
+      method: "POST",
+      path: "/api/v1/animations/prune-renditions",
+      body: { dry_run: false, after: "cursor" },
+    },
+    { method: "GET", path: "/api/v1/animations/prune-renditions/job-id", body: undefined },
+    { method: "GET", path: "/api/v1/images/re-render/job-id", body: undefined },
+    { method: "GET", path: "/api/v1/images/prune-renditions/job-id", body: undefined },
+  ]);
+
+  await assert.rejects(
+    atlas.renditions("asset-id", /** @type {any} */ ({ kind: "document" })),
+    /kind must be "image" or "animation"/,
+  );
 });
 
 test("unified job wrappers map listing, status, and cancellation routes", async () => {
@@ -356,6 +518,110 @@ test("requests refuse redirects instead of relying on fetch defaults", async () 
   assert.equal(redirect, "error");
 });
 
+test("backup wrappers map creation, listing, download, restore, and apply", async () => {
+  /** @type {{method: string, url: URL, headers: Headers, body: unknown}[]} */
+  const requests = [];
+  const manifest = {
+    format_version: 1,
+    created_at: 10,
+    schema_version: 17,
+    counts: { assets: 1, renditions: 2, superseded_renditions: 0 },
+    database_sha256: "a".repeat(64),
+    instance: {
+      id_length: 18,
+      rendition_widths: [320],
+      accepted_formats: ["image/png"],
+    },
+    shallow: false,
+  };
+  const atlas = client((url, init) => {
+    requests.push({
+      method: init.method ?? "GET",
+      url,
+      headers: new Headers(init.headers),
+      body: init.body,
+    });
+    if (url.pathname === "/api/v1/backups" && init.method === "POST") {
+      return Response.json(
+        { id: "backup-id", bytes: 3, created_at: 10, manifest },
+        { status: 201 },
+      );
+    }
+    if (url.pathname === "/api/v1/backups") {
+      return Response.json({
+        backups: [{ id: "backup-id", bytes: 3, created_at: 10 }],
+      });
+    }
+    if (url.pathname === "/api/v1/backups/backup-id/archive") {
+      return new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { "Content-Type": "application/x-tar" },
+      });
+    }
+    if (url.pathname === "/api/v1/backups/backup-id") {
+      return new Response(null, { status: 204 });
+    }
+    if (url.pathname === "/api/v1/backups/restore") {
+      return Response.json({
+        upload_id: "upload-id",
+        created_at: 10,
+        schema_version: 17,
+        counts: manifest.counts,
+        database_sha256: manifest.database_sha256,
+        manifest,
+        configuration_differences: [],
+        warnings: [],
+      });
+    }
+    return Response.json({
+      upload_id: "upload-id",
+      counts: manifest.counts,
+      warnings: [],
+    });
+  });
+
+  const created = await atlas.createBackup();
+  assert.equal(created.id, "backup-id");
+  await atlas.createBackup({ shallow: true });
+  const listed = await atlas.listBackups();
+  assert.equal(listed.backups[0]?.id, "backup-id");
+  const archive = await atlas.downloadBackup("backup-id", {
+    headers: { Range: "bytes=0-1" },
+  });
+  assert.equal(archive.headers.get("content-type"), "application/x-tar");
+  assert.equal((await archive.arrayBuffer()).byteLength, 3);
+  await atlas.deleteBackup("backup-id");
+  const report = await atlas.uploadRestore(new Uint8Array([1, 2, 3]));
+  assert.equal(report.upload_id, "upload-id");
+  const applied = await atlas.applyRestore(report.upload_id);
+  assert.equal(applied.upload_id, "upload-id");
+
+  assert.deepEqual(
+    requests.map((request) => [
+      request.method,
+      request.url.pathname,
+      request.url.search,
+    ]),
+    [
+      ["POST", "/api/v1/backups", ""],
+      ["POST", "/api/v1/backups", "?shallow=true"],
+      ["GET", "/api/v1/backups", ""],
+      ["GET", "/api/v1/backups/backup-id/archive", ""],
+      ["DELETE", "/api/v1/backups/backup-id", ""],
+      ["POST", "/api/v1/backups/restore", ""],
+      ["POST", "/api/v1/backups/restore/upload-id/apply", ""],
+    ],
+  );
+  assert.equal(
+    requests[3]?.headers.get("authorization"),
+    "Bearer secret",
+  );
+  assert.equal(requests[3]?.headers.get("range"), "bytes=0-1");
+  assert.equal(requests[5]?.headers.get("content-type"), "application/x-tar");
+  assert.equal(requests[5]?.headers.get("authorization"), "Bearer secret");
+  assert.equal(requests[6]?.headers.get("authorization"), "Bearer secret");
+});
+
 test("client media helpers use the configured, default or relative media base", () => {
   const defaults = new AtlasClient({
     baseUrl: "https://atlas.example/atlas",
@@ -373,6 +639,10 @@ test("client media helpers use the configured, default or relative media base", 
       format: "webp",
     }),
     "https://atlas.example/atlas/media/asset-id/w640?g=2&format=webp",
+  );
+  assert.equal(
+    defaults.posterUrl({ id: "asset-id", width: 640, generation: 2 }),
+    "https://atlas.example/atlas/media/asset-id/poster/w640?g=2",
   );
   assert.equal(
     defaults.buildSrcset([{ width: 500, url: "/media/asset-id/w640?g=2" }]),
@@ -394,6 +664,72 @@ test("client media helpers use the configured, default or relative media base", 
   assert.equal(
     cdn.originalUrl("asset-id"),
     "https://cdn.example/media/asset-id/original",
+  );
+});
+
+test("public media fetches stream without sending the bearer token", async () => {
+  /** @type {{url: URL, headers: Headers}[]} */
+  const requests = [];
+  const atlas = client((url, init) => {
+    const headers = new Headers(init.headers);
+    requests.push({ url, headers });
+    if (url.pathname.endsWith("/original") && url.pathname.includes("missing")) {
+      return Response.json(
+        { error: { code: "asset_not_found", message: "No such asset." } },
+        { status: 404 },
+      );
+    }
+    if (headers.get("if-none-match") === '"etag"') {
+      return new Response(null, { status: 304 });
+    }
+    return new Response(new Uint8Array([1, 2]), {
+      status: 200,
+      headers: {
+        "Content-Type": url.pathname.includes("/poster/") ? "image/png" : "image/jpeg",
+      },
+    });
+  });
+
+  const original = await atlas.fetchOriginal("asset-id", {
+    headers: { Range: "bytes=0-1" },
+  });
+  assert.equal(original.status, 200);
+  assert.equal((await original.arrayBuffer()).byteLength, 2);
+  const media = await atlas.fetchMedia({
+    id: "asset-id",
+    width: 640,
+    generation: 2,
+    format: "webp",
+    headers: { "If-None-Match": '"etag"' },
+  });
+  assert.equal(media.status, 304);
+  const poster = await atlas.fetchPoster({
+    id: "animation-id",
+    width: 320,
+    generation: 1,
+  });
+  assert.equal(poster.headers.get("content-type"), "image/png");
+
+  assert.deepEqual(
+    requests.map((request) => [
+      request.url.pathname,
+      request.url.search,
+      request.headers.get("authorization"),
+      request.headers.get("range"),
+    ]),
+    [
+      ["/media/asset-id/original", "", null, "bytes=0-1"],
+      ["/media/asset-id/w640", "?g=2&format=webp", null, null],
+      ["/media/animation-id/poster/w320", "?g=1", null, null],
+    ],
+  );
+  await assert.rejects(
+    atlas.fetchOriginal("missing"),
+    (error) => {
+      assert.ok(error instanceof AtlasError);
+      assert.equal(error.code, "asset_not_found");
+      return true;
+    },
   );
 });
 
@@ -495,18 +831,19 @@ test("token wrappers map creation options and revoke by public id", async () => 
   assert.equal(requests[2]?.headers.get("authorization"), "Bearer secret");
 });
 
-test("assertCompatible requires API 5 and an alpha.5-or-later server", () => {
-  assert.equal(assertCompatible({ api: 5, version: "0.1.0-alpha.5" }), true);
+test("assertCompatible requires API 5 and an alpha.6-or-later server", () => {
+  assert.equal(MIN_ATLAS_VERSION, "0.1.0-alpha.6");
+  assert.equal(assertCompatible({ api: 5, version: "0.1.0-alpha.6" }), true);
   assert.equal(
     assertCompatible({ api: 5, version: "0.1.0-alpha.10" }),
     true,
   );
   assert.throws(
-    () => assertCompatible({ api: 4, version: "0.1.0-alpha.5" }),
+    () => assertCompatible({ api: 4, version: "0.1.0-alpha.6" }),
     /expected api 5/,
   );
   assert.throws(
-    () => assertCompatible({ api: 5, version: "0.1.0-alpha.4" }),
+    () => assertCompatible({ api: 5, version: "0.1.0-alpha.5" }),
     /older than the minimum/,
   );
 });

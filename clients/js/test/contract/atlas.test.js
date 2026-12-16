@@ -17,6 +17,16 @@ const root = fileURLToPath(new URL("../../../../", import.meta.url));
 const token = "atlas-js-contract-secret";
 const imageFixture = path.join(root, "tests/fixtures/reference.jpg");
 const pngFixture = path.join(root, "assets/placeholder.png");
+// Two-frame 4x4 GIFs, one per upload path so deduplication cannot turn the
+// async upload into an immediate asset response.
+const animationFixture = Buffer.from(
+  "R0lGODlhBAAEAPAAAP8AAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAAAAAACwAAAAABAAEAAACBISPCQUAIfkEAAAAAAAsAAAAAAQABACAAAD/AAAAAgSEjwkFADs=",
+  "base64",
+);
+const animationFixture2 = Buffer.from(
+  "R0lGODlhBgAEAPAAAACAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAAAAAACwAAAAABgAEAAACBISPqVcAIfkEAAAAAAAsAAAAAAYABACA//8AAAAAAgSEj6lXADs=",
+  "base64",
+);
 
 /**
  * @returns {Promise<number>}
@@ -126,11 +136,12 @@ async function waitForUpload(atlas, jobId) {
 /**
  * @param {AtlasClient} atlas
  * @param {string} jobId
+ * @param {import("../../src/types.js").ConvertibleKind} [kind]
  */
-async function waitForReRender(atlas, jobId) {
+async function waitForReRender(atlas, jobId, kind = "image") {
   const deadline = Date.now() + 90_000;
   while (Date.now() < deadline) {
-    const job = await atlas.reRenderJob(jobId);
+    const job = await atlas.reRenderJob(jobId, { kind });
     if (job.state === "completed") return job;
     if (job.state === "failed") {
       throw new Error(`Re-render job failed: ${job.error}`);
@@ -143,11 +154,12 @@ async function waitForReRender(atlas, jobId) {
 /**
  * @param {AtlasClient} atlas
  * @param {string} jobId
+ * @param {import("../../src/types.js").ConvertibleKind} [kind]
  */
-async function waitForPrune(atlas, jobId) {
+async function waitForPrune(atlas, jobId, kind = "image") {
   const deadline = Date.now() + 90_000;
   while (Date.now() < deadline) {
-    const job = await atlas.pruneRenditionsJob(jobId);
+    const job = await atlas.pruneRenditionsJob(jobId, { kind });
     if (job.state === "completed") return job;
     if (job.state === "failed") throw new Error(`Prune job failed: ${job.error}`);
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -158,11 +170,17 @@ async function waitForPrune(atlas, jobId) {
 test("the JavaScript client matches the live Atlas HTTP contract", async (context) => {
   const atlas = await startAtlas(context);
 
+  const health = await atlas.healthz();
+  assert.equal(health.status, "ok");
   const ready = await atlas.ready();
   assert.equal(ready.ok, true);
   assert.equal(atlas.assertCompatible(ready), true);
-  assert.ok((await atlas.formats()).images.formats.includes("image/jpeg"));
-  assert.ok((await atlas.summary()).rendition_widths.length > 0);
+  const formats = await atlas.formats();
+  assert.ok(formats.images.formats.includes("image/jpeg"));
+  assert.ok(Array.isArray(formats.animations.formats));
+  const initialSummary = await atlas.summary();
+  assert.ok(initialSummary.rendition_widths.length > 0);
+  assert.equal(initialSummary.animations.count, 0);
 
   const jpeg = new Uint8Array(await readFile(imageFixture));
   const image = await atlas.upload(
@@ -184,6 +202,17 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
   assert.equal((await atlas.list("image", { limit: 10 })).total, 1);
 
   assert.ok(atlas.buildSrcset(image.renditions).includes(`/media/${image.id}/w`));
+  const originalResponse = await atlas.fetchOriginal(image.id);
+  assert.equal(originalResponse.status, 200);
+  assert.equal(originalResponse.headers.get("content-type"), "image/jpeg");
+  await originalResponse.arrayBuffer();
+  const renditionResponse = await atlas.fetchMedia({
+    id: image.id,
+    width: 320,
+    generation: image.generation,
+  });
+  assert.equal(renditionResponse.status, 200);
+  await renditionResponse.arrayBuffer();
   const added = await atlas.renditions(image.id);
   assert.equal(added.id, image.id);
   assert.ok(added.renditions.length > 0);
@@ -196,6 +225,110 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
   );
   const hashes = await atlas.byHash([image.original.sha256]);
   assert.equal(hashes.hashes[0]?.matches[0]?.id, image.id);
+
+  const animation = await atlas.upload(
+    "animation",
+    new Blob([animationFixture], { type: "image/gif" }),
+    { filename: "contract animation.gif" },
+  );
+  assert.equal(animation.kind, "animation");
+  assert.ok(animation.renditions.length > 0);
+  assert.ok(animation.animation);
+  assert.ok(animation.animation.posters.length > 0);
+  assert.ok(
+    atlas
+      .buildSrcset(animation.animation.posters)
+      .includes(`/media/${animation.id}/poster/w`),
+  );
+  assert.ok(
+    atlas
+      .posterUrl({
+        id: animation.id,
+        width: 320,
+        generation: animation.generation,
+      })
+      .endsWith(
+        `/media/${animation.id}/poster/w320?g=${animation.generation}`,
+      ),
+  );
+  assert.equal((await atlas.get("animation", animation.id)).kind, "animation");
+  assert.equal(
+    (await atlas.list("animation", { limit: 10 })).assets[0]?.id,
+    animation.id,
+  );
+  const posterResponse = await atlas.fetchPoster({
+    id: animation.id,
+    width: 320,
+    generation: animation.generation,
+  });
+  assert.equal(posterResponse.status, 200);
+  assert.match(posterResponse.headers.get("content-type") ?? "", /image\//);
+  await posterResponse.arrayBuffer();
+  const animationRefresh = await atlas.renditions(animation.id, {
+    kind: "animation",
+  });
+  assert.equal(animationRefresh.id, animation.id);
+  assert.ok(animationRefresh.animation);
+  const hashesForAnimation = await atlas.byHash(
+    [animation.original.sha256],
+    { kind: "animation" },
+  );
+  assert.equal(hashesForAnimation.hashes[0]?.matches[0]?.id, animation.id);
+
+  const acceptedAnimation = await atlas.uploadAsync(
+    "animation",
+    new Blob([animationFixture2], { type: "image/gif" }),
+    { filename: "async-animation.gif" },
+  );
+  assert.equal(isUploadAccepted(acceptedAnimation), true);
+  if (!isUploadAccepted(acceptedAnimation)) {
+    throw new Error("Expected an async animation upload handle.");
+  }
+  const animationUploadJob = await waitForUpload(
+    atlas,
+    acceptedAnimation.job_id,
+  );
+  assert.equal(animationUploadJob.state, "completed");
+  assert.equal(animationUploadJob.asset?.kind, "animation");
+  assert.ok(animationUploadJob.asset?.animation?.posters.length);
+
+  const animationNextGeneration = animation.generation + 1;
+  const animationRendered = await atlas.reRender({
+    kind: "animation",
+    ids: [{ id: animation.id, expectGeneration: animationNextGeneration }],
+  });
+  assert.equal(animationRendered.re_encoded[0]?.id, animation.id);
+  assert.equal(
+    animationRendered.re_encoded[0]?.generation,
+    animationNextGeneration,
+  );
+  const asyncAnimationRender = await atlas.reRenderAsync({
+    kind: "animation",
+    ids: [{ id: animation.id, expectGeneration: animationNextGeneration + 1 }],
+  });
+  assert.equal(asyncAnimationRender.next, null);
+  const animationRenderJob = await waitForReRender(
+    atlas,
+    asyncAnimationRender.job_id,
+    "animation",
+  );
+  assert.equal(animationRenderJob.progress.re_encoded, 1);
+
+  /** @type {import("../../src/types.js").PruneOptions} */
+  const animationPrune = {
+    kind: "animation",
+    ids: [animation.id],
+    generations: [animation.generation],
+  };
+  const animationDryRun = await atlas.pruneRenditionsDryRun(animationPrune);
+  assert.equal(animationDryRun.results[0]?.outcome, "would_prune");
+  const animationPruneStarted = await atlas.pruneRenditions(animationPrune);
+  const animationPruneJob = await waitForPrune(
+    atlas,
+    animationPruneStarted.job_id,
+    "animation",
+  );
+  assert.equal(animationPruneJob.results[0]?.outcome, "pruned");
 
   const renamed = await atlas.rename("image", image.id, "renamed.jpg");
   assert.equal(renamed.original.filename, "renamed.jpg");
@@ -259,15 +392,26 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
   );
   assert.equal(document.kind, "document");
   assert.equal((await atlas.actions("document", "pin", [document.id])).results[0]?.status, "pinned");
+  assert.equal((await atlas.actions("animation", "pin", [animation.id])).results[0]?.status, "pinned");
   await atlas.delete("image", image.id);
   assert.ok((await atlas.trash()).assets.some((entry) => entry.id === image.id && entry.kind === "image"));
   await atlas.restore("image", image.id);
   assert.equal((await atlas.get("image", image.id)).state, "active");
   await atlas.delete("document", document.id);
   await atlas.restore("document", document.id);
+  await atlas.delete("animation", animation.id);
+  assert.ok((await atlas.trash()).assets.some((entry) => entry.id === animation.id && entry.kind === "animation"));
+  await atlas.restore("animation", animation.id);
+  assert.equal((await atlas.get("animation", animation.id)).state, "active");
 
   const settings = await atlas.settings();
   assert.ok(Array.isArray(settings.settings.variant_widths));
+  assert.equal(typeof settings.settings.max_animation_frames, "number");
+  assert.equal(typeof settings.settings.max_animation_pixels, "number");
+  assert.equal(
+    typeof settings.settings.animation_processing_timeout_secs,
+    "number",
+  );
   assert.deepEqual((await atlas.updateSettings({})).settings, settings.settings);
   assert.ok(Array.isArray((await atlas.deleteSettings()).managed));
 
@@ -290,32 +434,39 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
     false,
   );
 
-  const openapi = await atlas.request("/api/v1/openapi.json", {
-    authenticated: false,
-  });
-  const contract = await openapi.json();
-  const paths = /** @type {Record<string, Record<string, unknown>>} */ (
-    contract.paths
-  );
+  const contract = await atlas.openapi();
+  const paths = contract.paths;
   for (const [route, method] of [
+    ["/healthz", "get"],
+    ["/api/v1/openapi.json", "get"],
     ["/readyz", "get"],
     ["/api/v1/summary", "get"],
     ["/api/v1/formats", "get"],
     ["/api/v1/images", "get"],
     ["/api/v1/documents", "get"],
+    ["/api/v1/animations", "get"],
     ["/api/v1/{kind}/{id}", "get"],
     ["/api/v1/{kind}/{id}", "delete"],
     ["/api/v1/images", "post"],
     ["/api/v1/documents", "post"],
+    ["/api/v1/animations", "post"],
     ["/api/v1/uploads/{job_id}", "get"],
     ["/api/v1/jobs", "get"],
     ["/api/v1/jobs/{job_id}", "get"],
     ["/api/v1/jobs/{job_id}/cancel", "post"],
     ["/api/v1/images/{id}/renditions", "post"],
+    ["/api/v1/animations/{id}/renditions", "post"],
     ["/api/v1/images/re-render", "post"],
     ["/api/v1/images/re-render/{job_id}", "get"],
+    ["/api/v1/animations/re-render", "post"],
+    ["/api/v1/animations/re-render/{job_id}", "get"],
     ["/api/v1/images/prune-renditions", "post"],
     ["/api/v1/images/prune-renditions/{job_id}", "get"],
+    ["/api/v1/animations/prune-renditions", "post"],
+    ["/api/v1/animations/prune-renditions/{job_id}", "get"],
+    ["/media/{id}/original", "get"],
+    ["/media/{id}/{rendition}", "get"],
+    ["/media/{id}/poster/{rendition}", "get"],
     ["/api/v1/assets/state", "post"],
     ["/api/v1/assets/by-hash", "post"],
     ["/api/v1/{kind}/actions", "post"],
@@ -324,6 +475,12 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
     ["/api/v1/{kind}/{id}/filename", "put"],
     ["/api/v1/{kind}/{id}/data", "put"],
     ["/api/v1/trash", "get"],
+    ["/api/v1/backups", "post"],
+    ["/api/v1/backups", "get"],
+    ["/api/v1/backups/{id}/archive", "get"],
+    ["/api/v1/backups/{id}", "delete"],
+    ["/api/v1/backups/restore", "post"],
+    ["/api/v1/backups/restore/{upload_id}/apply", "post"],
     ["/api/v1/settings", "get"],
     ["/api/v1/settings", "patch"],
     ["/api/v1/settings", "delete"],
@@ -333,4 +490,41 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
   ]) {
     assert.ok(paths[route]?.[method], `OpenAPI is missing ${method.toUpperCase()} ${route}`);
   }
+
+  const backup = await atlas.createBackup();
+  assert.equal(backup.manifest.format_version, 1);
+  assert.equal(backup.manifest.shallow, false);
+  assert.ok(backup.bytes > 0);
+  const shallowBackup = await atlas.createBackup({ shallow: true });
+  assert.equal(shallowBackup.manifest.shallow, true);
+  assert.equal(shallowBackup.manifest.counts.renditions, 0);
+  const listedBackups = await atlas.listBackups();
+  assert.ok(
+    listedBackups.backups.some(
+      (entry) => entry.id === backup.id && entry.bytes === backup.bytes,
+    ),
+  );
+  assert.ok(
+    listedBackups.backups.some((entry) => entry.id === shallowBackup.id),
+  );
+  await atlas.deleteBackup(shallowBackup.id);
+  const archiveResponse = await atlas.downloadBackup(backup.id);
+  assert.equal(archiveResponse.status, 200);
+  assert.match(
+    archiveResponse.headers.get("content-type") ?? "",
+    /application\/x-tar/,
+  );
+  const archiveBytes = new Uint8Array(await archiveResponse.arrayBuffer());
+  assert.equal(archiveBytes.byteLength, backup.bytes);
+  const restoreReport = await atlas.uploadRestore(archiveBytes);
+  assert.ok(restoreReport.upload_id.length > 0);
+  assert.deepEqual(restoreReport.counts, backup.manifest.counts);
+  assert.equal(
+    restoreReport.database_sha256,
+    backup.manifest.database_sha256,
+  );
+  const appliedRestore = await atlas.applyRestore(restoreReport.upload_id);
+  assert.equal(appliedRestore.upload_id, restoreReport.upload_id);
+  assert.deepEqual(appliedRestore.counts, restoreReport.counts);
+  await atlas.deleteBackup(backup.id);
 });

@@ -26,6 +26,36 @@ versioned independently of the Atlas service and its releases are tagged
   is either `null` or names why async upload processing was paused.
 - `reRenderAsync()` resolves to `{ job_id, next }`; `next` continues a
   whole-collection walk when more than 1000 images remain.
+- Support for the `animations` collection across the client: `"animation"` is
+  an `AssetKind`, generic methods (`list`, `get`, `find`, `upload`,
+  `uploadAsync`, lifecycle, actions, state and hash lookups) address
+  `/api/v1/animations`, and `renditions()`, `reRender()`, `reRenderAsync()`,
+  `reRenderJob()`, `pruneRenditionsDryRun()`, `pruneRenditions()`, and
+  `pruneRenditionsJob()` accept a `kind` option of `"image"` or `"animation"`.
+- `Asset.animation`, `RenditionRefresh.animation`, the `Animation` type,
+  `FormatsResponse.animations`, `SummaryResponse.animations`, and the
+  `max_animation_frames`, `max_animation_pixels`, and
+  `animation_processing_timeout_secs` settings fields.
+- The `animation_limit_exceeded`, `not_animated`, and `poster_not_found` error
+  codes and the `ConvertibleKind` type.
+- `posterUrl()` in the browser-safe media entrypoint and the authenticated
+  client, for `/media/{id}/poster/w{width}` URLs.
+- First-class backup and restore wrappers: `createBackup({ shallow })`,
+  `listBackups()`, `downloadBackup(id, { headers, signal })`,
+  `deleteBackup(id)`, `uploadRestore(body)`, and `applyRestore(uploadId)`.
+  `downloadBackup()` returns the raw `Response` so archives can be streamed.
+- `BackupCounts`, `InstanceFacts`, `BackupManifest`, `BackupInfo`,
+  `BackupsResponse`, `CreatedBackup`, `RestoreReport`, `AppliedRestore`, and
+  `CreateBackupOptions` types, plus the `restore_dropped_upload` error code.
+- `healthz()` for `/healthz` and `openapi()` for `/api/v1/openapi.json`, both
+  unauthenticated, with the `HealthResponse`, `OpenApiInfo`, and
+  `OpenApiDocument` types.
+- `fetchOriginal()`, `fetchMedia()`, and `fetchPoster()` for the public media
+  routes, returning raw streamed `Response` objects without the bearer token
+  and supporting conditional and byte-range headers.
+- The remaining alpha.6 known error codes: `api_not_exposed`,
+  `environment_override`, `invalid_settings`, the token lifecycle codes, and
+  `unreadable_asset`.
 
 ### Changed
 
@@ -43,6 +73,10 @@ versioned independently of the Atlas service and its releases are tagged
 
 ### Breaking
 
+- Raise `MIN_ATLAS_VERSION` to `0.1.0-alpha.6`, the first Atlas release with
+  the `animations` collection. `assertCompatible()` now rejects older servers;
+  consumers that must stay on an older Atlas release should remain on the
+  previous client line.
 - `srcset(id)` and the `Srcset` type are removed, along with `srcset` on
   `RenditionRefresh`, because Atlas no longer has the srcset route. Build the
   string with `buildSrcset(asset.renditions)`.

@@ -72,8 +72,10 @@ client's media URL helpers. Omit it to use the API base, including any path
 prefix. Pass `""` for root-relative `/media/...` URLs, or another origin/prefix
 when media is served separately. The `token` may be a string or a function
 returning a string or promise; it is resolved for each authenticated request.
-`ready()` does not require a token and returns the `/readyz` body for both `200`
-and `503`; it does not throw merely because Atlas is not ready.
+`healthz()`, `ready()`, and `openapi()` do not require a token. `ready()`
+returns the `/readyz` body for both `200` and `503`; it does not throw merely
+because Atlas is not ready. `openapi()` returns the served OpenAPI 3.1
+document.
 
 Every request accepts an `AbortSignal` through its options, for example
 `atlas.list("image", { limit: 20, signal })`. Requests are not retried
@@ -86,20 +88,30 @@ other errors are preserved.
 `AtlasErrorCode` includes known server and transport codes while remaining
 open to codes added by a compatible Atlas release.
 
-`upload()` uploads a raw body to the chosen collection. The content type is
-required unless the body is a `Blob` with a type. A filename is sent as
-`X-Original-Filename`, percent-encoded so non-ASCII and literal percent signs
-survive HTTP header handling. `uploadAsync()` uses the same raw upload endpoint
-with `?async=true`; it can return an asset immediately or an `UploadAccepted`
-job handle. `reRender()` and `reRenderAsync()` are separate methods for the
-synchronous page and detached-job forms. `reRenderAsync()` resolves to
-`{ job_id, next }`; when a walk covers more than 1000 images, pass `next` as
-`after` to start the following job.
+`upload()` uploads a raw body to the chosen collection: `"image"`,
+`"document"`, or `"animation"`. The content type is required unless the body is
+a `Blob` with a type. A filename is sent as `X-Original-Filename`,
+percent-encoded so non-ASCII and literal percent signs survive HTTP header
+handling. `uploadAsync()` uses the same raw upload endpoint with `?async=true`
+for `"image"` and `"animation"`; it can return an asset immediately or an
+`UploadAccepted` job handle. An animation asset also carries
+`animation.frame_count`, `animation.duration_ms`, and `animation.posters`; its
+`renditions` list the animated representations, and its posters are still
+images at the same widths. Use `posterUrl()` or `buildSrcset()` with
+`asset.animation.posters` for the still first frame.
 
-`pruneRenditionsDryRun({ ids, generations, pruneUnconfiguredFormats })`
-reports per image what would be removed and changes nothing.
+`renditions(id, { kind })` adds missing profiles or re-encodes into a new
+generation; `kind` is `"image"` (the default) or `"animation"`. `reRender()` and
+`reRenderAsync()` are separate methods for the synchronous page and
+detached-job forms, and accept the same `kind` option. `reRenderAsync()`
+resolves to `{ job_id, next }`; when a walk covers more than 1000 assets, pass
+`next` as `after` to start the following job. `reRenderJob(jobId, { kind })`
+polls the matching collection's status route.
+
+`pruneRenditionsDryRun({ kind, ids, generations, pruneUnconfiguredFormats })`
+reports per asset what would be removed and changes nothing.
 `pruneRenditions()` takes the same options and starts the job that deletes;
-poll it with `pruneRenditionsJob(jobId)`. A URL that names a pruned
+poll it with `pruneRenditionsJob(jobId, { kind })`. A URL that names a pruned
 generation or format answers `410` with `error.details`.
 
 `listJobs({ kind, state, limit, offset })`, `job(jobId)`, and
@@ -139,6 +151,7 @@ import {
   buildSrcset,
   mediaUrl,
   originalUrl,
+  posterUrl,
 } from "@atlas-media/client/media";
 
 const src = mediaUrl({
@@ -150,23 +163,71 @@ const src = mediaUrl({
 });
 
 const original = originalUrl({ id: "asset-id" });
+const poster = posterUrl({
+  id: "animation-id",
+  width: 640,
+  generation: 1,
+});
 const srcset = buildSrcset(asset.renditions, {
   mediaBaseUrl: "https://media.example",
 });
 ```
 
-`buildSrcset()` takes an asset's `renditions` and describes each entry with
-`width`, the actual output width Atlas produced, rather than `max_width`, the
-requested profile. Profiles that resolve to the same width share one
-candidate. The authenticated
-client also exposes `originalUrl()`, `mediaUrl()`, and `buildSrcset()` bound to
-its `mediaBaseUrl`.
+`posterUrl()` builds the `/media/{id}/poster/w{width}` URL for an animation's
+still first frame, with the same optional `generation` and `format` parameters
+as `mediaUrl()`. `buildSrcset()` takes an asset's `renditions` (or an
+animation's `animation.posters`) and describes each entry with `width`, the
+actual output width Atlas produced, rather than `max_width`, the requested
+profile. Profiles that resolve to the same width share one candidate. The
+authenticated client also exposes `originalUrl()`, `mediaUrl()`, `posterUrl()`,
+and `buildSrcset()` bound to its `mediaBaseUrl`.
+
+`fetchOriginal(id)`, `fetchMedia({ id, width, generation, format })`, and
+`fetchPoster({ id, width, generation, format })` fetch the public media routes
+as raw `Response` objects for streaming, conditional requests, or byte ranges.
+They resolve against `mediaBaseUrl` and never attach the API bearer token. A
+conditional `304` response is returned as-is; other error statuses become
+`AtlasError`. Like authenticated requests, these fetches refuse redirects, so
+configure `mediaBaseUrl` at the final CDN or origin endpoint that answers
+directly.
+
+## Backups and restores
+
+Backup wrappers cover the operator API while keeping the archive streamed:
+
+```js
+const created = await atlas.createBackup({ shallow: false });
+const { backups } = await atlas.listBackups();
+
+const archive = await atlas.downloadBackup(created.id);
+// archive is a raw Response; stream archive.body or read it in memory.
+const bytes = new Uint8Array(await archive.arrayBuffer());
+
+const report = await atlas.uploadRestore(bytes);
+const applied = await atlas.applyRestore(report.upload_id);
+await atlas.deleteBackup(created.id);
+```
+
+`createBackup({ shallow })` writes a consistent tar bundle of the database
+snapshot and media; `shallow: true` keeps originals only and leaves restored
+images and animations without renditions until their re-render routes run.
+`listBackups()` lists stored bundles newest first. `downloadBackup(id,
+{ headers, signal })` returns the raw `Response` so large bundles do not have
+to be buffered and callers can send conditional or byte-range headers.
+`deleteBackup(id)` removes a stored bundle.
+
+`uploadRestore(body)` streams an `application/x-tar` archive for validation
+and changes nothing live; the returned `RestoreReport` carries `upload_id`,
+counts, configuration differences, and warnings. `applyRestore(uploadId)` then
+replaces the live database and media with the validated upload, returning the
+applied counts and warnings. Backup and restore ids are opaque strings. The
+client sets the bearer token and tar content type for every wrapper.
 
 ## Compatibility and versioning
 
 | Client | Atlas `api` | Minimum Atlas |
 | --- | ---: | --- |
-| next (unreleased) | `5` | `0.1.0-alpha.5` |
+| next (unreleased) | `5` | `0.1.0-alpha.6` |
 | `0.2.x` | `2` | `0.1.0-alpha.5` |
 | `0.1.x` | `1` | `0.1.0-alpha.4` |
 

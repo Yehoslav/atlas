@@ -1,14 +1,19 @@
 import { assertCompatible as checkCompatibility } from "./compatibility.js";
 import { AtlasError } from "./errors.js";
-import { readJson, sendRequest } from "./http.js";
+import { readJson, sendPublicRequest, sendRequest } from "./http.js";
 import {
   buildSrcset as buildMediaSrcset,
   mediaUrl as buildMediaUrl,
   originalUrl as buildMediaOriginalUrl,
+  posterUrl as buildMediaPosterUrl,
 } from "./media.js";
 import { isBrowserMainThread } from "./runtime.js";
 
-const COLLECTIONS = Object.freeze({ image: "images", document: "documents" });
+const COLLECTIONS = Object.freeze({
+  image: "images",
+  document: "documents",
+  animation: "animations",
+});
 
 /**
  * Tell whether an async upload returned an accepted job handle rather than an
@@ -60,6 +65,19 @@ export class AtlasClient {
   }
 
   /**
+   * Read `/healthz` without authentication. It touches no database.
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").HealthResponse>}
+   */
+  async healthz({ signal } = {}) {
+    const response = await this.#send("/healthz", {
+      authenticated: false,
+      signal,
+    });
+    return readJson(response);
+  }
+
+  /**
    * Read `/readyz` without authentication. A 503 is a valid readiness answer.
    * @param {{signal?: AbortSignal}} [options]
    * @returns {Promise<import("./types.js").ReadyResponse>}
@@ -99,6 +117,19 @@ export class AtlasClient {
     return /** @type {Promise<import("./types.js").FormatsResponse>} */ (
       this.#getJson("/api/v1/formats", signal)
     );
+  }
+
+  /**
+   * Read the served OpenAPI 3.1 document without authentication.
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").OpenApiDocument>}
+   */
+  async openapi({ signal } = {}) {
+    const response = await this.#send("/api/v1/openapi.json", {
+      authenticated: false,
+      signal,
+    });
+    return readJson(response);
   }
 
   /**
@@ -216,9 +247,10 @@ export class AtlasClient {
   }
 
   /**
-   * Upload an image with detached conversion. A deduplicated response may be
-   * an asset immediately; otherwise the caller receives a job handle.
-   * @param {"image"} kind
+   * Upload an image or animation with detached conversion. A deduplicated
+   * response may be an asset immediately; otherwise the caller receives a job
+   * handle.
+   * @param {import("./types.js").ConvertibleKind} kind
    * @param {import("./types.js").AtlasBody} body
    * @param {{filename?: string, contentType?: string, signal?: AbortSignal}} [options]
    * @returns {Promise<import("./types.js").Asset | import("./types.js").UploadAccepted>}
@@ -264,12 +296,12 @@ export class AtlasClient {
   /**
    * Add missing profiles, or re-encode into a new generation.
    * @param {string} id
-   * @param {{reEncode?: boolean, signal?: AbortSignal}} [options]
+   * @param {{kind?: import("./types.js").ConvertibleKind, reEncode?: boolean, signal?: AbortSignal}} [options]
    * @returns {Promise<import("./types.js").RenditionRefresh>}
    */
-  async renditions(id, { reEncode = false, signal } = {}) {
+  async renditions(id, { kind = "image", reEncode = false, signal } = {}) {
     const response = await this.#send(
-      `/api/v1/images/${encodePathPart(id)}/renditions`,
+      `/api/v1/${convertibleCollectionFor(kind)}/${encodePathPart(id)}/renditions`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -309,6 +341,7 @@ export class AtlasClient {
    * @returns {Promise<import("./types.js").ReRenderResult | import("./types.js").ReRenderStarted>}
    */
   async #reRenderRequest(options, asynchronous) {
+    const { kind = "image" } = options;
     /** @type {Record<string, unknown>} */
     const body = {};
     if (options.ids !== undefined) {
@@ -322,19 +355,22 @@ export class AtlasClient {
     if (options.limit !== undefined) body.limit = options.limit;
     if (options.after !== undefined) body.after = options.after;
     if (asynchronous) body.async = true;
-    const response = await this.#send("/api/v1/images/re-render", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: options.signal,
-    });
+    const response = await this.#send(
+      `/api/v1/${convertibleCollectionFor(kind)}/re-render`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: options.signal,
+      },
+    );
     return readJson(response);
   }
 
-  /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").ReRenderJob>} */
-  async reRenderJob(jobId, { signal } = {}) {
+  /** @param {string} jobId @param {{kind?: import("./types.js").ConvertibleKind, signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").ReRenderJob>} */
+  async reRenderJob(jobId, { kind = "image", signal } = {}) {
     return this.#getJson(
-      `/api/v1/images/re-render/${encodePathPart(jobId)}`,
+      `/api/v1/${convertibleCollectionFor(kind)}/re-render/${encodePathPart(jobId)}`,
       signal,
     );
   }
@@ -367,6 +403,7 @@ export class AtlasClient {
    * @returns {Promise<import("./types.js").PruneDryRun | import("./types.js").PruneStarted>}
    */
   async #pruneRequest(options, dryRun) {
+    const { kind = "image" } = options;
     /** @type {Record<string, unknown>} */
     const body = { dry_run: dryRun };
     if (options.ids !== undefined) body.ids = options.ids;
@@ -376,19 +413,22 @@ export class AtlasClient {
     if (options.pruneUnconfiguredFormats !== undefined) {
       body.prune_unconfigured_formats = options.pruneUnconfiguredFormats;
     }
-    const response = await this.#send("/api/v1/images/prune-renditions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: options.signal,
-    });
+    const response = await this.#send(
+      `/api/v1/${convertibleCollectionFor(kind)}/prune-renditions`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: options.signal,
+      },
+    );
     return readJson(response);
   }
 
-  /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").PruneJob>} */
-  async pruneRenditionsJob(jobId, { signal } = {}) {
+  /** @param {string} jobId @param {{kind?: import("./types.js").ConvertibleKind, signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").PruneJob>} */
+  async pruneRenditionsJob(jobId, { kind = "image", signal } = {}) {
     return this.#getJson(
-      `/api/v1/images/prune-renditions/${encodePathPart(jobId)}`,
+      `/api/v1/${convertibleCollectionFor(kind)}/prune-renditions/${encodePathPart(jobId)}`,
       signal,
     );
   }
@@ -545,6 +585,91 @@ export class AtlasClient {
   }
 
   /**
+   * Create a consistent tar backup bundle. A shallow bundle keeps only the
+   * database snapshot and originals, omitting renditions.
+   * @param {import("./types.js").CreateBackupOptions & {signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").CreatedBackup>}
+   */
+  async createBackup({ shallow = false, signal } = {}) {
+    const query = shallow ? "?shallow=true" : "";
+    const response = await this.#send(`/api/v1/backups${query}`, {
+      method: "POST",
+      signal,
+    });
+    return readJson(response);
+  }
+
+  /**
+   * List stored backup bundles, newest first.
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").BackupsResponse>}
+   */
+  async listBackups({ signal } = {}) {
+    return this.#getJson("/api/v1/backups", signal);
+  }
+
+  /**
+   * Stream one stored backup archive. Returns the raw Response so large
+   * bundles can be piped without buffering in memory; pass `headers` for
+   * conditional or byte-range requests.
+   * @param {string} id
+   * @param {{headers?: import("./types.js").AtlasHeaders, signal?: AbortSignal}} [options]
+   * @returns {Promise<Response>}
+   */
+  async downloadBackup(id, { headers, signal } = {}) {
+    return this.#send(`/api/v1/backups/${encodePathPart(id)}/archive`, {
+      headers,
+      allowStatuses: [304],
+      signal,
+    });
+  }
+
+  /**
+   * Remove one stored backup bundle.
+   * @param {string} id
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<void>}
+   */
+  async deleteBackup(id, { signal } = {}) {
+    await this.#send(`/api/v1/backups/${encodePathPart(id)}`, {
+      method: "DELETE",
+      signal,
+    });
+  }
+
+  /**
+   * Upload a backup archive for validation. Nothing live is changed; the
+   * report carries the `upload_id` to pass to `applyRestore()`.
+   * @param {import("./types.js").AtlasBody} body
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").RestoreReport>}
+   */
+  async uploadRestore(body, { signal } = {}) {
+    const response = await this.#send("/api/v1/backups/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-tar" },
+      body,
+      signal,
+    });
+    return readJson(response);
+  }
+
+  /**
+   * Replace the live database and media with a previously validated restore
+   * upload. The caller must have uploaded the bundle with `uploadRestore()`.
+   * @param {string} uploadId
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").AppliedRestore>}
+   */
+  async applyRestore(uploadId, { signal } = {}) {
+    const response = await this.#send(
+      `/api/v1/backups/restore/${encodePathPart(uploadId)}/apply`,
+      { method: "POST", signal },
+    );
+    return readJson(response);
+  }
+
+  /**
    * Public original URL for one asset, using this client's media base.
    * @param {string} id
    * @returns {string}
@@ -563,12 +688,76 @@ export class AtlasClient {
   }
 
   /**
+   * Public poster URL for one animation, using this client's media base.
+   * @param {{id: string, width: number, generation?: number, format?: import("./types.js").RenditionFormat}} options
+   * @returns {string}
+   */
+  posterUrl(options) {
+    return buildMediaPosterUrl({ ...options, mediaBaseUrl: this.mediaBaseUrl });
+  }
+
+  /**
    * Build a srcset from an asset's renditions, using this client's media base.
    * @param {import("./types.js").SrcsetEntry[]} entries
    * @returns {string}
    */
   buildSrcset(entries) {
     return buildMediaSrcset(entries, { mediaBaseUrl: this.mediaBaseUrl });
+  }
+
+  /**
+   * Fetch a public original as a raw Response without sending the API token.
+   * Accepts headers for conditional and byte-range requests. Redirects are
+   * not followed; configure `mediaBaseUrl` at the final endpoint.
+   * @param {string} id
+   * @param {{headers?: import("./types.js").AtlasHeaders, signal?: AbortSignal}} [options]
+   * @returns {Promise<Response>}
+   */
+  async fetchOriginal(id, { headers, signal } = {}) {
+    return this.#fetchMediaUrl(
+      buildMediaOriginalUrl({ id, mediaBaseUrl: this.mediaBaseUrl }),
+      { headers, signal },
+    );
+  }
+
+  /**
+   * Fetch a public rendition as a raw Response without sending the API token.
+   * Accepts headers for conditional and byte-range requests. Redirects are
+   * not followed; configure `mediaBaseUrl` at the final endpoint.
+   * @param {{id: string, width: number, generation?: number, format?: import("./types.js").RenditionFormat, headers?: import("./types.js").AtlasHeaders, signal?: AbortSignal}} options
+   * @returns {Promise<Response>}
+   */
+  async fetchMedia({ id, width, generation, format, headers, signal }) {
+    return this.#fetchMediaUrl(
+      buildMediaUrl({
+        id,
+        width,
+        generation,
+        format,
+        mediaBaseUrl: this.mediaBaseUrl,
+      }),
+      { headers, signal },
+    );
+  }
+
+  /**
+   * Fetch a public animation poster as a raw Response without sending the API
+   * token. Accepts headers for conditional and byte-range requests. Redirects
+   * are not followed; configure `mediaBaseUrl` at the final endpoint.
+   * @param {{id: string, width: number, generation?: number, format?: import("./types.js").RenditionFormat, headers?: import("./types.js").AtlasHeaders, signal?: AbortSignal}} options
+   * @returns {Promise<Response>}
+   */
+  async fetchPoster({ id, width, generation, format, headers, signal }) {
+    return this.#fetchMediaUrl(
+      buildMediaPosterUrl({
+        id,
+        width,
+        generation,
+        format,
+        mediaBaseUrl: this.mediaBaseUrl,
+      }),
+      { headers, signal },
+    );
   }
 
   /**
@@ -588,6 +777,18 @@ export class AtlasClient {
    */
   #send(path, options) {
     return sendRequest(this.baseUrl, this.token, this.fetch, path, options);
+  }
+
+  /**
+   * @param {string} url
+   * @param {{headers?: import("./types.js").AtlasHeaders, signal?: AbortSignal}} options
+   * @returns {Promise<Response>}
+   */
+  #fetchMediaUrl(url, { headers, signal }) {
+    return sendPublicRequest(new URL(url, this.baseUrl.origin), this.fetch, {
+      headers,
+      signal,
+    });
   }
 
   /** @param {string} path @param {AbortSignal | undefined} signal */
@@ -641,8 +842,18 @@ export class AtlasClient {
  * @param {import("./types.js").AssetKind} kind
  */
 function collectionFor(kind) {
-  if (!(kind in COLLECTIONS)) {
-    throw new TypeError('kind must be "image" or "document".');
+  if (!Object.hasOwn(COLLECTIONS, kind)) {
+    throw new TypeError('kind must be "image", "document" or "animation".');
+  }
+  return COLLECTIONS[kind];
+}
+
+/**
+ * @param {import("./types.js").ConvertibleKind} kind
+ */
+function convertibleCollectionFor(kind) {
+  if (kind !== "image" && kind !== "animation") {
+    throw new TypeError('kind must be "image" or "animation".');
   }
   return COLLECTIONS[kind];
 }

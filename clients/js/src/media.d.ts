@@ -28,6 +28,20 @@ export function mediaUrl({ id, width, generation, format, mediaBaseUrl, }: {
     mediaBaseUrl?: string | URL;
 }): string;
 /**
+ * Build a public poster URL for an animation. The poster is the still first
+ * frame, a separate object from the animation's animated renditions.
+ *
+ * @param {{id: string, width: number, generation?: number, format?: import("./types.d.ts").RenditionFormat, mediaBaseUrl?: string | URL}} options
+ * @returns {string}
+ */
+export function posterUrl({ id, width, generation, format, mediaBaseUrl, }: {
+    id: string;
+    width: number;
+    generation?: number;
+    format?: import("./types.d.ts").RenditionFormat;
+    mediaBaseUrl?: string | URL;
+}): string;
+/**
  * Build `srcset` from an asset's renditions. The descriptor is the actual
  * output width, not the requested profile width, and profiles that resolve to
  * the same width share one candidate.

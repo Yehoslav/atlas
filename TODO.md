@@ -202,8 +202,10 @@ Placed at `examples/family-album/`.
       /api/v1/animations/re-render` re-encodes explicit animation batches and
       walks live animations, with matching status routes and async jobs. Done
       in #58.
-- [ ] **The JavaScript client.** `clients/js/` has no animations methods yet,
-      and its compatibility marker is unchanged. Tracked in #62.
+- [x] **The JavaScript client.** Support the `animations` collection across
+      generic and collection-specific methods, expose animation metadata and
+      posters, settings, and `posterUrl()`, and raise the minimum Atlas version
+      to `0.1.0-alpha.6`. Done in #62.
 
 ### Rendition generations
 
@@ -288,3 +290,9 @@ Worth keeping because each shipped green and each was found by hand:
       `js-v<version>` tag with GitHub OIDC, which records provenance without a
       stored token, and publish the server image from a SemVer tag. npm
       registry publication is not available yet.
+- [x] **Wrap backups and restores.** Add first-class backup creation, listing,
+      streamed archive download, deletion, restore validation, and apply
+      wrappers with response types and contract coverage.
+- [x] **Finish the alpha.6 surface.** Wrap `healthz()` and `openapi()`, add
+      unauthenticated streaming media fetch helpers, and complete the known
+      alpha.6 error-code union.

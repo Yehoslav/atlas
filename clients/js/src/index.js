@@ -5,6 +5,7 @@ export { AtlasError } from "./errors.js";
 export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.js";
 
 /**
+ * @typedef {import("./types.js").Animation} Animation
  * @typedef {import("./types.js").Asset} Asset
  * @typedef {import("./types.js").AssetKind} AssetKind
  * @typedef {import("./types.js").AssetStateName} AssetStateName
@@ -15,14 +16,25 @@ export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.
  * @typedef {import("./types.js").ActionsResponse} ActionsResponse
  * @typedef {import("./types.js").ActionResult} ActionResult
  * @typedef {import("./types.js").AssetState} AssetState
+ * @typedef {import("./types.js").AppliedRestore} AppliedRestore
+ * @typedef {import("./types.js").BackupCounts} BackupCounts
+ * @typedef {import("./types.js").BackupInfo} BackupInfo
+ * @typedef {import("./types.js").BackupManifest} BackupManifest
+ * @typedef {import("./types.js").BackupsResponse} BackupsResponse
+ * @typedef {import("./types.js").CreateBackupOptions} CreateBackupOptions
+ * @typedef {import("./types.js").CreatedBackup} CreatedBackup
+ * @typedef {import("./types.js").InstanceFacts} InstanceFacts
+ * @typedef {import("./types.js").RestoreReport} RestoreReport
  * @typedef {import("./types.js").ByHashResponse} ByHashResponse
  * @typedef {import("./types.js").BulkAction} BulkAction
  * @typedef {import("./types.js").CreateTokenOptions} CreateTokenOptions
+ * @typedef {import("./types.js").ConvertibleKind} ConvertibleKind
  * @typedef {import("./types.js").CreatedToken} CreatedToken
  * @typedef {import("./types.js").ErrorDetail} ErrorDetail
  * @typedef {import("./types.js").ErrorEnvelope} ErrorEnvelope
  * @typedef {import("./types.js").FormatsResponse} FormatsResponse
  * @typedef {import("./types.js").HashEntry} HashEntry
+ * @typedef {import("./types.js").HealthResponse} HealthResponse
  * @typedef {import("./types.js").HashMatch} HashMatch
  * @typedef {import("./types.js").ListOptions} ListOptions
  * @typedef {import("./types.js").ListResponse} ListResponse
@@ -36,6 +48,8 @@ export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.
  * @typedef {import("./types.js").InvalidRequestErrorCode} InvalidRequestErrorCode
  * @typedef {import("./types.js").KnownAtlasErrorCode} KnownAtlasErrorCode
  * @typedef {import("./types.js").MediaApiErrorCode} MediaApiErrorCode
+ * @typedef {import("./types.js").OpenApiDocument} OpenApiDocument
+ * @typedef {import("./types.js").OpenApiInfo} OpenApiInfo
  * @typedef {import("./types.js").Original} Original
  * @typedef {import("./types.js").PruneDryRun} PruneDryRun
  * @typedef {import("./types.js").PruneJob} PruneJob
