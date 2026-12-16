@@ -1261,20 +1261,43 @@ mod tests {
         std::fs::read(path).unwrap()
     }
 
-    fn gif(directory: &std::path::Path) -> Vec<u8> {
+    fn gif(directory: &std::path::Path) -> Option<Vec<u8>> {
         let path = directory.join("animation.gif");
-        let output = Command::new("magick")
+        let output = match Command::new("magick")
             .args(["-size", "320x200", "-delay", "10", "xc:red", "xc:blue"])
             .args(["-loop", "0"])
             .arg(format!("GIF:{}", path.display()))
             .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "could not generate an animation: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        std::fs::read(path).unwrap()
+        {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("skipping animation prune fixture: could not run magick: {error}");
+                return None;
+            }
+        };
+        if !output.status.success() {
+            eprintln!(
+                "skipping animation prune fixture: magick exited {}\nstderr: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return None;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!(
+                    "skipping animation prune fixture: magick reported success but {path} was not written: {error}",
+                    path = path.display()
+                );
+                return None;
+            }
+        };
+        if crate::media::detect_multiframe(crate::model::SourceFormat::Gif, &bytes).is_none() {
+            eprintln!("skipping animation prune fixture: ImageMagick produced a single-frame file");
+            return None;
+        }
+        Some(bytes)
     }
 
     async fn upload_gif(router: &Router, bytes: Vec<u8>) -> String {
@@ -1887,7 +1910,10 @@ mod tests {
         let data_dir = directory.path().join("atlas");
         let config = with_formats(&data_dir, &[RenditionFormat::Webp, RenditionFormat::Avif]);
         let router = app(AppState::new(config).await.unwrap());
-        let id = upload_gif(&router, gif(directory.path())).await;
+        let Some(gif) = gif(directory.path()) else {
+            return;
+        };
+        let id = upload_gif(&router, gif).await;
         let (status, headers, _) = fetch(&router, &format!("/media/{id}/poster/w320")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers["content-type"], "image/jpeg");

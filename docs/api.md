@@ -333,9 +333,12 @@ can be stored whole and served untouched instead of being re-encoded.
   To walk the whole live collection, send `{"limit":10,"after":"…"}`;
   both fields are optional and `limit` is capped at 100. `next` is an opaque,
   versioned cursor token to pass back as `after`, and is `null` when the walk is
-  done. The cursor advances past failures, so collect them as you go. Trashed
-  images fail as individual items; restore one before retrying it. Use explicit
-  IDs with expected generations when a lost response must be safely retried
+  done. Cursors are collection-specific: pass an images `next` only to the
+  images route and an animations `next` only to the animations route; using
+  one on the other collection is unsupported and may select nothing. The
+  cursor advances past failures, so collect them as you go. Trashed images
+  fail as individual items; restore one before retrying it. Use explicit IDs
+  with expected generations when a lost response must be safely retried
   without re-encoding completed assets.
 
   With `"async": true` the same selection runs as a job instead of holding the
@@ -367,9 +370,9 @@ can be stored whole and served untouched instead of being re-encoded.
   animations or a page of every live animation. It takes the same request
   body, batch and walk semantics, response shape, cursor format, and detached
   `async: true` job mode as `POST /api/v1/images/re-render`, applied to the
-  animations collection. Each image in the batch captures its own conversion
-  snapshot and uses the animation limits and timeout; an image ID named here
-  fails as `asset_not_found` without touching the image.
+  animations collection. Each animation in the batch captures its own
+  conversion snapshot and uses the animation limits and timeout; an image ID
+  named here fails as `asset_not_found` without touching the image.
 - `GET /api/v1/animations/re-render/{job_id}` — authenticated status of one
   animation re-render job. A job for another collection is `404
   job_not_found`.
@@ -655,10 +658,11 @@ curl -X POST -H "Authorization: Bearer $ATLAS_API_TOKEN" \
 - At least one of the two is required, or the answer is `400 invalid_target`.
 - Select images with `ids` (at most 100 in a dry run, 1000 when applying), or
   walk every live image with `after` and `limit` (1 to 100, default 100),
-  passing `next` back as `after` until it is `null`. The animation route
-  applies the same rules to the animations collection; an asset from another
-  collection named in `ids` fails that item with `asset_not_found`, and its
-  walk passes over other collections.
+  passing `next` back as `after` until it is `null`. Cursors are
+  collection-specific: keep each `next` on the route that issued it. The
+  animation route applies the same rules to the animations collection; an
+  asset from another collection named in `ids` fails that item with
+  `asset_not_found`, and its walk passes over other collections.
 
 `dry_run` defaults to `true`. A dry run changes nothing and answers `200` with
 one result per asset: its `outcome` (`would_prune`, `unchanged`, `skipped` or
@@ -934,14 +938,18 @@ curl -X POST \
   published once, under the same id. Finished jobs are pruned after
   `ATLAS_TRASH_RETENTION_DAYS`, after which the job id answers `404
   job_not_found`.
-- **The queue is bounded.** At most 200 accepted uploads may wait to convert.
-  Past that an async upload is `503 upload_queue_full`, checked before the body
-  is read; a synchronous upload is not affected. Conversions run under the same
-  `ATLAS_CONVERSION_CONCURRENCY` and time limits as everything else, and the
-  backlog does not queue ahead of them: a synchronous upload or a re-render
-  waits behind at most one async conversion per permit, not the whole queue.
-  The free-space floor is checked again right before a job writes its
-  renditions; below it the job fails with `insufficient_storage`.
+- **The queue is bounded.** At most 200 accepted uploads, images and
+  animations together, may wait to convert. Past that an async upload is `503
+  upload_queue_full`, checked before the body is read; a synchronous upload is
+  not affected. Conversions run under the same `ATLAS_CONVERSION_CONCURRENCY`
+  permits and time limits as everything else, and the backlog does not queue
+  ahead of them: a synchronous upload or a re-render waits behind at most one
+  async conversion per permit, not the whole queue. Animation conversions
+  take those same permits, so a heavy animation can hold one for up to its
+  animation processing timeout and delay other conversions behind it; there is
+  no separate animation queue or budget. The free-space floor is checked again
+  right before a job writes its renditions; below it the job fails with
+  `insufficient_storage`.
 - **Documents cannot be detached.** A document is stored untouched, so there
   is nothing to detach: `POST /api/v1/documents?async=true` is `400
   async_not_supported`. `POST /api/v1/animations?async=true` takes the same
@@ -1090,7 +1098,9 @@ Current marker: **5**.
   of `413 upload_too_large`, and conversion timeouts answer
   `503 processing_timeout` with `Retry-After` instead of `422 invalid_media`.
   Async upload processing can pause with `503 upload_processing_paused` until
-  restart, and `summary.jobs.upload_paused` reports the reason.
+  restart, and `summary.jobs.upload_paused` reports the reason. Animation
+  uploads accept `?async=true` with `202` instead of `400
+  async_not_supported`, and animation bulk re-render and prune routes exist.
 - `4` — async job states are unified as `queued`, `running`, `completed`,
   `failed`, and `cancelled` (upload jobs no longer use `converting`/`ready`);
   job-level errors are `{code, message}` objects across all job families;

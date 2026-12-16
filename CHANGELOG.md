@@ -73,6 +73,10 @@ before this file was added are described by their git tags.
 
 ### Changed
 
+- `POST /api/v1/animations?async=true` now accepts the upload as a detached
+  job, answering `202` with the reserved `id` and a `job_id`; it previously
+  answered `400 async_not_supported`. Animation bulk re-render and prune
+  routes are additive collection routes.
 - A conversion item captures one paired configuration and processor snapshot
   when it starts, so a live settings change cannot mix widths, formats,
   timeouts, or limits within it. Each re-render image and each upload waiting
@@ -97,9 +101,10 @@ before this file was added are described by their git tags.
   `completed`); `summary.upload_jobs` is replaced by `summary.jobs`;
   upload-slot contention reports `upload_capacity` instead of
   `processor_unavailable`; decoded image dimension/pixel limits answer `413
-  image_too_large` instead of `413 upload_too_large`; and conversion timeouts
+  image_too_large` instead of `413 upload_too_large`; conversion timeouts
   answer `503 processing_timeout` with `Retry-After` instead of `422
-  invalid_media`.
+  invalid_media`; and animation uploads accept `?async=true` with `202`
+  instead of `400 async_not_supported`.
 - **Breaking:** `GET /api/v1/images/{id}/srcset` is removed, along with the
   `srcset` field of the `POST /api/v1/images/{id}/renditions` answer. It
   returned only relative URLs, so it could not serve a site on another

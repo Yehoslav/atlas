@@ -88,7 +88,10 @@ backup was written.
 
 Changing `conversion_concurrency` replaces the semaphore. Conversions already
 in flight finish under the old limit, so total concurrency can briefly exceed
-the new value.
+the new value. Images and animations share these conversion permits, and
+async uploads of either collection share the 200-pending-upload queue; a
+heavy animation conversion can occupy one permit for up to its animation
+processing timeout, delaying other conversions behind it.
 
 Changing `variant_widths` or `rendition_formats` does not rewrite existing
 assets or alter a conversion that has already begun generating renditions:
@@ -170,7 +173,7 @@ Environment variables override the file, which is useful for per-host values:
 | `ATLAS_MAX_ANIMATION_FRAMES` | 300 | Most frames an animation may hold; `0` is refused |
 | `ATLAS_MAX_ANIMATION_PIXELS` | 24,000,000 | Decoded pixels across all of an animation's frames; `0` is refused |
 | `ATLAS_ANIMATION_PROCESSING_TIMEOUT_SECS` | 120 | Total processing limit per animation |
-| `ATLAS_CONVERSION_CONCURRENCY` | `1` | Concurrent image conversions (1–8) |
+| `ATLAS_CONVERSION_CONCURRENCY` | `1` | Concurrent image and animation conversions (1–8) |
 | `ATLAS_TRASH_RETENTION_DAYS` | 30 | Days a trashed asset and a finished async job (upload, re-render or prune) are kept before deletion |
 
 An animation is also held to `ATLAS_MAX_IMAGE_PIXELS` and

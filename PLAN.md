@@ -136,9 +136,12 @@ media files and media metadata only.
   needs for its URLs. A generation still does not record which encoder produced
   it, so Atlas cannot automatically decide which assets need a new encoder; an
   encoder stamp remains a separate possible improvement in `TODO.md`. Walk
-  cursors are opaque, versioned tokens. Conversion concurrency is configurable
-  per instance (default one, bounded at eight), with per-asset serialization
-  to keep staging and generation promotion safe.
+  cursors are opaque, versioned tokens scoped to the collection route that
+  issued them. Conversion concurrency is configurable per instance (default
+  one, bounded at eight), with per-asset serialization to keep staging and
+  generation promotion safe. Images and animations share those conversion
+  permits, so a heavy animation can hold a permit for up to its processing
+  timeout.
 
   A job answers `202` with its id once the selection is validated and written
   to SQLite, then runs detached from the connection that asked for it: a
@@ -658,12 +661,14 @@ available, so Node.js consumers use JSR's npm compatibility.
   read/write support for JPEG, PNG, WebP, AVIF, and JXL, and that LCMS is built
   in, then proves which animated formats round-trip (see the `animations`
   collection above).
-- Bound uploads to two concurrent requests, image conversions to the configured
-  concurrency (default one, maximum eight), each ImageMagick invocation to 45
-  seconds, and all processing for one image to 120 seconds. Asynchronous
-  re-render, prune and async upload jobs run under exactly those bounds —
-  there is no separate pool and no persistent job queue beyond the accepted
-  work's own SQLite rows. At most 200 jobs per family may be active.
+- Bound uploads to two concurrent requests, image and animation conversions
+  to the configured concurrency (default one, maximum eight), each ImageMagick
+  invocation to 45 seconds, and all processing for one image to 120 seconds.
+  Asynchronous re-render, prune and async upload jobs (images and animations
+  alike) run under exactly those bounds — there is no separate pool and no
+  persistent job queue beyond the accepted work's own SQLite rows. At most
+  200 jobs per family may be active, and async image and animation uploads
+  share the same 200-pending-upload queue.
 - Originals and generated renditions are staged together, then atomically
   promoted before metadata is committed. Startup removes incomplete staging
   data and unindexed asset directories after a crash.
