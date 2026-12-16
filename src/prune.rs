@@ -26,7 +26,7 @@ use crate::{
     error::{ApiError, ErrorResponse},
     ident::AssetId,
     model::{AssetState, Kind, RenditionFormat},
-    store::{JobKind, JobState, PruneInventory, PruneKey, PruneRow},
+    store::{JobKind, JobState, NewPruneJob, PruneInventory, PruneKey, PruneRow},
 };
 
 /// How many explicit images a dry run may report on in one request.
@@ -342,15 +342,15 @@ async fn prune_kind(
         serialize_rendition_formats(&target.rendition_formats).map_err(ApiError::internal)?;
     state
         .store
-        .create_prune_job(
-            &job_id,
-            now,
+        .create_prune_job(&NewPruneJob {
+            id: &job_id,
+            created_at: now,
             kind,
-            &generations,
-            &rendition_formats,
-            target.prune_unconfigured_formats,
-            &ids,
-        )
+            generations: &generations,
+            rendition_formats: &rendition_formats,
+            prune_unconfigured_formats: target.prune_unconfigured_formats,
+            items: &ids,
+        })
         .await
         .map_err(ApiError::internal)?;
     delete_old_prune_jobs(&state, now).await;
@@ -1162,7 +1162,7 @@ mod tests {
         AppState, Config, app,
         ident::AssetId,
         model::{AssetState, Kind, RenditionFormat},
-        store::{PruneInventory, PruneKey, PruneRow},
+        store::{NewPruneJob, PruneInventory, PruneKey, PruneRow},
     };
 
     const PRUNE: &str = "/api/v1/images/prune-renditions";
@@ -2005,15 +2005,15 @@ mod tests {
         let job_id = AssetId::generate(18).unwrap().to_string();
         state
             .store
-            .create_prune_job(
-                &job_id,
-                crate::unix_now().unwrap(),
-                Kind::Image,
-                "[]",
-                r#"["png","webp"]"#,
-                true,
-                &[AssetId::parse(&id).unwrap()],
-            )
+            .create_prune_job(&NewPruneJob {
+                id: &job_id,
+                created_at: crate::unix_now().unwrap(),
+                kind: Kind::Image,
+                generations: "[]",
+                rendition_formats: r#"["png","webp"]"#,
+                prune_unconfigured_formats: true,
+                items: &[AssetId::parse(&id).unwrap()],
+            })
             .await
             .unwrap();
         super::run_prune_job(state.clone(), job_id.clone()).await;
@@ -2044,15 +2044,15 @@ mod tests {
         let job_id = AssetId::generate(18).unwrap().to_string();
         state
             .store
-            .create_prune_job(
-                &job_id,
-                1,
-                Kind::Image,
-                "[]",
-                r#"["png","webp"]"#,
-                true,
-                &[AssetId::generate(18).unwrap()],
-            )
+            .create_prune_job(&NewPruneJob {
+                id: &job_id,
+                created_at: 1,
+                kind: Kind::Image,
+                generations: "[]",
+                rendition_formats: r#"["png","webp"]"#,
+                prune_unconfigured_formats: true,
+                items: &[AssetId::generate(18).unwrap()],
+            })
             .await
             .unwrap();
 
@@ -2388,15 +2388,15 @@ mod tests {
         let job_id = AssetId::generate(18).unwrap().to_string();
         state
             .store
-            .create_prune_job(
-                &job_id,
-                1,
-                Kind::Image,
-                "[1]",
-                r#"["png","webp"]"#,
-                false,
-                &[AssetId::parse(&id).unwrap()],
-            )
+            .create_prune_job(&NewPruneJob {
+                id: &job_id,
+                created_at: 1,
+                kind: Kind::Image,
+                generations: "[1]",
+                rendition_formats: r#"["png","webp"]"#,
+                prune_unconfigured_formats: false,
+                items: &[AssetId::parse(&id).unwrap()],
+            })
             .await
             .unwrap();
         drop(router);

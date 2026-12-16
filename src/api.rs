@@ -8961,15 +8961,15 @@ mod tests {
             .unwrap();
         state
             .store
-            .create_prune_job(
-                &AssetId::generate(18).unwrap().to_string(),
-                now - 60,
-                Kind::Image,
-                "[1]",
-                r#"["jpeg","png","webp","avif","jxl"]"#,
-                false,
-                &[item],
-            )
+            .create_prune_job(&crate::store::NewPruneJob {
+                id: &AssetId::generate(18).unwrap().to_string(),
+                created_at: now - 60,
+                kind: Kind::Image,
+                generations: "[1]",
+                rendition_formats: r#"["jpeg","png","webp","avif","jxl"]"#,
+                prune_unconfigured_formats: false,
+                items: &[item],
+            })
             .await
             .unwrap();
         let router = app(state);
@@ -12067,15 +12067,15 @@ mod tests {
         let prune_job = AssetId::generate(18).unwrap().to_string();
         state
             .store
-            .create_prune_job(
-                &prune_job,
-                now - 100,
-                Kind::Image,
-                "[1]",
-                r#"["jpeg","png","webp","avif","jxl"]"#,
-                false,
-                &[item],
-            )
+            .create_prune_job(&crate::store::NewPruneJob {
+                id: &prune_job,
+                created_at: now - 100,
+                kind: Kind::Image,
+                generations: "[1]",
+                rendition_formats: r#"["jpeg","png","webp","avif","jxl"]"#,
+                prune_unconfigured_formats: false,
+                items: &[item],
+            })
             .await
             .unwrap();
         let router = app(state);
@@ -12216,15 +12216,15 @@ mod tests {
         let prune_id = AssetId::generate(18).unwrap().to_string();
         state
             .store
-            .create_prune_job(
-                &prune_id,
-                crate::unix_now().unwrap(),
-                Kind::Image,
-                "[1]",
-                r#"["jpeg","png","webp","avif","jxl"]"#,
-                false,
-                &[item],
-            )
+            .create_prune_job(&crate::store::NewPruneJob {
+                id: &prune_id,
+                created_at: crate::unix_now().unwrap(),
+                kind: Kind::Image,
+                generations: "[1]",
+                rendition_formats: r#"["jpeg","png","webp","avif","jxl"]"#,
+                prune_unconfigured_formats: false,
+                items: &[item],
+            })
             .await
             .unwrap();
         for (id, kind) in [(&re_render_id, "re-render"), (&prune_id, "prune")] {

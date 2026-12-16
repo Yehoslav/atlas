@@ -461,6 +461,17 @@ pub struct NewUploadJob<'a> {
     pub original_name: Option<&'a str>,
 }
 
+/// The fields a prune request hands to a new prune job.
+pub struct NewPruneJob<'a> {
+    pub id: &'a str,
+    pub created_at: i64,
+    pub kind: Kind,
+    pub generations: &'a str,
+    pub rendition_formats: &'a str,
+    pub prune_unconfigured_formats: bool,
+    pub items: &'a [AssetId],
+}
+
 /// Why an upload job was or was not written.
 #[derive(Debug, Eq, PartialEq)]
 pub enum CreateUploadJob {
@@ -2732,17 +2743,7 @@ impl Store {
 
     /// Persist a prune job and one pending item per selected asset, in one
     /// transaction, so a job is never half-created.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_prune_job(
-        &self,
-        id: &str,
-        created_at: i64,
-        kind: Kind,
-        generations: &str,
-        rendition_formats: &str,
-        prune_unconfigured_formats: bool,
-        items: &[AssetId],
-    ) -> Result<(), StoreError> {
+    pub async fn create_prune_job(&self, job: &NewPruneJob<'_>) -> Result<(), StoreError> {
         let mut transaction = self.pool.load().begin().await?;
         sqlx::query(
             "INSERT INTO prune_jobs
@@ -2750,21 +2751,21 @@ impl Store {
                  prune_unconfigured_formats)
              VALUES (?, ?, ?, 'queued', ?, ?, ?, ?)",
         )
-        .bind(id)
-        .bind(created_at)
-        .bind(created_at)
-        .bind(kind.key())
-        .bind(generations)
-        .bind(rendition_formats)
-        .bind(prune_unconfigured_formats)
+        .bind(job.id)
+        .bind(job.created_at)
+        .bind(job.created_at)
+        .bind(job.kind.key())
+        .bind(job.generations)
+        .bind(job.rendition_formats)
+        .bind(job.prune_unconfigured_formats)
         .execute(&mut *transaction)
         .await?;
-        for (position, asset_id) in items.iter().enumerate() {
+        for (position, asset_id) in job.items.iter().enumerate() {
             sqlx::query(
                 "INSERT INTO prune_job_items (job_id, position, id, outcome)
                  VALUES (?, ?, ?, 'pending')",
             )
-            .bind(id)
+            .bind(job.id)
             .bind(i64::try_from(position).unwrap_or(i64::MAX))
             .bind(asset_id.as_str())
             .execute(&mut *transaction)
@@ -3475,8 +3476,8 @@ mod tests {
     use sqlx::{Acquire, Row};
 
     use super::{
-        InsertApiToken, InsertOutcome, JobState, PublishAsset, ReRenderJobOutcome, RevokeApiToken,
-        Store, StoreError,
+        InsertApiToken, InsertOutcome, JobState, NewPruneJob, PublishAsset, ReRenderJobOutcome,
+        RevokeApiToken, Store, StoreError,
     };
     use crate::{
         MIGRATION_FILES,
@@ -4852,15 +4853,15 @@ mod tests {
         assert_eq!(items[1].outcome, ReRenderJobOutcome::Pending);
 
         store
-            .create_prune_job(
-                "prune",
-                2_000,
-                Kind::Image,
-                "[1]",
-                r#"["webp"]"#,
-                false,
-                &[asset.clone(), asset],
-            )
+            .create_prune_job(&NewPruneJob {
+                id: "prune",
+                created_at: 2_000,
+                kind: Kind::Image,
+                generations: "[1]",
+                rendition_formats: r#"["webp"]"#,
+                prune_unconfigured_formats: false,
+                items: &[asset.clone(), asset],
+            })
             .await
             .unwrap();
         store.cancel_prune_job("prune", 2_010).await.unwrap();
@@ -4904,15 +4905,15 @@ mod tests {
             .unwrap();
         let asset = AssetId::generate(DEFAULT_LENGTH).unwrap();
         store
-            .create_prune_job(
-                "legacy",
-                100,
-                Kind::Image,
-                "[1]",
-                r#"["png"]"#,
-                true,
-                &[asset],
-            )
+            .create_prune_job(&NewPruneJob {
+                id: "legacy",
+                created_at: 100,
+                kind: Kind::Image,
+                generations: "[1]",
+                rendition_formats: r#"["png"]"#,
+                prune_unconfigured_formats: true,
+                items: &[asset],
+            })
             .await
             .unwrap();
         sqlx::query("UPDATE prune_jobs SET rendition_formats = NULL WHERE id = ?")
