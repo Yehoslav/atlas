@@ -435,9 +435,7 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
   );
 
   const contract = await atlas.openapi();
-  const paths = /** @type {Record<string, Record<string, unknown>>} */ (
-    contract.paths
-  );
+  const paths = contract.paths;
   for (const [route, method] of [
     ["/healthz", "get"],
     ["/api/v1/openapi.json", "get"],

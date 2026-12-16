@@ -150,6 +150,7 @@ void isUploadAccepted(asset);
 void animation.posters;
 void kind;
 void health.status;
+void openapi.info.title;
 void openapi.paths;
 void settingsCode;
 void accessCode;

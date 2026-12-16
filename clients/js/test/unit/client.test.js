@@ -214,6 +214,16 @@ test("animation kind maps to the animations collection", async () => {
   ]);
 });
 
+test("collection helpers reject inherited property names", async () => {
+  const atlas = client(() => Response.json({ assets: [] }));
+  for (const kind of ["constructor", "toString", "__proto__"]) {
+    await assert.rejects(
+      atlas.list(/** @type {any} */ (kind)),
+      /kind must be "image", "document" or "animation"/,
+    );
+  }
+});
+
 test("collection-specific wrappers select images or animations", async () => {
   /** @type {{method: string, path: string, body: unknown}[]} */
   const requests = [];

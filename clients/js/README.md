@@ -187,7 +187,9 @@ and `buildSrcset()` bound to its `mediaBaseUrl`.
 as raw `Response` objects for streaming, conditional requests, or byte ranges.
 They resolve against `mediaBaseUrl` and never attach the API bearer token. A
 conditional `304` response is returned as-is; other error statuses become
-`AtlasError`.
+`AtlasError`. Like authenticated requests, these fetches refuse redirects, so
+configure `mediaBaseUrl` at the final CDN or origin endpoint that answers
+directly.
 
 ## Backups and restores
 

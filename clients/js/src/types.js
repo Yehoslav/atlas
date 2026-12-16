@@ -23,7 +23,12 @@
  * @typedef {Object} HealthResponse
  * @property {"ok"} status
  *
- * @typedef {Record<string, unknown>} OpenApiDocument
+ * @typedef {Object} OpenApiInfo
+ * @property {string} title
+ * @property {string} [version]
+ * @property {string} [description]
+ *
+ * @typedef {Record<string, unknown> & {openapi: string, info: OpenApiInfo, paths: Record<string, Record<string, Record<string, unknown>>>, components?: Record<string, unknown>, tags?: Record<string, unknown>[], servers?: Record<string, unknown>[]}} OpenApiDocument
  *
  * @typedef {Object} ReadyResponse
  * @property {boolean} ok

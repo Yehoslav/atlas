@@ -60,7 +60,8 @@ export async function sendRequest(
 
 /**
  * Run one unauthenticated public GET (such as a media read). The bearer token
- * is never attached, and a 304 conditional response is returned as-is.
+ * is never attached, redirects are refused, and a 304 conditional response is
+ * returned as-is.
  *
  * @param {URL | string} url
  * @param {typeof fetch} fetchImpl

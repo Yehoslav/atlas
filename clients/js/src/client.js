@@ -707,7 +707,8 @@ export class AtlasClient {
 
   /**
    * Fetch a public original as a raw Response without sending the API token.
-   * Accepts headers for conditional and byte-range requests.
+   * Accepts headers for conditional and byte-range requests. Redirects are
+   * not followed; configure `mediaBaseUrl` at the final endpoint.
    * @param {string} id
    * @param {{headers?: import("./types.js").AtlasHeaders, signal?: AbortSignal}} [options]
    * @returns {Promise<Response>}
@@ -721,7 +722,8 @@ export class AtlasClient {
 
   /**
    * Fetch a public rendition as a raw Response without sending the API token.
-   * Accepts headers for conditional and byte-range requests.
+   * Accepts headers for conditional and byte-range requests. Redirects are
+   * not followed; configure `mediaBaseUrl` at the final endpoint.
    * @param {{id: string, width: number, generation?: number, format?: import("./types.js").RenditionFormat, headers?: import("./types.js").AtlasHeaders, signal?: AbortSignal}} options
    * @returns {Promise<Response>}
    */
@@ -740,7 +742,8 @@ export class AtlasClient {
 
   /**
    * Fetch a public animation poster as a raw Response without sending the API
-   * token. Accepts headers for conditional and byte-range requests.
+   * token. Accepts headers for conditional and byte-range requests. Redirects
+   * are not followed; configure `mediaBaseUrl` at the final endpoint.
    * @param {{id: string, width: number, generation?: number, format?: import("./types.js").RenditionFormat, headers?: import("./types.js").AtlasHeaders, signal?: AbortSignal}} options
    * @returns {Promise<Response>}
    */
@@ -839,7 +842,7 @@ export class AtlasClient {
  * @param {import("./types.js").AssetKind} kind
  */
 function collectionFor(kind) {
-  if (!(kind in COLLECTIONS)) {
+  if (!Object.hasOwn(COLLECTIONS, kind)) {
     throw new TypeError('kind must be "image", "document" or "animation".');
   }
   return COLLECTIONS[kind];

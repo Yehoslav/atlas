@@ -49,6 +49,7 @@ export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.
  * @typedef {import("./types.js").KnownAtlasErrorCode} KnownAtlasErrorCode
  * @typedef {import("./types.js").MediaApiErrorCode} MediaApiErrorCode
  * @typedef {import("./types.js").OpenApiDocument} OpenApiDocument
+ * @typedef {import("./types.js").OpenApiInfo} OpenApiInfo
  * @typedef {import("./types.js").Original} Original
  * @typedef {import("./types.js").PruneDryRun} PruneDryRun
  * @typedef {import("./types.js").PruneJob} PruneJob

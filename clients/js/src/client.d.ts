@@ -389,7 +389,8 @@ export class AtlasClient {
     buildSrcset(entries: import("./types.d.ts").SrcsetEntry[]): string;
     /**
      * Fetch a public original as a raw Response without sending the API token.
-     * Accepts headers for conditional and byte-range requests.
+     * Accepts headers for conditional and byte-range requests. Redirects are
+     * not followed; configure `mediaBaseUrl` at the final endpoint.
      * @param {string} id
      * @param {{headers?: import("./types.d.ts").AtlasHeaders, signal?: AbortSignal}} [options]
      * @returns {Promise<Response>}
@@ -400,7 +401,8 @@ export class AtlasClient {
     }): Promise<Response>;
     /**
      * Fetch a public rendition as a raw Response without sending the API token.
-     * Accepts headers for conditional and byte-range requests.
+     * Accepts headers for conditional and byte-range requests. Redirects are
+     * not followed; configure `mediaBaseUrl` at the final endpoint.
      * @param {{id: string, width: number, generation?: number, format?: import("./types.d.ts").RenditionFormat, headers?: import("./types.d.ts").AtlasHeaders, signal?: AbortSignal}} options
      * @returns {Promise<Response>}
      */
@@ -414,7 +416,8 @@ export class AtlasClient {
     }): Promise<Response>;
     /**
      * Fetch a public animation poster as a raw Response without sending the API
-     * token. Accepts headers for conditional and byte-range requests.
+     * token. Accepts headers for conditional and byte-range requests. Redirects
+     * are not followed; configure `mediaBaseUrl` at the final endpoint.
      * @param {{id: string, width: number, generation?: number, format?: import("./types.d.ts").RenditionFormat, headers?: import("./types.d.ts").AtlasHeaders, signal?: AbortSignal}} options
      * @returns {Promise<Response>}
      */

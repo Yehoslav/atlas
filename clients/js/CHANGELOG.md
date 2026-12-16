@@ -48,7 +48,8 @@ versioned independently of the Atlas service and its releases are tagged
   `BackupsResponse`, `CreatedBackup`, `RestoreReport`, `AppliedRestore`, and
   `CreateBackupOptions` types, plus the `restore_dropped_upload` error code.
 - `healthz()` for `/healthz` and `openapi()` for `/api/v1/openapi.json`, both
-  unauthenticated, with the `HealthResponse` and `OpenApiDocument` types.
+  unauthenticated, with the `HealthResponse`, `OpenApiInfo`, and
+  `OpenApiDocument` types.
 - `fetchOriginal()`, `fetchMedia()`, and `fetchPoster()` for the public media
   routes, returning raw streamed `Response` objects without the bearer token
   and supporting conditional and byte-range headers.
@@ -59,8 +60,6 @@ versioned independently of the Atlas service and its releases are tagged
 ### Changed
 
 - Target Atlas API compatibility marker `5` (`ATLAS_API = 5`).
-- Raise `MIN_ATLAS_VERSION` to `0.1.0-alpha.6`, the first Atlas release with
-  the `animations` collection.
 - Async job states are now `queued`, `running`, `completed`, `failed`, or
   `cancelled` across upload, re-render, and prune jobs; job-level errors are
   structured `ErrorDetail` objects. `summary()` reports every job family
@@ -74,6 +73,10 @@ versioned independently of the Atlas service and its releases are tagged
 
 ### Breaking
 
+- Raise `MIN_ATLAS_VERSION` to `0.1.0-alpha.6`, the first Atlas release with
+  the `animations` collection. `assertCompatible()` now rejects older servers;
+  consumers that must stay on an older Atlas release should remain on the
+  previous client line.
 - `srcset(id)` and the `Srcset` type are removed, along with `srcset` on
   `RenditionRefresh`, because Atlas no longer has the srcset route. Build the
   string with `buildSrcset(asset.renditions)`.

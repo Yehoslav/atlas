@@ -21,7 +21,19 @@ export type ErrorEnvelope = {
 export type HealthResponse = {
     status: "ok";
 };
-export type OpenApiDocument = Record<string, unknown>;
+export type OpenApiInfo = {
+    title: string;
+    version?: string | undefined;
+    description?: string | undefined;
+};
+export type OpenApiDocument = Record<string, unknown> & {
+    openapi: string;
+    info: OpenApiInfo;
+    paths: Record<string, Record<string, Record<string, unknown>>>;
+    components?: Record<string, unknown>;
+    tags?: Record<string, unknown>[];
+    servers?: Record<string, unknown>[];
+};
 export type ReadyResponse = {
     ok: boolean;
     version: string;
