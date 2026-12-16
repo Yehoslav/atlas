@@ -47,6 +47,14 @@ versioned independently of the Atlas service and its releases are tagged
 - `BackupCounts`, `InstanceFacts`, `BackupManifest`, `BackupInfo`,
   `BackupsResponse`, `CreatedBackup`, `RestoreReport`, `AppliedRestore`, and
   `CreateBackupOptions` types, plus the `restore_dropped_upload` error code.
+- `healthz()` for `/healthz` and `openapi()` for `/api/v1/openapi.json`, both
+  unauthenticated, with the `HealthResponse` and `OpenApiDocument` types.
+- `fetchOriginal()`, `fetchMedia()`, and `fetchPoster()` for the public media
+  routes, returning raw streamed `Response` objects without the bearer token
+  and supporting conditional and byte-range headers.
+- The remaining alpha.6 known error codes: `api_not_exposed`,
+  `environment_override`, `invalid_settings`, the token lifecycle codes, and
+  `unreadable_asset`.
 
 ### Changed
 

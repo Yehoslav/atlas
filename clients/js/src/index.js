@@ -34,6 +34,7 @@ export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.
  * @typedef {import("./types.js").ErrorEnvelope} ErrorEnvelope
  * @typedef {import("./types.js").FormatsResponse} FormatsResponse
  * @typedef {import("./types.js").HashEntry} HashEntry
+ * @typedef {import("./types.js").HealthResponse} HealthResponse
  * @typedef {import("./types.js").HashMatch} HashMatch
  * @typedef {import("./types.js").ListOptions} ListOptions
  * @typedef {import("./types.js").ListResponse} ListResponse
@@ -47,6 +48,7 @@ export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.
  * @typedef {import("./types.js").InvalidRequestErrorCode} InvalidRequestErrorCode
  * @typedef {import("./types.js").KnownAtlasErrorCode} KnownAtlasErrorCode
  * @typedef {import("./types.js").MediaApiErrorCode} MediaApiErrorCode
+ * @typedef {import("./types.js").OpenApiDocument} OpenApiDocument
  * @typedef {import("./types.js").Original} Original
  * @typedef {import("./types.js").PruneDryRun} PruneDryRun
  * @typedef {import("./types.js").PruneJob} PruneJob

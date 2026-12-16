@@ -1,6 +1,6 @@
 import { assertCompatible as checkCompatibility } from "./compatibility.js";
 import { AtlasError } from "./errors.js";
-import { readJson, sendRequest } from "./http.js";
+import { readJson, sendPublicRequest, sendRequest } from "./http.js";
 import {
   buildSrcset as buildMediaSrcset,
   mediaUrl as buildMediaUrl,
@@ -65,6 +65,19 @@ export class AtlasClient {
   }
 
   /**
+   * Read `/healthz` without authentication. It touches no database.
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").HealthResponse>}
+   */
+  async healthz({ signal } = {}) {
+    const response = await this.#send("/healthz", {
+      authenticated: false,
+      signal,
+    });
+    return readJson(response);
+  }
+
+  /**
    * Read `/readyz` without authentication. A 503 is a valid readiness answer.
    * @param {{signal?: AbortSignal}} [options]
    * @returns {Promise<import("./types.js").ReadyResponse>}
@@ -104,6 +117,19 @@ export class AtlasClient {
     return /** @type {Promise<import("./types.js").FormatsResponse>} */ (
       this.#getJson("/api/v1/formats", signal)
     );
+  }
+
+  /**
+   * Read the served OpenAPI 3.1 document without authentication.
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").OpenApiDocument>}
+   */
+  async openapi({ signal } = {}) {
+    const response = await this.#send("/api/v1/openapi.json", {
+      authenticated: false,
+      signal,
+    });
+    return readJson(response);
   }
 
   /**
@@ -593,6 +619,7 @@ export class AtlasClient {
   async downloadBackup(id, { headers, signal } = {}) {
     return this.#send(`/api/v1/backups/${encodePathPart(id)}/archive`, {
       headers,
+      allowStatuses: [304],
       signal,
     });
   }
@@ -679,6 +706,58 @@ export class AtlasClient {
   }
 
   /**
+   * Fetch a public original as a raw Response without sending the API token.
+   * Accepts headers for conditional and byte-range requests.
+   * @param {string} id
+   * @param {{headers?: import("./types.js").AtlasHeaders, signal?: AbortSignal}} [options]
+   * @returns {Promise<Response>}
+   */
+  async fetchOriginal(id, { headers, signal } = {}) {
+    return this.#fetchMediaUrl(
+      buildMediaOriginalUrl({ id, mediaBaseUrl: this.mediaBaseUrl }),
+      { headers, signal },
+    );
+  }
+
+  /**
+   * Fetch a public rendition as a raw Response without sending the API token.
+   * Accepts headers for conditional and byte-range requests.
+   * @param {{id: string, width: number, generation?: number, format?: import("./types.js").RenditionFormat, headers?: import("./types.js").AtlasHeaders, signal?: AbortSignal}} options
+   * @returns {Promise<Response>}
+   */
+  async fetchMedia({ id, width, generation, format, headers, signal }) {
+    return this.#fetchMediaUrl(
+      buildMediaUrl({
+        id,
+        width,
+        generation,
+        format,
+        mediaBaseUrl: this.mediaBaseUrl,
+      }),
+      { headers, signal },
+    );
+  }
+
+  /**
+   * Fetch a public animation poster as a raw Response without sending the API
+   * token. Accepts headers for conditional and byte-range requests.
+   * @param {{id: string, width: number, generation?: number, format?: import("./types.js").RenditionFormat, headers?: import("./types.js").AtlasHeaders, signal?: AbortSignal}} options
+   * @returns {Promise<Response>}
+   */
+  async fetchPoster({ id, width, generation, format, headers, signal }) {
+    return this.#fetchMediaUrl(
+      buildMediaPosterUrl({
+        id,
+        width,
+        generation,
+        format,
+        mediaBaseUrl: this.mediaBaseUrl,
+      }),
+      { headers, signal },
+    );
+  }
+
+  /**
    * Low-level escape hatch. The request path must remain relative to this
    * Atlas base URL; authenticated requests receive the configured bearer token.
    * @param {string} path
@@ -695,6 +774,18 @@ export class AtlasClient {
    */
   #send(path, options) {
     return sendRequest(this.baseUrl, this.token, this.fetch, path, options);
+  }
+
+  /**
+   * @param {string} url
+   * @param {{headers?: import("./types.js").AtlasHeaders, signal?: AbortSignal}} options
+   * @returns {Promise<Response>}
+   */
+  #fetchMediaUrl(url, { headers, signal }) {
+    return sendPublicRequest(new URL(url, this.baseUrl.origin), this.fetch, {
+      headers,
+      signal,
+    });
   }
 
   /** @param {string} path @param {AbortSignal | undefined} signal */

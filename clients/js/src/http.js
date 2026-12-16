@@ -55,14 +55,64 @@ export async function sendRequest(
   if (body !== undefined) init.body = body;
   if (isReadableBody(body)) init.duplex = "half";
 
+  return performRequest(url.href, fetchImpl, init, method, signal, allowStatuses);
+}
+
+/**
+ * Run one unauthenticated public GET (such as a media read). The bearer token
+ * is never attached, and a 304 conditional response is returned as-is.
+ *
+ * @param {URL | string} url
+ * @param {typeof fetch} fetchImpl
+ * @param {{headers?: import("./types.js").AtlasHeaders, signal?: AbortSignal}} [options]
+ * @returns {Promise<Response>}
+ */
+export async function sendPublicRequest(url, fetchImpl, options = {}) {
+  const { headers, signal } = options;
+  const requestUrl = String(url);
+  const requestHeaders = new Headers(headers);
+  /** @type {RequestInit} */
+  const init = {
+    method: "GET",
+    headers: requestHeaders,
+    signal,
+    redirect: "error",
+  };
+  return performRequest(
+    requestUrl,
+    fetchImpl,
+    init,
+    "GET",
+    signal,
+    [304],
+  );
+}
+
+/**
+ * @param {string} url
+ * @param {typeof fetch} fetchImpl
+ * @param {RequestInit} init
+ * @param {string} method
+ * @param {AbortSignal | undefined} signal
+ * @param {number[]} allowStatuses
+ * @returns {Promise<Response>}
+ */
+async function performRequest(
+  url,
+  fetchImpl,
+  init,
+  method,
+  signal,
+  allowStatuses,
+) {
   let response;
   try {
     response = await fetchImpl(url, init);
   } catch (cause) {
-    throw networkError(cause, method, url.href, signal);
+    throw networkError(cause, method, url, signal);
   }
   if (!response.ok && !allowStatuses.includes(response.status)) {
-    throw await errorFromResponse(response, method, url.href);
+    throw await errorFromResponse(response, method, url);
   }
   return response;
 }

@@ -70,6 +70,23 @@ test("ready is unauthenticated and returns a 503 compatibility body", async () =
   assert.equal(requestHeaders.get("authorization"), null);
 });
 
+test("healthz and openapi are unauthenticated", async () => {
+  /** @type {Headers[]} */
+  const requestHeaders = [];
+  const atlas = client((url, init) => {
+    requestHeaders.push(new Headers(init.headers));
+    if (url.pathname === "/healthz") {
+      return Response.json({ status: "ok" });
+    }
+    return Response.json({ openapi: "3.1.0", paths: {} });
+  });
+  assert.deepEqual(await atlas.healthz(), { status: "ok" });
+  const document = await atlas.openapi();
+  assert.equal(document.openapi, "3.1.0");
+  assert.equal(requestHeaders[0]?.get("authorization"), null);
+  assert.equal(requestHeaders[1]?.get("authorization"), null);
+});
+
 test("list maps camelCase filter options to Atlas query names", async () => {
   /** @type {URL | undefined} */
   let requested;
@@ -637,6 +654,72 @@ test("client media helpers use the configured, default or relative media base", 
   assert.equal(
     cdn.originalUrl("asset-id"),
     "https://cdn.example/media/asset-id/original",
+  );
+});
+
+test("public media fetches stream without sending the bearer token", async () => {
+  /** @type {{url: URL, headers: Headers}[]} */
+  const requests = [];
+  const atlas = client((url, init) => {
+    const headers = new Headers(init.headers);
+    requests.push({ url, headers });
+    if (url.pathname.endsWith("/original") && url.pathname.includes("missing")) {
+      return Response.json(
+        { error: { code: "asset_not_found", message: "No such asset." } },
+        { status: 404 },
+      );
+    }
+    if (headers.get("if-none-match") === '"etag"') {
+      return new Response(null, { status: 304 });
+    }
+    return new Response(new Uint8Array([1, 2]), {
+      status: 200,
+      headers: {
+        "Content-Type": url.pathname.includes("/poster/") ? "image/png" : "image/jpeg",
+      },
+    });
+  });
+
+  const original = await atlas.fetchOriginal("asset-id", {
+    headers: { Range: "bytes=0-1" },
+  });
+  assert.equal(original.status, 200);
+  assert.equal((await original.arrayBuffer()).byteLength, 2);
+  const media = await atlas.fetchMedia({
+    id: "asset-id",
+    width: 640,
+    generation: 2,
+    format: "webp",
+    headers: { "If-None-Match": '"etag"' },
+  });
+  assert.equal(media.status, 304);
+  const poster = await atlas.fetchPoster({
+    id: "animation-id",
+    width: 320,
+    generation: 1,
+  });
+  assert.equal(poster.headers.get("content-type"), "image/png");
+
+  assert.deepEqual(
+    requests.map((request) => [
+      request.url.pathname,
+      request.url.search,
+      request.headers.get("authorization"),
+      request.headers.get("range"),
+    ]),
+    [
+      ["/media/asset-id/original", "", null, "bytes=0-1"],
+      ["/media/asset-id/w640", "?g=2&format=webp", null, null],
+      ["/media/animation-id/poster/w320", "?g=1", null, null],
+    ],
+  );
+  await assert.rejects(
+    atlas.fetchOriginal("missing"),
+    (error) => {
+      assert.ok(error instanceof AtlasError);
+      assert.equal(error.code, "asset_not_found");
+      return true;
+    },
   );
 });
 

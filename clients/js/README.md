@@ -72,8 +72,10 @@ client's media URL helpers. Omit it to use the API base, including any path
 prefix. Pass `""` for root-relative `/media/...` URLs, or another origin/prefix
 when media is served separately. The `token` may be a string or a function
 returning a string or promise; it is resolved for each authenticated request.
-`ready()` does not require a token and returns the `/readyz` body for both `200`
-and `503`; it does not throw merely because Atlas is not ready.
+`healthz()`, `ready()`, and `openapi()` do not require a token. `ready()`
+returns the `/readyz` body for both `200` and `503`; it does not throw merely
+because Atlas is not ready. `openapi()` returns the served OpenAPI 3.1
+document.
 
 Every request accepts an `AbortSignal` through its options, for example
 `atlas.list("image", { limit: 20, signal })`. Requests are not retried
@@ -179,6 +181,13 @@ actual output width Atlas produced, rather than `max_width`, the requested
 profile. Profiles that resolve to the same width share one candidate. The
 authenticated client also exposes `originalUrl()`, `mediaUrl()`, `posterUrl()`,
 and `buildSrcset()` bound to its `mediaBaseUrl`.
+
+`fetchOriginal(id)`, `fetchMedia({ id, width, generation, format })`, and
+`fetchPoster({ id, width, generation, format })` fetch the public media routes
+as raw `Response` objects for streaming, conditional requests, or byte ranges.
+They resolve against `mediaBaseUrl` and never attach the API bearer token. A
+conditional `304` response is returned as-is; other error statuses become
+`AtlasError`.
 
 ## Backups and restores
 

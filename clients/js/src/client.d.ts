@@ -25,6 +25,14 @@ export class AtlasClient {
     api: number | undefined;
     minAtlasVersion: string | undefined;
     /**
+     * Read `/healthz` without authentication. It touches no database.
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").HealthResponse>}
+     */
+    healthz({ signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").HealthResponse>;
+    /**
      * Read `/readyz` without authentication. A 503 is a valid readiness answer.
      * @param {{signal?: AbortSignal}} [options]
      * @returns {Promise<import("./types.d.ts").ReadyResponse>}
@@ -46,6 +54,14 @@ export class AtlasClient {
     formats({ signal }?: {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").FormatsResponse>;
+    /**
+     * Read the served OpenAPI 3.1 document without authentication.
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").OpenApiDocument>}
+     */
+    openapi({ signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").OpenApiDocument>;
     /**
      * List upload, re-render, and prune jobs.
      * @param {import("./types.d.ts").JobListOptions & {signal?: AbortSignal}} [options]
@@ -371,6 +387,45 @@ export class AtlasClient {
      * @returns {string}
      */
     buildSrcset(entries: import("./types.d.ts").SrcsetEntry[]): string;
+    /**
+     * Fetch a public original as a raw Response without sending the API token.
+     * Accepts headers for conditional and byte-range requests.
+     * @param {string} id
+     * @param {{headers?: import("./types.d.ts").AtlasHeaders, signal?: AbortSignal}} [options]
+     * @returns {Promise<Response>}
+     */
+    fetchOriginal(id: string, { headers, signal }?: {
+        headers?: import("./types.d.ts").AtlasHeaders;
+        signal?: AbortSignal;
+    }): Promise<Response>;
+    /**
+     * Fetch a public rendition as a raw Response without sending the API token.
+     * Accepts headers for conditional and byte-range requests.
+     * @param {{id: string, width: number, generation?: number, format?: import("./types.d.ts").RenditionFormat, headers?: import("./types.d.ts").AtlasHeaders, signal?: AbortSignal}} options
+     * @returns {Promise<Response>}
+     */
+    fetchMedia({ id, width, generation, format, headers, signal }: {
+        id: string;
+        width: number;
+        generation?: number;
+        format?: import("./types.d.ts").RenditionFormat;
+        headers?: import("./types.d.ts").AtlasHeaders;
+        signal?: AbortSignal;
+    }): Promise<Response>;
+    /**
+     * Fetch a public animation poster as a raw Response without sending the API
+     * token. Accepts headers for conditional and byte-range requests.
+     * @param {{id: string, width: number, generation?: number, format?: import("./types.d.ts").RenditionFormat, headers?: import("./types.d.ts").AtlasHeaders, signal?: AbortSignal}} options
+     * @returns {Promise<Response>}
+     */
+    fetchPoster({ id, width, generation, format, headers, signal }: {
+        id: string;
+        width: number;
+        generation?: number;
+        format?: import("./types.d.ts").RenditionFormat;
+        headers?: import("./types.d.ts").AtlasHeaders;
+        signal?: AbortSignal;
+    }): Promise<Response>;
     /**
      * Low-level escape hatch. The request path must remain relative to this
      * Atlas base URL; authenticated requests receive the configured bearer token.

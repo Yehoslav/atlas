@@ -108,7 +108,7 @@ if (posterUrl({ id: "asset", width: 320 }) !== "/media/asset/poster/w320") proce
 
   await writeFile(
     path.join(consumer, "consumer.ts"),
-    `import { AtlasClient, type Animation, type Asset, type AppliedRestore, type AtlasErrorCode, type BackupsResponse, type ConvertibleKind, type CreatedBackup, type RestoreReport, isUploadAccepted } from "@atlas-media/client";
+    `import { AtlasClient, type Animation, type Asset, type AppliedRestore, type AtlasErrorCode, type BackupsResponse, type ConvertibleKind, type CreatedBackup, type HealthResponse, type KnownAtlasErrorCode, type OpenApiDocument, type RestoreReport, isUploadAccepted } from "@atlas-media/client";
 import { mediaUrl, posterUrl, type SrcsetEntry } from "@atlas-media/client/media";
 declare const asset: Asset;
 declare const animation: Animation;
@@ -117,6 +117,10 @@ declare const backups: BackupsResponse;
 declare const createdBackup: CreatedBackup;
 declare const restoreReport: RestoreReport;
 declare const appliedRestore: AppliedRestore;
+declare const health: HealthResponse;
+declare const openapi: OpenApiDocument;
+const settingsCode: KnownAtlasErrorCode = "environment_override";
+const accessCode: KnownAtlasErrorCode = "api_not_exposed";
 declare const entry: SrcsetEntry;
 const futureCode: AtlasErrorCode = "future_server_code";
 const atlas = new AtlasClient({ baseUrl: "http://127.0.0.1:3000", token: "secret" });
@@ -127,7 +131,13 @@ void atlas.uploadAsync("animation", new Blob([], { type: "image/gif" }));
 void atlas.renditions(asset.id, { kind: "animation", reEncode: true });
 void atlas.reRender({ kind: "animation" });
 void atlas.pruneRenditionsDryRun({ kind: "animation", ids: [asset.id] });
+void atlas.healthz();
+void atlas.ready();
+void atlas.openapi();
 void atlas.posterUrl({ id: asset.id, width: entry.width });
+void atlas.fetchOriginal(asset.id);
+void atlas.fetchMedia({ id: asset.id, width: entry.width, format: "webp" });
+void atlas.fetchPoster({ id: asset.id, width: entry.width });
 void atlas.createBackup({ shallow: true });
 void atlas.listBackups();
 void atlas.downloadBackup(createdBackup.id);
@@ -139,6 +149,10 @@ void atlas.listTokens();
 void isUploadAccepted(asset);
 void animation.posters;
 void kind;
+void health.status;
+void openapi.paths;
+void settingsCode;
+void accessCode;
 void backups.backups;
 void appliedRestore.counts;
 void futureCode;

@@ -170,6 +170,8 @@ async function waitForPrune(atlas, jobId, kind = "image") {
 test("the JavaScript client matches the live Atlas HTTP contract", async (context) => {
   const atlas = await startAtlas(context);
 
+  const health = await atlas.healthz();
+  assert.equal(health.status, "ok");
   const ready = await atlas.ready();
   assert.equal(ready.ok, true);
   assert.equal(atlas.assertCompatible(ready), true);
@@ -200,6 +202,17 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
   assert.equal((await atlas.list("image", { limit: 10 })).total, 1);
 
   assert.ok(atlas.buildSrcset(image.renditions).includes(`/media/${image.id}/w`));
+  const originalResponse = await atlas.fetchOriginal(image.id);
+  assert.equal(originalResponse.status, 200);
+  assert.equal(originalResponse.headers.get("content-type"), "image/jpeg");
+  await originalResponse.arrayBuffer();
+  const renditionResponse = await atlas.fetchMedia({
+    id: image.id,
+    width: 320,
+    generation: image.generation,
+  });
+  assert.equal(renditionResponse.status, 200);
+  await renditionResponse.arrayBuffer();
   const added = await atlas.renditions(image.id);
   assert.equal(added.id, image.id);
   assert.ok(added.renditions.length > 0);
@@ -243,6 +256,14 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
     (await atlas.list("animation", { limit: 10 })).assets[0]?.id,
     animation.id,
   );
+  const posterResponse = await atlas.fetchPoster({
+    id: animation.id,
+    width: 320,
+    generation: animation.generation,
+  });
+  assert.equal(posterResponse.status, 200);
+  assert.match(posterResponse.headers.get("content-type") ?? "", /image\//);
+  await posterResponse.arrayBuffer();
   const animationRefresh = await atlas.renditions(animation.id, {
     kind: "animation",
   });
@@ -413,14 +434,13 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
     false,
   );
 
-  const openapi = await atlas.request("/api/v1/openapi.json", {
-    authenticated: false,
-  });
-  const contract = await openapi.json();
+  const contract = await atlas.openapi();
   const paths = /** @type {Record<string, Record<string, unknown>>} */ (
     contract.paths
   );
   for (const [route, method] of [
+    ["/healthz", "get"],
+    ["/api/v1/openapi.json", "get"],
     ["/readyz", "get"],
     ["/api/v1/summary", "get"],
     ["/api/v1/formats", "get"],
@@ -446,6 +466,8 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
     ["/api/v1/images/prune-renditions/{job_id}", "get"],
     ["/api/v1/animations/prune-renditions", "post"],
     ["/api/v1/animations/prune-renditions/{job_id}", "get"],
+    ["/media/{id}/original", "get"],
+    ["/media/{id}/{rendition}", "get"],
     ["/media/{id}/poster/{rendition}", "get"],
     ["/api/v1/assets/state", "post"],
     ["/api/v1/assets/by-hash", "post"],

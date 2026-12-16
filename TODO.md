@@ -293,3 +293,6 @@ Worth keeping because each shipped green and each was found by hand:
 - [x] **Wrap backups and restores.** Add first-class backup creation, listing,
       streamed archive download, deletion, restore validation, and apply
       wrappers with response types and contract coverage.
+- [x] **Finish the alpha.6 surface.** Wrap `healthz()` and `openapi()`, add
+      unauthenticated streaming media fetch helpers, and complete the known
+      alpha.6 error-code union.
