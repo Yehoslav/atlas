@@ -180,6 +180,38 @@ profile. Profiles that resolve to the same width share one candidate. The
 authenticated client also exposes `originalUrl()`, `mediaUrl()`, `posterUrl()`,
 and `buildSrcset()` bound to its `mediaBaseUrl`.
 
+## Backups and restores
+
+Backup wrappers cover the operator API while keeping the archive streamed:
+
+```js
+const created = await atlas.createBackup({ shallow: false });
+const { backups } = await atlas.listBackups();
+
+const archive = await atlas.downloadBackup(created.id);
+// archive is a raw Response; stream archive.body or read it in memory.
+const bytes = new Uint8Array(await archive.arrayBuffer());
+
+const report = await atlas.uploadRestore(bytes);
+const applied = await atlas.applyRestore(report.upload_id);
+await atlas.deleteBackup(created.id);
+```
+
+`createBackup({ shallow })` writes a consistent tar bundle of the database
+snapshot and media; `shallow: true` keeps originals only and leaves restored
+images and animations without renditions until their re-render routes run.
+`listBackups()` lists stored bundles newest first. `downloadBackup(id,
+{ headers, signal })` returns the raw `Response` so large bundles do not have
+to be buffered and callers can send conditional or byte-range headers.
+`deleteBackup(id)` removes a stored bundle.
+
+`uploadRestore(body)` streams an `application/x-tar` archive for validation
+and changes nothing live; the returned `RestoreReport` carries `upload_id`,
+counts, configuration differences, and warnings. `applyRestore(uploadId)` then
+replaces the live database and media with the validated upload, returning the
+applied counts and warnings. Backup and restore ids are opaque strings. The
+client sets the bearer token and tar content type for every wrapper.
+
 ## Compatibility and versioning
 
 | Client | Atlas `api` | Minimum Atlas |

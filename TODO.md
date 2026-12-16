@@ -290,3 +290,6 @@ Worth keeping because each shipped green and each was found by hand:
       `js-v<version>` tag with GitHub OIDC, which records provenance without a
       stored token, and publish the server image from a SemVer tag. npm
       registry publication is not available yet.
+- [x] **Wrap backups and restores.** Add first-class backup creation, listing,
+      streamed archive download, deletion, restore validation, and apply
+      wrappers with response types and contract coverage.

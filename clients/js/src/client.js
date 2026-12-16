@@ -559,6 +559,90 @@ export class AtlasClient {
   }
 
   /**
+   * Create a consistent tar backup bundle. A shallow bundle keeps only the
+   * database snapshot and originals, omitting renditions.
+   * @param {import("./types.js").CreateBackupOptions & {signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").CreatedBackup>}
+   */
+  async createBackup({ shallow = false, signal } = {}) {
+    const query = shallow ? "?shallow=true" : "";
+    const response = await this.#send(`/api/v1/backups${query}`, {
+      method: "POST",
+      signal,
+    });
+    return readJson(response);
+  }
+
+  /**
+   * List stored backup bundles, newest first.
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").BackupsResponse>}
+   */
+  async listBackups({ signal } = {}) {
+    return this.#getJson("/api/v1/backups", signal);
+  }
+
+  /**
+   * Stream one stored backup archive. Returns the raw Response so large
+   * bundles can be piped without buffering in memory; pass `headers` for
+   * conditional or byte-range requests.
+   * @param {string} id
+   * @param {{headers?: import("./types.js").AtlasHeaders, signal?: AbortSignal}} [options]
+   * @returns {Promise<Response>}
+   */
+  async downloadBackup(id, { headers, signal } = {}) {
+    return this.#send(`/api/v1/backups/${encodePathPart(id)}/archive`, {
+      headers,
+      signal,
+    });
+  }
+
+  /**
+   * Remove one stored backup bundle.
+   * @param {string} id
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<void>}
+   */
+  async deleteBackup(id, { signal } = {}) {
+    await this.#send(`/api/v1/backups/${encodePathPart(id)}`, {
+      method: "DELETE",
+      signal,
+    });
+  }
+
+  /**
+   * Upload a backup archive for validation. Nothing live is changed; the
+   * report carries the `upload_id` to pass to `applyRestore()`.
+   * @param {import("./types.js").AtlasBody} body
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").RestoreReport>}
+   */
+  async uploadRestore(body, { signal } = {}) {
+    const response = await this.#send("/api/v1/backups/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-tar" },
+      body,
+      signal,
+    });
+    return readJson(response);
+  }
+
+  /**
+   * Replace the live database and media with a previously validated restore
+   * upload. The caller must have uploaded the bundle with `uploadRestore()`.
+   * @param {string} uploadId
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {Promise<import("./types.js").AppliedRestore>}
+   */
+  async applyRestore(uploadId, { signal } = {}) {
+    const response = await this.#send(
+      `/api/v1/backups/restore/${encodePathPart(uploadId)}/apply`,
+      { method: "POST", signal },
+    );
+    return readJson(response);
+  }
+
+  /**
    * Public original URL for one asset, using this client's media base.
    * @param {string} id
    * @returns {string}

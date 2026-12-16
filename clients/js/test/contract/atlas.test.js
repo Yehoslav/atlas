@@ -455,6 +455,12 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
     ["/api/v1/{kind}/{id}/filename", "put"],
     ["/api/v1/{kind}/{id}/data", "put"],
     ["/api/v1/trash", "get"],
+    ["/api/v1/backups", "post"],
+    ["/api/v1/backups", "get"],
+    ["/api/v1/backups/{id}/archive", "get"],
+    ["/api/v1/backups/{id}", "delete"],
+    ["/api/v1/backups/restore", "post"],
+    ["/api/v1/backups/restore/{upload_id}/apply", "post"],
     ["/api/v1/settings", "get"],
     ["/api/v1/settings", "patch"],
     ["/api/v1/settings", "delete"],
@@ -464,4 +470,41 @@ test("the JavaScript client matches the live Atlas HTTP contract", async (contex
   ]) {
     assert.ok(paths[route]?.[method], `OpenAPI is missing ${method.toUpperCase()} ${route}`);
   }
+
+  const backup = await atlas.createBackup();
+  assert.equal(backup.manifest.format_version, 1);
+  assert.equal(backup.manifest.shallow, false);
+  assert.ok(backup.bytes > 0);
+  const shallowBackup = await atlas.createBackup({ shallow: true });
+  assert.equal(shallowBackup.manifest.shallow, true);
+  assert.equal(shallowBackup.manifest.counts.renditions, 0);
+  const listedBackups = await atlas.listBackups();
+  assert.ok(
+    listedBackups.backups.some(
+      (entry) => entry.id === backup.id && entry.bytes === backup.bytes,
+    ),
+  );
+  assert.ok(
+    listedBackups.backups.some((entry) => entry.id === shallowBackup.id),
+  );
+  await atlas.deleteBackup(shallowBackup.id);
+  const archiveResponse = await atlas.downloadBackup(backup.id);
+  assert.equal(archiveResponse.status, 200);
+  assert.match(
+    archiveResponse.headers.get("content-type") ?? "",
+    /application\/x-tar/,
+  );
+  const archiveBytes = new Uint8Array(await archiveResponse.arrayBuffer());
+  assert.equal(archiveBytes.byteLength, backup.bytes);
+  const restoreReport = await atlas.uploadRestore(archiveBytes);
+  assert.ok(restoreReport.upload_id.length > 0);
+  assert.deepEqual(restoreReport.counts, backup.manifest.counts);
+  assert.equal(
+    restoreReport.database_sha256,
+    backup.manifest.database_sha256,
+  );
+  const appliedRestore = await atlas.applyRestore(restoreReport.upload_id);
+  assert.equal(appliedRestore.upload_id, restoreReport.upload_id);
+  assert.deepEqual(appliedRestore.counts, restoreReport.counts);
+  await atlas.deleteBackup(backup.id);
 });

@@ -40,6 +40,13 @@ versioned independently of the Atlas service and its releases are tagged
   codes and the `ConvertibleKind` type.
 - `posterUrl()` in the browser-safe media entrypoint and the authenticated
   client, for `/media/{id}/poster/w{width}` URLs.
+- First-class backup and restore wrappers: `createBackup({ shallow })`,
+  `listBackups()`, `downloadBackup(id, { headers, signal })`,
+  `deleteBackup(id)`, `uploadRestore(body)`, and `applyRestore(uploadId)`.
+  `downloadBackup()` returns the raw `Response` so archives can be streamed.
+- `BackupCounts`, `InstanceFacts`, `BackupManifest`, `BackupInfo`,
+  `BackupsResponse`, `CreatedBackup`, `RestoreReport`, `AppliedRestore`, and
+  `CreateBackupOptions` types, plus the `restore_dropped_upload` error code.
 
 ### Changed
 

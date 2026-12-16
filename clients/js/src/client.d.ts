@@ -280,6 +280,64 @@ export class AtlasClient {
         signal?: AbortSignal;
     }): Promise<void>;
     /**
+     * Create a consistent tar backup bundle. A shallow bundle keeps only the
+     * database snapshot and originals, omitting renditions.
+     * @param {import("./types.d.ts").CreateBackupOptions & {signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").CreatedBackup>}
+     */
+    createBackup({ shallow, signal }?: import("./types.d.ts").CreateBackupOptions & {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").CreatedBackup>;
+    /**
+     * List stored backup bundles, newest first.
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").BackupsResponse>}
+     */
+    listBackups({ signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").BackupsResponse>;
+    /**
+     * Stream one stored backup archive. Returns the raw Response so large
+     * bundles can be piped without buffering in memory; pass `headers` for
+     * conditional or byte-range requests.
+     * @param {string} id
+     * @param {{headers?: import("./types.d.ts").AtlasHeaders, signal?: AbortSignal}} [options]
+     * @returns {Promise<Response>}
+     */
+    downloadBackup(id: string, { headers, signal }?: {
+        headers?: import("./types.d.ts").AtlasHeaders;
+        signal?: AbortSignal;
+    }): Promise<Response>;
+    /**
+     * Remove one stored backup bundle.
+     * @param {string} id
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<void>}
+     */
+    deleteBackup(id: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<void>;
+    /**
+     * Upload a backup archive for validation. Nothing live is changed; the
+     * report carries the `upload_id` to pass to `applyRestore()`.
+     * @param {import("./types.d.ts").AtlasBody} body
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").RestoreReport>}
+     */
+    uploadRestore(body: import("./types.d.ts").AtlasBody, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").RestoreReport>;
+    /**
+     * Replace the live database and media with a previously validated restore
+     * upload. The caller must have uploaded the bundle with `uploadRestore()`.
+     * @param {string} uploadId
+     * @param {{signal?: AbortSignal}} [options]
+     * @returns {Promise<import("./types.d.ts").AppliedRestore>}
+     */
+    applyRestore(uploadId: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<import("./types.d.ts").AppliedRestore>;
+    /**
      * Public original URL for one asset, using this client's media base.
      * @param {string} id
      * @returns {string}

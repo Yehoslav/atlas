@@ -628,9 +628,11 @@ the unreleased line moves through `api: 3` (srcset routes removed), `api: 4`
 `api: 5` (conversion failure mappings and the paused upload queue).
 The client covers the `images`, `documents`, and `animations` collections,
 including poster URLs and the animation metadata, render, re-render, and
-prune routes; it exposes the existing route contract, preserves the API error
-envelope, supports caller-supplied abort signals, and performs no implicit
-retries, env loading, token persistence or caching. The client has independent
+prune routes, plus the backup, restore-validation, apply, list, download, and
+delete routes (downloads return the raw streaming `Response`); it exposes the
+existing route contract, preserves the API error envelope, supports
+caller-supplied abort signals, and performs no implicit retries, env loading,
+token persistence or caching. The client has independent
 SemVer and is MIT licensed; service files retain the repository's
 GPL-3.0-only license. Client contract tests use the built service and its
 served OpenAPI document to catch drift.

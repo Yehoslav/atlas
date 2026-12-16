@@ -16,6 +16,15 @@ export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.
  * @typedef {import("./types.js").ActionsResponse} ActionsResponse
  * @typedef {import("./types.js").ActionResult} ActionResult
  * @typedef {import("./types.js").AssetState} AssetState
+ * @typedef {import("./types.js").AppliedRestore} AppliedRestore
+ * @typedef {import("./types.js").BackupCounts} BackupCounts
+ * @typedef {import("./types.js").BackupInfo} BackupInfo
+ * @typedef {import("./types.js").BackupManifest} BackupManifest
+ * @typedef {import("./types.js").BackupsResponse} BackupsResponse
+ * @typedef {import("./types.js").CreateBackupOptions} CreateBackupOptions
+ * @typedef {import("./types.js").CreatedBackup} CreatedBackup
+ * @typedef {import("./types.js").InstanceFacts} InstanceFacts
+ * @typedef {import("./types.js").RestoreReport} RestoreReport
  * @typedef {import("./types.js").ByHashResponse} ByHashResponse
  * @typedef {import("./types.js").BulkAction} BulkAction
  * @typedef {import("./types.js").CreateTokenOptions} CreateTokenOptions

@@ -491,6 +491,110 @@ test("requests refuse redirects instead of relying on fetch defaults", async () 
   assert.equal(redirect, "error");
 });
 
+test("backup wrappers map creation, listing, download, restore, and apply", async () => {
+  /** @type {{method: string, url: URL, headers: Headers, body: unknown}[]} */
+  const requests = [];
+  const manifest = {
+    format_version: 1,
+    created_at: 10,
+    schema_version: 17,
+    counts: { assets: 1, renditions: 2, superseded_renditions: 0 },
+    database_sha256: "a".repeat(64),
+    instance: {
+      id_length: 18,
+      rendition_widths: [320],
+      accepted_formats: ["image/png"],
+    },
+    shallow: false,
+  };
+  const atlas = client((url, init) => {
+    requests.push({
+      method: init.method ?? "GET",
+      url,
+      headers: new Headers(init.headers),
+      body: init.body,
+    });
+    if (url.pathname === "/api/v1/backups" && init.method === "POST") {
+      return Response.json(
+        { id: "backup-id", bytes: 3, created_at: 10, manifest },
+        { status: 201 },
+      );
+    }
+    if (url.pathname === "/api/v1/backups") {
+      return Response.json({
+        backups: [{ id: "backup-id", bytes: 3, created_at: 10 }],
+      });
+    }
+    if (url.pathname === "/api/v1/backups/backup-id/archive") {
+      return new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { "Content-Type": "application/x-tar" },
+      });
+    }
+    if (url.pathname === "/api/v1/backups/backup-id") {
+      return new Response(null, { status: 204 });
+    }
+    if (url.pathname === "/api/v1/backups/restore") {
+      return Response.json({
+        upload_id: "upload-id",
+        created_at: 10,
+        schema_version: 17,
+        counts: manifest.counts,
+        database_sha256: manifest.database_sha256,
+        manifest,
+        configuration_differences: [],
+        warnings: [],
+      });
+    }
+    return Response.json({
+      upload_id: "upload-id",
+      counts: manifest.counts,
+      warnings: [],
+    });
+  });
+
+  const created = await atlas.createBackup();
+  assert.equal(created.id, "backup-id");
+  await atlas.createBackup({ shallow: true });
+  const listed = await atlas.listBackups();
+  assert.equal(listed.backups[0]?.id, "backup-id");
+  const archive = await atlas.downloadBackup("backup-id", {
+    headers: { Range: "bytes=0-1" },
+  });
+  assert.equal(archive.headers.get("content-type"), "application/x-tar");
+  assert.equal((await archive.arrayBuffer()).byteLength, 3);
+  await atlas.deleteBackup("backup-id");
+  const report = await atlas.uploadRestore(new Uint8Array([1, 2, 3]));
+  assert.equal(report.upload_id, "upload-id");
+  const applied = await atlas.applyRestore(report.upload_id);
+  assert.equal(applied.upload_id, "upload-id");
+
+  assert.deepEqual(
+    requests.map((request) => [
+      request.method,
+      request.url.pathname,
+      request.url.search,
+    ]),
+    [
+      ["POST", "/api/v1/backups", ""],
+      ["POST", "/api/v1/backups", "?shallow=true"],
+      ["GET", "/api/v1/backups", ""],
+      ["GET", "/api/v1/backups/backup-id/archive", ""],
+      ["DELETE", "/api/v1/backups/backup-id", ""],
+      ["POST", "/api/v1/backups/restore", ""],
+      ["POST", "/api/v1/backups/restore/upload-id/apply", ""],
+    ],
+  );
+  assert.equal(
+    requests[3]?.headers.get("authorization"),
+    "Bearer secret",
+  );
+  assert.equal(requests[3]?.headers.get("range"), "bytes=0-1");
+  assert.equal(requests[5]?.headers.get("content-type"), "application/x-tar");
+  assert.equal(requests[5]?.headers.get("authorization"), "Bearer secret");
+  assert.equal(requests[6]?.headers.get("authorization"), "Bearer secret");
+});
+
 test("client media helpers use the configured, default or relative media base", () => {
   const defaults = new AtlasClient({
     baseUrl: "https://atlas.example/atlas",
