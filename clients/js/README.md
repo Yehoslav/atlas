@@ -22,8 +22,8 @@ npx jsr add @atlas-media/client
 
 Both commands make the bare `@atlas-media/client` and
 `@atlas-media/client/media` specifiers available. Without adding it to a
-project, import directly from `jsr:@atlas-media/client@0.2` and
-`jsr:@atlas-media/client@0.2/media`.
+project, import directly from `jsr:@atlas-media/client@0.3` and
+`jsr:@atlas-media/client@0.3/media`.
 
 ## Authenticated API client
 
@@ -227,7 +227,7 @@ client sets the bearer token and tar content type for every wrapper.
 
 | Client | Atlas `api` | Minimum Atlas |
 | --- | ---: | --- |
-| next (unreleased) | `5` | `0.1.0-alpha.6` |
+| `0.3.x` | `5` | `0.1.0-alpha.6` |
 | `0.2.x` | `2` | `0.1.0-alpha.5` |
 | `0.1.x` | `1` | `0.1.0-alpha.4` |
 
@@ -248,12 +248,12 @@ An added Atlas route does not by itself require a client release. See
 The package is linked to the Atlas repository in its JSR settings, so a release
 is a tag. Bump `version` in both `package.json` and `jsr.json`, update
 [CHANGELOG.md](./CHANGELOG.md), and tag the merged commit with that version,
-for example `js-v0.2.1`:
+for example `js-v0.3.0`:
 
 ```sh
 jj git fetch --remote origin
-jj tag set js-v0.2.1 -r master@origin
-jj git push --tag js-v0.2.1
+jj tag set js-v0.3.0 -r master@origin
+jj git push --tag js-v0.3.0
 ```
 
 The `JSR` workflow publishes with `deno publish` using the workflow's GitHub

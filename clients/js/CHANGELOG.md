@@ -6,7 +6,7 @@ Notable changes to `@atlas-media/client` are recorded here. The format follows
 versioned independently of the Atlas service and its releases are tagged
 `js-v<version>`.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-16
 
 ### Added
 
@@ -138,6 +138,7 @@ versioned independently of the Atlas service and its releases are tagged
 - Typed Atlas error envelope, caller-supplied abort signals, generated
   TypeScript declarations, and readiness compatibility checks.
 
+[0.3.0]: https://github.com/yehoslav/atlas/releases/tag/js-v0.3.0
 [0.2.1]: https://github.com/yehoslav/atlas/releases/tag/js-v0.2.1
 [0.2.0]: https://github.com/yehoslav/atlas/releases/tag/js-v0.2.0
 [0.1.1]: https://github.com/yehoslav/atlas/releases/tag/js-v0.1.1
