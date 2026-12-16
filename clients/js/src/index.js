@@ -5,6 +5,7 @@ export { AtlasError } from "./errors.js";
 export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.js";
 
 /**
+ * @typedef {import("./types.js").Animation} Animation
  * @typedef {import("./types.js").Asset} Asset
  * @typedef {import("./types.js").AssetKind} AssetKind
  * @typedef {import("./types.js").AssetStateName} AssetStateName
@@ -18,6 +19,7 @@ export { ATLAS_API, MIN_ATLAS_VERSION, assertCompatible } from "./compatibility.
  * @typedef {import("./types.js").ByHashResponse} ByHashResponse
  * @typedef {import("./types.js").BulkAction} BulkAction
  * @typedef {import("./types.js").CreateTokenOptions} CreateTokenOptions
+ * @typedef {import("./types.js").ConvertibleKind} ConvertibleKind
  * @typedef {import("./types.js").CreatedToken} CreatedToken
  * @typedef {import("./types.js").ErrorDetail} ErrorDetail
  * @typedef {import("./types.js").ErrorEnvelope} ErrorEnvelope

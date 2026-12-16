@@ -86,20 +86,30 @@ other errors are preserved.
 `AtlasErrorCode` includes known server and transport codes while remaining
 open to codes added by a compatible Atlas release.
 
-`upload()` uploads a raw body to the chosen collection. The content type is
-required unless the body is a `Blob` with a type. A filename is sent as
-`X-Original-Filename`, percent-encoded so non-ASCII and literal percent signs
-survive HTTP header handling. `uploadAsync()` uses the same raw upload endpoint
-with `?async=true`; it can return an asset immediately or an `UploadAccepted`
-job handle. `reRender()` and `reRenderAsync()` are separate methods for the
-synchronous page and detached-job forms. `reRenderAsync()` resolves to
-`{ job_id, next }`; when a walk covers more than 1000 images, pass `next` as
-`after` to start the following job.
+`upload()` uploads a raw body to the chosen collection: `"image"`,
+`"document"`, or `"animation"`. The content type is required unless the body is
+a `Blob` with a type. A filename is sent as `X-Original-Filename`,
+percent-encoded so non-ASCII and literal percent signs survive HTTP header
+handling. `uploadAsync()` uses the same raw upload endpoint with `?async=true`
+for `"image"` and `"animation"`; it can return an asset immediately or an
+`UploadAccepted` job handle. An animation asset also carries
+`animation.frame_count`, `animation.duration_ms`, and `animation.posters`; its
+`renditions` list the animated representations, and its posters are still
+images at the same widths. Use `posterUrl()` or `buildSrcset()` with
+`asset.animation.posters` for the still first frame.
 
-`pruneRenditionsDryRun({ ids, generations, pruneUnconfiguredFormats })`
-reports per image what would be removed and changes nothing.
+`renditions(id, { kind })` adds missing profiles or re-encodes into a new
+generation; `kind` is `"image"` (the default) or `"animation"`. `reRender()` and
+`reRenderAsync()` are separate methods for the synchronous page and
+detached-job forms, and accept the same `kind` option. `reRenderAsync()`
+resolves to `{ job_id, next }`; when a walk covers more than 1000 assets, pass
+`next` as `after` to start the following job. `reRenderJob(jobId, { kind })`
+polls the matching collection's status route.
+
+`pruneRenditionsDryRun({ kind, ids, generations, pruneUnconfiguredFormats })`
+reports per asset what would be removed and changes nothing.
 `pruneRenditions()` takes the same options and starts the job that deletes;
-poll it with `pruneRenditionsJob(jobId)`. A URL that names a pruned
+poll it with `pruneRenditionsJob(jobId, { kind })`. A URL that names a pruned
 generation or format answers `410` with `error.details`.
 
 `listJobs({ kind, state, limit, offset })`, `job(jobId)`, and
@@ -139,6 +149,7 @@ import {
   buildSrcset,
   mediaUrl,
   originalUrl,
+  posterUrl,
 } from "@atlas-media/client/media";
 
 const src = mediaUrl({
@@ -150,23 +161,30 @@ const src = mediaUrl({
 });
 
 const original = originalUrl({ id: "asset-id" });
+const poster = posterUrl({
+  id: "animation-id",
+  width: 640,
+  generation: 1,
+});
 const srcset = buildSrcset(asset.renditions, {
   mediaBaseUrl: "https://media.example",
 });
 ```
 
-`buildSrcset()` takes an asset's `renditions` and describes each entry with
-`width`, the actual output width Atlas produced, rather than `max_width`, the
-requested profile. Profiles that resolve to the same width share one
-candidate. The authenticated
-client also exposes `originalUrl()`, `mediaUrl()`, and `buildSrcset()` bound to
-its `mediaBaseUrl`.
+`posterUrl()` builds the `/media/{id}/poster/w{width}` URL for an animation's
+still first frame, with the same optional `generation` and `format` parameters
+as `mediaUrl()`. `buildSrcset()` takes an asset's `renditions` (or an
+animation's `animation.posters`) and describes each entry with `width`, the
+actual output width Atlas produced, rather than `max_width`, the requested
+profile. Profiles that resolve to the same width share one candidate. The
+authenticated client also exposes `originalUrl()`, `mediaUrl()`, `posterUrl()`,
+and `buildSrcset()` bound to its `mediaBaseUrl`.
 
 ## Compatibility and versioning
 
 | Client | Atlas `api` | Minimum Atlas |
 | --- | ---: | --- |
-| next (unreleased) | `5` | `0.1.0-alpha.5` |
+| next (unreleased) | `5` | `0.1.0-alpha.6` |
 | `0.2.x` | `2` | `0.1.0-alpha.5` |
 | `0.1.x` | `1` | `0.1.0-alpha.4` |
 

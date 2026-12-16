@@ -1,11 +1,12 @@
-export type AssetKind = "image" | "document";
+export type AssetKind = "image" | "document" | "animation";
+export type ConvertibleKind = "image" | "animation";
 export type AssetStateName = "active" | "deleted" | "purged" | "missing";
 export type RenditionFormat = "jxl" | "avif" | "webp" | "jpeg" | "png";
 export type BulkAction = "pin" | "unpin" | "delete" | "restore";
 export type AssetErrorCode = "asset_changed" | "asset_not_found" | "asset_purged" | "asset_retired" | "data_too_large" | "duplicate_id" | "empty_upload" | "insufficient_storage";
 export type JobErrorCode = "async_not_supported" | "backup_in_progress" | "backup_not_found" | "backup_schema_too_new" | "conflicting_prune_modes" | "conflicting_re_render_modes" | "current_generation" | "job_not_cancellable" | "job_not_found" | "job_queue_full" | "limit_in_async_mode" | "restore_busy" | "restore_in_progress" | "restore_not_found";
 export type InvalidRequestErrorCode = "internal_error" | "invalid_asset_id" | "invalid_asset_ids" | "invalid_backup" | "invalid_content_length" | "invalid_cursor" | "invalid_filename" | "invalid_format" | "invalid_generation" | "invalid_kind" | "invalid_limit" | "invalid_media" | "invalid_mime" | "invalid_order" | "invalid_query" | "invalid_request_body" | "invalid_sha256" | "invalid_sort" | "invalid_state" | "invalid_target" | "invalid_widths";
-export type MediaApiErrorCode = "image_too_large" | "multi_frame_unsupported" | "not_acceptable" | "processing_timeout" | "processor_unavailable" | "rendition_format_not_found" | "rendition_not_found" | "generation_not_found" | "generation_pruned" | "rendition_pruned" | "too_many_hashes" | "too_many_ids" | "unauthorized" | "unknown_action" | "unknown_asset";
+export type MediaApiErrorCode = "animation_limit_exceeded" | "image_too_large" | "multi_frame_unsupported" | "not_acceptable" | "not_animated" | "poster_not_found" | "processing_timeout" | "processor_unavailable" | "rendition_format_not_found" | "rendition_not_found" | "generation_not_found" | "generation_pruned" | "rendition_pruned" | "too_many_hashes" | "too_many_ids" | "unauthorized" | "unknown_action" | "unknown_asset";
 export type TransportErrorCode = "upload_processing_paused" | "upload_capacity" | "upload_queue_full" | "upload_too_large" | "unsupported_media_type" | "network_error" | "invalid_response" | "missing_token";
 export type KnownAtlasErrorCode = AssetErrorCode | JobErrorCode | InvalidRequestErrorCode | MediaApiErrorCode | TransportErrorCode;
 export type AtlasErrorCode = KnownAtlasErrorCode | (string & {});
@@ -44,6 +45,11 @@ export type Rendition = {
     formats: RenditionFormat[];
     bytes?: Partial<Record<RenditionFormat, number>> | undefined;
 };
+export type Animation = {
+    frame_count: number | null;
+    duration_ms: number | null;
+    posters: Rendition[];
+};
 export type Asset = {
     id: string;
     deduplicated?: boolean | undefined;
@@ -57,6 +63,10 @@ export type Asset = {
     generation: number;
     original: Original;
     renditions: Rendition[];
+    /**
+     * Present only for an animation.
+     */
+    animation?: Animation | undefined;
 };
 export type UploadAccepted = {
     id: string;
@@ -65,6 +75,7 @@ export type UploadAccepted = {
 export type FormatsResponse = {
     images: AcceptedFormats;
     documents: AcceptedFormats;
+    animations: AcceptedFormats;
 };
 export type AcceptedFormats = {
     formats: string[];
@@ -106,6 +117,7 @@ export type JobListResponse = {
 export type SummaryResponse = {
     images: SummaryCollection;
     documents: SummaryCollection;
+    animations: SummaryCollection;
     total: SummaryCollection;
     rendition_widths: number[];
     data_dir_free_bytes: number | null;
@@ -133,6 +145,9 @@ export type SettingsValues = {
     rendition_formats: RenditionFormat[];
     magick_timeout_secs: number;
     image_processing_timeout_secs: number;
+    max_animation_frames: number;
+    max_animation_pixels: number;
+    animation_processing_timeout_secs: number;
     conversion_concurrency: number;
     trash_retention_days: number;
 };
@@ -154,6 +169,9 @@ export type SettingsPatch = {
     rendition_formats?: RenditionFormat[] | undefined;
     magick_timeout_secs?: number | undefined;
     image_processing_timeout_secs?: number | undefined;
+    max_animation_frames?: number | undefined;
+    max_animation_pixels?: number | undefined;
+    animation_processing_timeout_secs?: number | undefined;
     conversion_concurrency?: number | undefined;
     trash_retention_days?: number | undefined;
 };
@@ -261,12 +279,20 @@ export type RenditionRefresh = {
     widths: number[];
     added: number[];
     renditions: Rendition[];
+    /**
+     * Present for an animation.
+     */
+    animation?: Animation | undefined;
 };
 export type ReRenderItem = {
     id: string;
     expectGeneration?: number | undefined;
 };
 export type ReRenderOptions = {
+    /**
+     * Collection to re-render; defaults to "image".
+     */
+    kind?: ConvertibleKind | undefined;
     ids?: ReRenderItem[] | undefined;
     limit?: number | undefined;
     after?: string | undefined;
@@ -314,6 +340,10 @@ export type ReRenderJob = {
     }[];
 };
 export type PruneOptions = {
+    /**
+     * Collection to prune; defaults to "image".
+     */
+    kind?: ConvertibleKind | undefined;
     ids?: string[] | undefined;
     after?: string | undefined;
     limit?: number | undefined;

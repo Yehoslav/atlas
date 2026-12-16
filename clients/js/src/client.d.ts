@@ -111,14 +111,15 @@ export class AtlasClient {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").Asset>;
     /**
-     * Upload an image with detached conversion. A deduplicated response may be
-     * an asset immediately; otherwise the caller receives a job handle.
-     * @param {"image"} kind
+     * Upload an image or animation with detached conversion. A deduplicated
+     * response may be an asset immediately; otherwise the caller receives a job
+     * handle.
+     * @param {import("./types.d.ts").ConvertibleKind} kind
      * @param {import("./types.d.ts").AtlasBody} body
      * @param {{filename?: string, contentType?: string, signal?: AbortSignal}} [options]
      * @returns {Promise<import("./types.d.ts").Asset | import("./types.d.ts").UploadAccepted>}
      */
-    uploadAsync(kind: "image", body: import("./types.d.ts").AtlasBody, options?: {
+    uploadAsync(kind: import("./types.d.ts").ConvertibleKind, body: import("./types.d.ts").AtlasBody, options?: {
         filename?: string;
         contentType?: string;
         signal?: AbortSignal;
@@ -130,10 +131,11 @@ export class AtlasClient {
     /**
      * Add missing profiles, or re-encode into a new generation.
      * @param {string} id
-     * @param {{reEncode?: boolean, signal?: AbortSignal}} [options]
+     * @param {{kind?: import("./types.d.ts").ConvertibleKind, reEncode?: boolean, signal?: AbortSignal}} [options]
      * @returns {Promise<import("./types.d.ts").RenditionRefresh>}
      */
-    renditions(id: string, { reEncode, signal }?: {
+    renditions(id: string, { kind, reEncode, signal }?: {
+        kind?: import("./types.d.ts").ConvertibleKind;
         reEncode?: boolean;
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").RenditionRefresh>;
@@ -154,8 +156,9 @@ export class AtlasClient {
     reRenderAsync(options?: import("./types.d.ts").ReRenderOptions & {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").ReRenderStarted>;
-    /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").ReRenderJob>} */
-    reRenderJob(jobId: string, { signal }?: {
+    /** @param {string} jobId @param {{kind?: import("./types.d.ts").ConvertibleKind, signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").ReRenderJob>} */
+    reRenderJob(jobId: string, { kind, signal }?: {
+        kind?: import("./types.d.ts").ConvertibleKind;
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").ReRenderJob>;
     /**
@@ -174,8 +177,9 @@ export class AtlasClient {
     pruneRenditions(options: import("./types.d.ts").PruneOptions & {
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").PruneStarted>;
-    /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").PruneJob>} */
-    pruneRenditionsJob(jobId: string, { signal }?: {
+    /** @param {string} jobId @param {{kind?: import("./types.d.ts").ConvertibleKind, signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").PruneJob>} */
+    pruneRenditionsJob(jobId: string, { kind, signal }?: {
+        kind?: import("./types.d.ts").ConvertibleKind;
         signal?: AbortSignal;
     }): Promise<import("./types.d.ts").PruneJob>;
     /** @param {string[]} ids @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.d.ts").StateResponse>} */
@@ -287,6 +291,17 @@ export class AtlasClient {
      * @returns {string}
      */
     mediaUrl(options: {
+        id: string;
+        width: number;
+        generation?: number;
+        format?: import("./types.d.ts").RenditionFormat;
+    }): string;
+    /**
+     * Public poster URL for one animation, using this client's media base.
+     * @param {{id: string, width: number, generation?: number, format?: import("./types.d.ts").RenditionFormat}} options
+     * @returns {string}
+     */
+    posterUrl(options: {
         id: string;
         width: number;
         generation?: number;

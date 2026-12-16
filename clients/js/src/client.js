@@ -5,10 +5,15 @@ import {
   buildSrcset as buildMediaSrcset,
   mediaUrl as buildMediaUrl,
   originalUrl as buildMediaOriginalUrl,
+  posterUrl as buildMediaPosterUrl,
 } from "./media.js";
 import { isBrowserMainThread } from "./runtime.js";
 
-const COLLECTIONS = Object.freeze({ image: "images", document: "documents" });
+const COLLECTIONS = Object.freeze({
+  image: "images",
+  document: "documents",
+  animation: "animations",
+});
 
 /**
  * Tell whether an async upload returned an accepted job handle rather than an
@@ -216,9 +221,10 @@ export class AtlasClient {
   }
 
   /**
-   * Upload an image with detached conversion. A deduplicated response may be
-   * an asset immediately; otherwise the caller receives a job handle.
-   * @param {"image"} kind
+   * Upload an image or animation with detached conversion. A deduplicated
+   * response may be an asset immediately; otherwise the caller receives a job
+   * handle.
+   * @param {import("./types.js").ConvertibleKind} kind
    * @param {import("./types.js").AtlasBody} body
    * @param {{filename?: string, contentType?: string, signal?: AbortSignal}} [options]
    * @returns {Promise<import("./types.js").Asset | import("./types.js").UploadAccepted>}
@@ -264,12 +270,12 @@ export class AtlasClient {
   /**
    * Add missing profiles, or re-encode into a new generation.
    * @param {string} id
-   * @param {{reEncode?: boolean, signal?: AbortSignal}} [options]
+   * @param {{kind?: import("./types.js").ConvertibleKind, reEncode?: boolean, signal?: AbortSignal}} [options]
    * @returns {Promise<import("./types.js").RenditionRefresh>}
    */
-  async renditions(id, { reEncode = false, signal } = {}) {
+  async renditions(id, { kind = "image", reEncode = false, signal } = {}) {
     const response = await this.#send(
-      `/api/v1/images/${encodePathPart(id)}/renditions`,
+      `/api/v1/${convertibleCollectionFor(kind)}/${encodePathPart(id)}/renditions`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -309,6 +315,7 @@ export class AtlasClient {
    * @returns {Promise<import("./types.js").ReRenderResult | import("./types.js").ReRenderStarted>}
    */
   async #reRenderRequest(options, asynchronous) {
+    const { kind = "image" } = options;
     /** @type {Record<string, unknown>} */
     const body = {};
     if (options.ids !== undefined) {
@@ -322,19 +329,22 @@ export class AtlasClient {
     if (options.limit !== undefined) body.limit = options.limit;
     if (options.after !== undefined) body.after = options.after;
     if (asynchronous) body.async = true;
-    const response = await this.#send("/api/v1/images/re-render", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: options.signal,
-    });
+    const response = await this.#send(
+      `/api/v1/${convertibleCollectionFor(kind)}/re-render`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: options.signal,
+      },
+    );
     return readJson(response);
   }
 
-  /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").ReRenderJob>} */
-  async reRenderJob(jobId, { signal } = {}) {
+  /** @param {string} jobId @param {{kind?: import("./types.js").ConvertibleKind, signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").ReRenderJob>} */
+  async reRenderJob(jobId, { kind = "image", signal } = {}) {
     return this.#getJson(
-      `/api/v1/images/re-render/${encodePathPart(jobId)}`,
+      `/api/v1/${convertibleCollectionFor(kind)}/re-render/${encodePathPart(jobId)}`,
       signal,
     );
   }
@@ -367,6 +377,7 @@ export class AtlasClient {
    * @returns {Promise<import("./types.js").PruneDryRun | import("./types.js").PruneStarted>}
    */
   async #pruneRequest(options, dryRun) {
+    const { kind = "image" } = options;
     /** @type {Record<string, unknown>} */
     const body = { dry_run: dryRun };
     if (options.ids !== undefined) body.ids = options.ids;
@@ -376,19 +387,22 @@ export class AtlasClient {
     if (options.pruneUnconfiguredFormats !== undefined) {
       body.prune_unconfigured_formats = options.pruneUnconfiguredFormats;
     }
-    const response = await this.#send("/api/v1/images/prune-renditions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: options.signal,
-    });
+    const response = await this.#send(
+      `/api/v1/${convertibleCollectionFor(kind)}/prune-renditions`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: options.signal,
+      },
+    );
     return readJson(response);
   }
 
-  /** @param {string} jobId @param {{signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").PruneJob>} */
-  async pruneRenditionsJob(jobId, { signal } = {}) {
+  /** @param {string} jobId @param {{kind?: import("./types.js").ConvertibleKind, signal?: AbortSignal}} [options] @returns {Promise<import("./types.js").PruneJob>} */
+  async pruneRenditionsJob(jobId, { kind = "image", signal } = {}) {
     return this.#getJson(
-      `/api/v1/images/prune-renditions/${encodePathPart(jobId)}`,
+      `/api/v1/${convertibleCollectionFor(kind)}/prune-renditions/${encodePathPart(jobId)}`,
       signal,
     );
   }
@@ -563,6 +577,15 @@ export class AtlasClient {
   }
 
   /**
+   * Public poster URL for one animation, using this client's media base.
+   * @param {{id: string, width: number, generation?: number, format?: import("./types.js").RenditionFormat}} options
+   * @returns {string}
+   */
+  posterUrl(options) {
+    return buildMediaPosterUrl({ ...options, mediaBaseUrl: this.mediaBaseUrl });
+  }
+
+  /**
    * Build a srcset from an asset's renditions, using this client's media base.
    * @param {import("./types.js").SrcsetEntry[]} entries
    * @returns {string}
@@ -642,7 +665,17 @@ export class AtlasClient {
  */
 function collectionFor(kind) {
   if (!(kind in COLLECTIONS)) {
-    throw new TypeError('kind must be "image" or "document".');
+    throw new TypeError('kind must be "image", "document" or "animation".');
+  }
+  return COLLECTIONS[kind];
+}
+
+/**
+ * @param {import("./types.js").ConvertibleKind} kind
+ */
+function convertibleCollectionFor(kind) {
+  if (kind !== "image" && kind !== "animation") {
+    throw new TypeError('kind must be "image" or "animation".');
   }
   return COLLECTIONS[kind];
 }

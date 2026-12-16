@@ -626,7 +626,9 @@ marker. The `0.1.x` client line remains documented as targeting `api: 1`; the
 the unreleased line moves through `api: 3` (srcset routes removed), `api: 4`
 (unified async job lifecycle, summary shape, and job list/status/cancel), and
 `api: 5` (conversion failure mappings and the paused upload queue).
-The client exposes the existing route contract, preserves the API error
+The client covers the `images`, `documents`, and `animations` collections,
+including poster URLs and the animation metadata, render, re-render, and
+prune routes; it exposes the existing route contract, preserves the API error
 envelope, supports caller-supplied abort signals, and performs no implicit
 retries, env loading, token persistence or caching. The client has independent
 SemVer and is MIT licensed; service files retain the repository's

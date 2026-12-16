@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildSrcset, mediaUrl, originalUrl } from "../../src/media.js";
+import { buildSrcset, mediaUrl, originalUrl, posterUrl } from "../../src/media.js";
 
 test("rendition URLs encode generation and explicit format", () => {
   assert.equal(
@@ -12,6 +12,30 @@ test("rendition URLs encode generation and explicit format", () => {
       format: "webp",
     }),
     "/media/asset-id/w640?g=3&format=webp",
+  );
+});
+
+test("poster URLs address an animation's still first frame", () => {
+  assert.equal(
+    posterUrl({
+      id: "asset-id",
+      width: 640,
+      generation: 2,
+      format: "png",
+    }),
+    "/media/asset-id/poster/w640?g=2&format=png",
+  );
+  assert.equal(
+    posterUrl({
+      id: "asset-id",
+      width: 320,
+      mediaBaseUrl: "https://cdn.example/",
+    }),
+    "https://cdn.example/media/asset-id/poster/w320",
+  );
+  assert.throws(
+    () => posterUrl({ id: "x", width: 10, format: /** @type {any} */ ("gif") }),
+    /Unsupported rendition format/,
   );
 });
 

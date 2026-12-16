@@ -202,8 +202,10 @@ Placed at `examples/family-album/`.
       /api/v1/animations/re-render` re-encodes explicit animation batches and
       walks live animations, with matching status routes and async jobs. Done
       in #58.
-- [ ] **The JavaScript client.** `clients/js/` has no animations methods yet,
-      and its compatibility marker is unchanged. Tracked in #62.
+- [x] **The JavaScript client.** Support the `animations` collection across
+      generic and collection-specific methods, expose animation metadata and
+      posters, settings, and `posterUrl()`, and raise the minimum Atlas version
+      to `0.1.0-alpha.6`. Done in #62.
 
 ### Rendition generations
 

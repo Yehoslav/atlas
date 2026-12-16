@@ -1,5 +1,5 @@
 export const ATLAS_API = 5;
-export const MIN_ATLAS_VERSION = "0.1.0-alpha.5";
+export const MIN_ATLAS_VERSION = "0.1.0-alpha.6";
 
 /**
  * Check the API marker and minimum server version reported by `/readyz`.

@@ -33,6 +33,38 @@ export function mediaUrl({
   format,
   mediaBaseUrl = "",
 }) {
+  return mediaPath({ id, width, generation, format, mediaBaseUrl, poster: false });
+}
+
+/**
+ * Build a public poster URL for an animation. The poster is the still first
+ * frame, a separate object from the animation's animated renditions.
+ *
+ * @param {{id: string, width: number, generation?: number, format?: import("./types.js").RenditionFormat, mediaBaseUrl?: string | URL}} options
+ * @returns {string}
+ */
+export function posterUrl({
+  id,
+  width,
+  generation,
+  format,
+  mediaBaseUrl = "",
+}) {
+  return mediaPath({ id, width, generation, format, mediaBaseUrl, poster: true });
+}
+
+/**
+ * @param {{id: string, width: number, generation?: number, format?: import("./types.js").RenditionFormat, mediaBaseUrl: string | URL, poster: boolean}} options
+ * @returns {string}
+ */
+function mediaPath({
+  id,
+  width,
+  generation,
+  format,
+  mediaBaseUrl,
+  poster,
+}) {
   assertId(id);
   assertPositiveInteger(width, "width");
   if (generation !== undefined) assertPositiveInteger(generation, "generation");
@@ -43,9 +75,10 @@ export function mediaUrl({
   if (generation !== undefined) query.set("g", String(generation));
   if (format !== undefined) query.set("format", format);
   const suffix = query.size ? `?${query}` : "";
+  const kind = poster ? "poster/" : "";
   return withBase(
     mediaBaseUrl,
-    `/media/${encodeURIComponent(id)}/w${width}${suffix}`,
+    `/media/${encodeURIComponent(id)}/${kind}w${width}${suffix}`,
   );
 }
 
