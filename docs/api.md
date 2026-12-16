@@ -89,8 +89,9 @@ can be stored whole and served untouched instead of being re-encoded.
   WebP rendition may hold fewer frames than the original: the encoder folds
   a frame that repeats the one before into that frame's time, so the play
   lasts as long. The answer carries an `animation` object with `frame_count`,
-  `duration_ms` and `posters`, listed like `renditions`. `?async=true` is a
-  `400 async_not_supported`.
+  `duration_ms` and `posters`, listed like `renditions`. `?async=true`
+  accepts the upload and converts it detached like an image upload; the
+  completed job carries the animation asset with its renditions and posters.
 - `GET /api/v1/{kind}` — authenticated listing of that collection, paged with
   `limit` (default 50, max 200) and `offset`, and returning `total`. Also
   accepts `state=active|deleted|purged|all` (default `active`), a `q` substring
@@ -314,8 +315,8 @@ can be stored whole and served untouched instead of being re-encoded.
   animation; a missing poster width is repaired with the rendition width, and
   a re-encode writes the poster again in the new generation too. The answer
   also carries `animation.posters`, so the poster's new URLs come in the same
-  call. The bulk
-  `re-render` below stays images-only.
+  call. The bulk animation route below re-encodes live animations through the
+  same selection and job lifecycle.
 - `POST /api/v1/images/re-render` — authenticated re-encode of selected images
   or a page of every live image. For a retry-safe targeted batch, send
   `{"ids":[{"id":"…","expect_generation":2}]}` (max 100 unique IDs).
@@ -332,9 +333,12 @@ can be stored whole and served untouched instead of being re-encoded.
   To walk the whole live collection, send `{"limit":10,"after":"…"}`;
   both fields are optional and `limit` is capped at 100. `next` is an opaque,
   versioned cursor token to pass back as `after`, and is `null` when the walk is
-  done. The cursor advances past failures, so collect them as you go. Trashed
-  images fail as individual items; restore one before retrying it. Use explicit
-  IDs with expected generations when a lost response must be safely retried
+  done. Cursors are collection-specific: pass an images `next` only to the
+  images route and an animations `next` only to the animations route; using
+  one on the other collection is unsupported and may select nothing. The
+  cursor advances past failures, so collect them as you go. Trashed images
+  fail as individual items; restore one before retrying it. Use explicit IDs
+  with expected generations when a lost response must be safely retried
   without re-encoding completed assets.
 
   With `"async": true` the same selection runs as a job instead of holding the
@@ -360,14 +364,34 @@ can be stored whole and served untouched instead of being re-encoded.
   re-render jobs may be active; past that the start call is
   `503 job_queue_full` with `Retry-After`.
 - `GET /api/v1/images/re-render/{job_id}` — authenticated status of one
-  re-render job, as described above. An unknown or malformed id is `404
+  image re-render job, as described above. An unknown or malformed id, or a
+  job for another collection, is `404 job_not_found`.
+- `POST /api/v1/animations/re-render` — authenticated re-encode of selected
+  animations or a page of every live animation. It takes the same request
+  body, batch and walk semantics, response shape, cursor format, and detached
+  `async: true` job mode as `POST /api/v1/images/re-render`, applied to the
+  animations collection. Each animation in the batch captures its own
+  conversion snapshot and uses the animation limits and timeout; an image ID
+  named here fails as `asset_not_found` without touching the image.
+- `GET /api/v1/animations/re-render/{job_id}` — authenticated status of one
+  animation re-render job. A job for another collection is `404
   job_not_found`.
 - `POST /api/v1/images/prune-renditions` — authenticated removal of
-  superseded generations and of formats no longer configured. A dry run by
-  default; `"dry_run": false` starts a job. See [Pruning old generations and
-  formats](#pruning-old-generations-and-formats).
+  superseded generations and of formats no longer configured for live images.
+  A dry run by default; `"dry_run": false` starts a job. See [Pruning old
+  generations and formats](#pruning-old-generations-and-formats).
 - `GET /api/v1/images/prune-renditions/{job_id}` — authenticated status of
-  one prune job. An unknown or malformed id is `404 job_not_found`.
+  one image prune job. An unknown or malformed id, or a job for another
+  collection, is `404 job_not_found`.
+- `POST /api/v1/animations/prune-renditions` — authenticated removal of
+  superseded generations and unconfigured formats for live animations, with
+  the same request body, dry-run/apply behavior, response shape, and job
+  lifecycle as the image route. Unconfigured-format pruning never selects an
+  animation's JPEG or PNG poster rows; pruning a whole generation does remove
+  that generation's poster rows too.
+- `GET /api/v1/animations/prune-renditions/{job_id}` — authenticated status of
+  one animation prune job. A job for another collection is `404
+  job_not_found`.
 - `GET /api/v1/uploads/{job_id}` — authenticated status of one async upload:
   `kind` (`upload`), `state` (`queued`, `running`, `completed`, `failed`, or
   `cancelled`), the reserved `id`, on `completed` the `asset` a synchronous
@@ -572,11 +596,12 @@ curl -X POST -H "Authorization: Bearer $ATLAS_API_TOKEN" \
 ```
 
 After an encoder change — a newer ImageMagick, a corrected flag — every image
-needs it. `POST /api/v1/images/re-render` walks live images a page per call;
-pass the opaque `next` token back as `after` until it is `null`. The cursor
-moves past an image that failed, so `null` means every live image was tried,
-not that every one was re-encoded. Keep the `failures` of each page and retry
-failed IDs after fixing the cause.
+and animation needs it. `POST /api/v1/images/re-render` walks live images a
+page per call, and `POST /api/v1/animations/re-render` walks live animations
+the same way; pass the opaque `next` token back as `after` until it is
+`null`. The cursor moves past an asset that failed, so `null` means every live
+asset of that collection was tried, not that every one was re-encoded. Keep
+the `failures` of each page and retry failed IDs after fixing the cause.
 
 An unconditional re-encode is not free or idempotent. Every one writes a new
 copy of the asset's renditions and keeps every older copy until the asset is
@@ -598,7 +623,7 @@ regeneration of a few hundred assets — start it as a job: send the same body
 with `"async": true`, get `202` and a `job_id` in milliseconds, and poll
 progress instead of holding a request open. The connection that asked for the
 job has no further say over it; only `GET /api/v1/images/re-render/{job_id}`
-does.
+or `GET /api/v1/animations/re-render/{job_id}` does.
 
 ### Pruning old generations and formats
 
@@ -615,53 +640,60 @@ curl -X POST -H "Authorization: Bearer $ATLAS_API_TOKEN" \
 
 - `generations` names superseded generations to remove whole. There is no
   "everything below the current one": the caller lists them. Naming an
-  image's current generation fails that image with `current_generation`; a
+  asset's current generation fails that asset with `current_generation`; a
   generation it never had, or one already pruned, is reported in
   `skipped_generations` with the reason `not_found` or `already_pruned`.
 - `prune_unconfigured_formats` removes stored formats that are absent from
   the current `rendition_formats`, in the current generation and in every
   retained one. A configured format is never selected. The configured formats
-  are captured when an apply job is created, alongside its selected images, so
+  are captured when an apply job is created, alongside its selected assets, so
   a later settings change does not alter the job's target; a dry run uses the
   formats in force for that request. A format is kept at a
   width where it is the only stored rendition, because removing it would make
   that width's URL fall back to another width's bytes; those renditions are
-  reported in `kept`. Only a format is pruned this way, never a width.
+  reported in `kept`. Only a format is pruned this way, never a width. For an
+  animation, JPEG or PNG poster rows stay out of unconfigured-format pruning
+  and do not count as configured coverage at their width; whole-generation
+  pruning still removes a generation's poster rows with the rest of it.
 - At least one of the two is required, or the answer is `400 invalid_target`.
 - Select images with `ids` (at most 100 in a dry run, 1000 when applying), or
   walk every live image with `after` and `limit` (1 to 100, default 100),
-  passing `next` back as `after` until it is `null`.
+  passing `next` back as `after` until it is `null`. Cursors are
+  collection-specific: keep each `next` on the route that issued it. The
+  animation route applies the same rules to the animations collection; an
+  asset from another collection named in `ids` fails that item with
+  `asset_not_found`, and its walk passes over other collections.
 
 `dry_run` defaults to `true`. A dry run changes nothing and answers `200` with
-one result per image: its `outcome` (`would_prune`, `unchanged`, `skipped` or
+one result per asset: its `outcome` (`would_prune`, `unchanged`, `skipped` or
 `failed`), the `generations` and `formats` it would lose, `kept`,
 `skipped_generations`, the number of `files` and the `bytes` that would be
-freed, and an `error` for a skipped or failed image. The page's `files` and
+freed, and an `error` for a skipped or failed asset. The page's `files` and
 `bytes` are the totals.
 
 `"dry_run": false` runs the same selection as a job: the answer is `202` with
 the `job_id`, for a walk the `next` cursor, and `Location` / `Retry-After` /
 `Cache-Control: no-store` headers. Poll
-`GET /api/v1/images/prune-renditions/{job_id}` for `kind`, `state`
+`GET /api/v1/images/prune-renditions/{job_id}` or
+`GET /api/v1/animations/prune-renditions/{job_id}` for `kind`, `state`
 (`queued`, `running`, `completed`, `failed`, or `cancelled`), `progress`
 (`total`, `processed`, `pruned`, `unchanged`, `skipped`, `failed`, `files`,
-`bytes`) and the same per-image `results`, with `pruned` in place of
+`bytes`) and the same per-asset `results`, with `pruned` in place of
 `would_prune`. Jobs share the re-render lifecycle: SQLite rows, resumed at
 startup, deleted after `ATLAS_TRASH_RETENTION_DAYS` and then answering `404
-job_not_found`. An image whose prune finished just before a restart reports
+job_not_found`. An asset whose prune finished just before a restart reports
 `unchanged` when the job resumes. Up to 200 prune jobs may be active; past
 that the start call is `503 job_queue_full` with `Retry-After`.
 
 Pruning only deletes renditions. The original is never touched, and nothing is
 re-encoded or created, so pruning is allowed below the free-space floor.
-Trashed and purged images are skipped; a pinned image is pruned like any
-other. Pruning covers still images only: an animation or a document, named in
-`ids`, fails with `asset_not_found`, and a walk passes over them. An
-animation's poster is always JPEG or PNG, whatever `rendition_formats` says,
-so unconfigured-format pruning must never select poster rows if animations
-are ever brought in. A pruned generation is gone for good: a later re-encode writes a new,
-higher generation instead of reusing its number. Restoring a backup taken
-before the prune brings the data back.
+Trashed and purged assets are skipped; a pinned asset is pruned like any
+other. The image route covers images and the animation route covers
+animations; a document, or an asset from the other collection, fails with
+`asset_not_found` when named in `ids`, and a walk passes over it. A document
+has nothing to prune on either route. A pruned generation is gone for good: a
+later re-encode writes a new, higher generation instead of reusing its number.
+Restoring a backup taken before the prune brings the data back.
 
 After a prune, a URL that names what was removed answers `410` instead of
 `404`, with `Cache-Control: no-store` and machine-readable `details`:
@@ -847,10 +879,10 @@ log levels and the async upload pause below.
 
 ### Uploading without waiting
 
-A synchronous image upload holds the request for every rendition, which for a
-gallery or a feed import is minutes per batch and a proxy timeout away from
-sending the bytes again. Add `?async=true` and the request ends once the bytes
-are known to be acceptable:
+A synchronous image or animation upload holds the request for every rendition,
+which for a gallery or a feed import is minutes per batch and a proxy timeout
+away from sending the bytes again. Add `?async=true` and the request ends once
+the bytes are known to be acceptable:
 
 ```sh
 curl -X POST \
@@ -906,16 +938,23 @@ curl -X POST \
   published once, under the same id. Finished jobs are pruned after
   `ATLAS_TRASH_RETENTION_DAYS`, after which the job id answers `404
   job_not_found`.
-- **The queue is bounded.** At most 200 accepted uploads may wait to convert.
-  Past that an async upload is `503 upload_queue_full`, checked before the body
-  is read; a synchronous upload is not affected. Conversions run under the same
-  `ATLAS_CONVERSION_CONCURRENCY` and time limits as everything else, and the
-  backlog does not queue ahead of them: a synchronous upload or a re-render
-  waits behind at most one async conversion per permit, not the whole queue.
-  The free-space floor is checked again right before a job writes its
-  renditions; below it the job fails with `insufficient_storage`.
-- **Images only.** A document is stored untouched, so there is nothing to
-  detach: `POST /api/v1/documents?async=true` is `400 async_not_supported`.
+- **The queue is bounded.** At most 200 accepted uploads, images and
+  animations together, may wait to convert. Past that an async upload is `503
+  upload_queue_full`, checked before the body is read; a synchronous upload is
+  not affected. Conversions run under the same `ATLAS_CONVERSION_CONCURRENCY`
+  permits and time limits as everything else, and the backlog does not queue
+  ahead of them: a synchronous upload or a re-render waits behind at most one
+  async conversion per permit, not the whole queue. Animation conversions
+  take those same permits, so a heavy animation can hold one for up to its
+  animation processing timeout and delay other conversions behind it; there is
+  no separate animation queue or budget. The free-space floor is checked again
+  right before a job writes its renditions; below it the job fails with
+  `insufficient_storage`.
+- **Documents cannot be detached.** A document is stored untouched, so there
+  is nothing to detach: `POST /api/v1/documents?async=true` is `400
+  async_not_supported`. `POST /api/v1/animations?async=true` takes the same
+  path as an image upload, using the animation limits and timeout for its
+  conversion.
 
 The name is optional metadata and is never used as a path: the file on disk is
 named after the asset ID and the detected format. In the upload header it
@@ -1059,7 +1098,9 @@ Current marker: **5**.
   of `413 upload_too_large`, and conversion timeouts answer
   `503 processing_timeout` with `Retry-After` instead of `422 invalid_media`.
   Async upload processing can pause with `503 upload_processing_paused` until
-  restart, and `summary.jobs.upload_paused` reports the reason.
+  restart, and `summary.jobs.upload_paused` reports the reason. Animation
+  uploads accept `?async=true` with `202` instead of `400
+  async_not_supported`, and animation bulk re-render and prune routes exist.
 - `4` — async job states are unified as `queued`, `running`, `completed`,
   `failed`, and `cancelled` (upload jobs no longer use `converting`/`ready`);
   job-level errors are `{code, message}` objects across all job families;
@@ -1219,9 +1260,8 @@ assets and edits created after the snapshot will be lost. Async uploads that
 were still converting are not in the bundle, so restore marks those jobs
 failed and the file must be uploaded again. A shallow bundle is accepted, but
 its images and animations have no renditions until they are generated again:
-`POST /api/v1/images/re-render` walks the images, and each animation is
-repaired with `POST /api/v1/animations/{id}/renditions`, because the walk
-skips animations. Applying takes the
+`POST /api/v1/images/re-render` walks the images and
+`POST /api/v1/animations/re-render` walks the animations. Applying takes the
 requests out of service while the staged directories and database are renamed
 into place. The restored database is opened, migrations for an older snapshot
 apply, and the startup recovery path runs before serving resumes. Asset IDs

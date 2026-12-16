@@ -28,7 +28,7 @@ before this file was added are described by their git tags.
   configured. It is a dry run unless `"dry_run": false` is sent, which starts
   a job polled at `GET /api/v1/images/prune-renditions/{job_id}`. The
   original, the current generation's configured formats and the bare URL are
-  never touched. Still images only: an animation or a document fails with
+  never touched. A document has nothing to prune and fails with
   `asset_not_found`.
 - A pruned generation answers `410 generation_pruned` and a pruned format
   `410 rendition_pruned`, with `Cache-Control: no-store`. An error body may
@@ -50,6 +50,16 @@ before this file was added are described by their git tags.
   live images remain, so collections larger than 1000 can be re-rendered as
   consecutive jobs. Each job snapshots up to 1000 images, and explicit `ids`
   batches keep the same cap.
+- Animations work through the detached and bulk paths: `POST
+  /api/v1/animations?async=true` accepts an animation upload job, `POST
+  /api/v1/animations/re-render` re-encodes animation batches and walks (with
+  matching status routes and async jobs), and `POST
+  /api/v1/animations/prune-renditions` prunes animation generations and
+  unconfigured formats (with matching status routes). Unconfigured-format
+  pruning never touches JPEG/PNG poster rows, while whole-generation pruning
+  removes them with their generation. Migration `0017` records the asset
+  collection on upload, re-render, and prune job rows; existing jobs default
+  to images.
 - Async upload failures are classified for logging and orchestration. A
   job-local corrupt or over-limit input fails only its own job, while the first
   process-wide failure (storage full, unwritable store, three consecutive
@@ -63,6 +73,10 @@ before this file was added are described by their git tags.
 
 ### Changed
 
+- `POST /api/v1/animations?async=true` now accepts the upload as a detached
+  job, answering `202` with the reserved `id` and a `job_id`; it previously
+  answered `400 async_not_supported`. Animation bulk re-render and prune
+  routes are additive collection routes.
 - A conversion item captures one paired configuration and processor snapshot
   when it starts, so a live settings change cannot mix widths, formats,
   timeouts, or limits within it. Each re-render image and each upload waiting
@@ -87,9 +101,10 @@ before this file was added are described by their git tags.
   `completed`); `summary.upload_jobs` is replaced by `summary.jobs`;
   upload-slot contention reports `upload_capacity` instead of
   `processor_unavailable`; decoded image dimension/pixel limits answer `413
-  image_too_large` instead of `413 upload_too_large`; and conversion timeouts
+  image_too_large` instead of `413 upload_too_large`; conversion timeouts
   answer `503 processing_timeout` with `Retry-After` instead of `422
-  invalid_media`.
+  invalid_media`; and animation uploads accept `?async=true` with `202`
+  instead of `400 async_not_supported`.
 - **Breaking:** `GET /api/v1/images/{id}/srcset` is removed, along with the
   `srcset` field of the `POST /api/v1/images/{id}/renditions` answer. It
   returned only relative URLs, so it could not serve a site on another

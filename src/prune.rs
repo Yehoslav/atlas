@@ -26,7 +26,7 @@ use crate::{
     error::{ApiError, ErrorResponse},
     ident::AssetId,
     model::{AssetState, Kind, RenditionFormat},
-    store::{JobKind, JobState, PruneInventory, PruneKey, PruneRow},
+    store::{JobKind, JobState, NewPruneJob, PruneInventory, PruneKey, PruneRow},
 };
 
 /// How many explicit images a dry run may report on in one request.
@@ -59,8 +59,9 @@ pub(crate) struct PruneRequest {
     dry_run: Option<bool>,
 }
 
-/// What every selected image is pruned of.
+/// What every selected asset is pruned of.
 struct Target {
+    kind: Kind,
     generations: Vec<u32>,
     /// Configured formats captured for this request or job; `None` means
     /// `prune_unconfigured_formats` was not requested.
@@ -259,15 +260,49 @@ pub(crate) async fn prune_renditions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    prune_kind(state, headers, body, Kind::Image).await
+}
+
+/// Report or start removing renditions of selected animations.
+///
+/// Poster rows are never selected by unconfigured-format pruning: a poster is
+/// JPEG or PNG whatever `rendition_formats` says. Whole generations still
+/// remove their poster rows along with the rest of that generation.
+#[utoipa::path(
+    post,
+    path = "/api/v1/animations/prune-renditions",
+    request_body = PruneRequest,
+    responses((status = 200, description = "The dry run: what applying would remove.", body = PruneDryRunResponse),
+        (status = 202, description = "An apply job was started.", body = PruneStartResponse,
+            headers(("Location" = String, description = "Status route for the job."), ("Retry-After" = String, description = "Suggested poll delay in seconds."), ("Cache-Control" = String, description = "Always no-store."))),
+        (status = 400, description = "Invalid selection or target.", body = ErrorResponse),
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
+        (status = 503, description = "Too many apply jobs are waiting.", body = ErrorResponse,
+            headers(("Retry-After" = String, description = "Suggested retry delay in seconds."))))
+)]
+pub(crate) async fn prune_animation_renditions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    prune_kind(state, headers, body, Kind::Animation).await
+}
+
+async fn prune_kind(
+    state: AppState,
+    headers: HeaderMap,
+    body: Bytes,
+    kind: Kind,
+) -> Result<Response, ApiError> {
     api::authorize(&state, &headers).await?;
     let request: PruneRequest = api::optional_json(&body)?;
     let dry_run = request.dry_run.unwrap_or(true);
     // Snapshot the configured formats once for this request. A dry run keeps
-    // them for every image in the page; an apply job persists them with the
+    // them for every asset in the page; an apply job persists them with the
     // selected items so a later settings change cannot alter its target.
     let config = state.config();
-    let (selection, target) = validate(request, dry_run, config.rendition_formats.clone())?;
-    let (ids, next, remaining) = select(&state, selection).await?;
+    let (selection, target) = validate(request, dry_run, config.rendition_formats.clone(), kind)?;
+    let (ids, next, remaining) = select(&state, selection, kind).await?;
 
     if dry_run {
         let mut results = Vec::with_capacity(ids.len());
@@ -307,21 +342,22 @@ pub(crate) async fn prune_renditions(
         serialize_rendition_formats(&target.rendition_formats).map_err(ApiError::internal)?;
     state
         .store
-        .create_prune_job(
-            &job_id,
-            now,
-            &generations,
-            &rendition_formats,
-            target.prune_unconfigured_formats,
-            &ids,
-        )
+        .create_prune_job(&NewPruneJob {
+            id: &job_id,
+            created_at: now,
+            kind,
+            generations: &generations,
+            rendition_formats: &rendition_formats,
+            prune_unconfigured_formats: target.prune_unconfigured_formats,
+            items: &ids,
+        })
         .await
         .map_err(ApiError::internal)?;
     delete_old_prune_jobs(&state, now).await;
     tracing::info!(job = %job_id, items = ids.len(), "started a rendition prune job");
     tokio::spawn(run_prune_job(state.clone(), job_id.clone()));
     Ok(api::job_accepted(
-        format!("/api/v1/images/prune-renditions/{job_id}"),
+        format!("/api/v1/{}/prune-renditions/{job_id}", kind.slug()),
         PruneStartResponse { job_id, next },
     ))
 }
@@ -331,6 +367,7 @@ fn validate(
     request: PruneRequest,
     dry_run: bool,
     rendition_formats: Vec<RenditionFormat>,
+    kind: Kind,
 ) -> Result<(Selection, Target), ApiError> {
     if request.generations.is_empty() && !request.prune_unconfigured_formats {
         return Err(ApiError::bad_request(
@@ -359,6 +396,7 @@ fn validate(
         ));
     }
     let target = Target {
+        kind,
         generations,
         rendition_formats,
         prune_unconfigured_formats: request.prune_unconfigured_formats,
@@ -417,17 +455,18 @@ fn validate(
     Ok((selection, target))
 }
 
-/// The images a request covers, and where a walk continues.
+/// The assets a request covers, and where a walk continues.
 async fn select(
     state: &AppState,
     selection: Selection,
+    kind: Kind,
 ) -> Result<(Vec<AssetId>, Option<String>, i64), ApiError> {
     match selection {
         Selection::Ids(ids) => Ok((ids, None, 0)),
         Selection::Walk { after, limit } => {
             let (ids, remaining) = state
                 .store
-                .live_images_after(after.as_ref(), limit)
+                .live_assets_after(kind, after.as_ref(), limit)
                 .await
                 .map_err(ApiError::internal)?;
             let next = if remaining > 0 {
@@ -447,11 +486,8 @@ async fn inspect(
     id: &AssetId,
     target: &Target,
 ) -> Result<(u32, Plan), PruneResult> {
-    // Still images only. An animation's poster rows are JPEG or PNG whatever
-    // `rendition_formats` says, so unconfigured-format pruning would take
-    // them; pruning animations needs a plan that leaves posters out.
     let inventory = match state.store.prune_inventory(id).await {
-        Ok(Some(inventory)) if inventory.kind == Some(Kind::Image) => inventory,
+        Ok(Some(inventory)) if inventory.kind == Some(target.kind) => inventory,
         Ok(_) => {
             return Err(PruneResult::with_error(
                 id,
@@ -538,19 +574,27 @@ fn plan(
 
     if prune_unconfigured_formats {
         // A format this build cannot read is neither configured nor
-        // something it can judge, so it is left alone.
+        // something it can judge, so it is left alone. An animation's poster
+        // rows are always JPEG or PNG, whatever `rendition_formats` says, so
+        // they never take part in unconfigured-format pruning.
         let is_configured = |format: &str| {
             RenditionFormat::from_database(format).map(|format| configured.contains(&format))
+        };
+        let is_poster = |format: &str| {
+            inventory.kind == Some(Kind::Animation)
+                && RenditionFormat::from_database(format)
+                    .is_some_and(|format| !format.is_animated())
         };
         for (&generation, rows) in &retained {
             let covered: HashSet<u32> = rows
                 .iter()
+                .filter(|row| !is_poster(&row.format))
                 .filter(|row| is_configured(&row.format) == Some(true))
                 .map(|row| row.max_width)
                 .collect();
             let mut formats = BTreeSet::new();
             for &row in rows {
-                if is_configured(&row.format) != Some(false) {
+                if is_poster(&row.format) || is_configured(&row.format) != Some(false) {
                     continue;
                 }
                 if covered.contains(&row.max_width) {
@@ -769,6 +813,7 @@ async fn run_prune_job(state: AppState, job_id: String) {
             }
         };
     let target = Target {
+        kind: job.kind,
         generations,
         rendition_formats,
         prune_unconfigured_formats: job.prune_unconfigured_formats,
@@ -1013,6 +1058,33 @@ pub(crate) async fn get_prune_job(
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> Result<Response, ApiError> {
+    get_prune_job_kind(state, headers, job_id, Kind::Image).await
+}
+
+/// Progress and per-asset results for one animation prune job, by id.
+#[utoipa::path(
+    get,
+    path = "/api/v1/animations/prune-renditions/{job_id}",
+    params(("job_id" = String, Path)),
+    responses((status = 200, description = "The job and its results.", body = PruneJobResponse,
+            headers(("Cache-Control" = String, description = "Always no-store."))),
+        (status = 401, description = "Missing or invalid token.", body = ErrorResponse),
+        (status = 404, description = "No such job.", body = ErrorResponse))
+)]
+pub(crate) async fn get_animation_prune_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Result<Response, ApiError> {
+    get_prune_job_kind(state, headers, job_id, Kind::Animation).await
+}
+
+async fn get_prune_job_kind(
+    state: AppState,
+    headers: HeaderMap,
+    job_id: String,
+    kind: Kind,
+) -> Result<Response, ApiError> {
     api::authorize(&state, &headers).await?;
     let not_found = || {
         ApiError::new(
@@ -1027,6 +1099,7 @@ pub(crate) async fn get_prune_job(
         .prune_job(id.as_str())
         .await
         .map_err(ApiError::internal)?
+        .filter(|(job, _)| job.kind == kind)
         .ok_or_else(not_found)?;
     let generations =
         serde_json::from_str::<Vec<u32>>(&job.generations).map_err(ApiError::internal)?;
@@ -1089,10 +1162,11 @@ mod tests {
         AppState, Config, app,
         ident::AssetId,
         model::{AssetState, Kind, RenditionFormat},
-        store::{PruneInventory, PruneKey, PruneRow},
+        store::{NewPruneJob, PruneInventory, PruneKey, PruneRow},
     };
 
     const PRUNE: &str = "/api/v1/images/prune-renditions";
+    const ANIMATION_PRUNE: &str = "/api/v1/animations/prune-renditions";
 
     fn test_config(data_dir: PathBuf) -> Config {
         Config {
@@ -1155,7 +1229,11 @@ mod tests {
     }
 
     async fn prune(router: &Router, body: Value) -> (StatusCode, Value) {
-        send(router, request("POST", PRUNE, Some(&body))).await
+        prune_at(router, PRUNE, body).await
+    }
+
+    async fn prune_at(router: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+        send(router, request("POST", uri, Some(&body))).await
     }
 
     async fn fetch(router: &Router, uri: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
@@ -1181,6 +1259,65 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "could not generate a {size} PNG");
         std::fs::read(path).unwrap()
+    }
+
+    fn gif(directory: &std::path::Path) -> Option<Vec<u8>> {
+        let path = directory.join("animation.gif");
+        let output = match Command::new("magick")
+            .args(["-size", "320x200", "-delay", "10", "xc:red", "xc:blue"])
+            .args(["-loop", "0"])
+            .arg(format!("GIF:{}", path.display()))
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("skipping animation prune fixture: could not run magick: {error}");
+                return None;
+            }
+        };
+        if !output.status.success() {
+            eprintln!(
+                "skipping animation prune fixture: magick exited {}\nstderr: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return None;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!(
+                    "skipping animation prune fixture: magick reported success but {path} was not written: {error}",
+                    path = path.display()
+                );
+                return None;
+            }
+        };
+        if crate::media::detect_multiframe(crate::model::SourceFormat::Gif, &bytes).is_none() {
+            eprintln!("skipping animation prune fixture: ImageMagick produced a single-frame file");
+            return None;
+        }
+        Some(bytes)
+    }
+
+    async fn upload_gif(router: &Router, bytes: Vec<u8>) -> String {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/animations")
+                    .header("authorization", "Bearer prototype-test-token")
+                    .header("content-type", "image/gif")
+                    .body(Body::from(bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        value["id"].as_str().unwrap().to_owned()
     }
 
     async fn upload(router: &Router, content_type: &str, bytes: Vec<u8>) -> String {
@@ -1222,9 +1359,13 @@ mod tests {
     }
 
     async fn wait_for_job(router: &Router, job_id: &str) -> Value {
+        wait_for_job_at(router, PRUNE, job_id).await
+    }
+
+    async fn wait_for_job_at(router: &Router, uri: &str, job_id: &str) -> Value {
         for _ in 0..600 {
             let (status, job) =
-                send(router, request("GET", &format!("{PRUNE}/{job_id}"), None)).await;
+                send(router, request("GET", &format!("{uri}/{job_id}"), None)).await;
             assert_eq!(status, StatusCode::OK, "{job}");
             if matches!(job["state"].as_str(), Some("completed" | "failed")) {
                 return job;
@@ -1235,11 +1376,15 @@ mod tests {
     }
 
     /// Apply a target and wait for its job.
-    async fn apply(router: &Router, mut body: Value) -> Value {
+    async fn apply(router: &Router, body: Value) -> Value {
+        apply_at(router, PRUNE, body).await
+    }
+
+    async fn apply_at(router: &Router, uri: &str, mut body: Value) -> Value {
         body["dry_run"] = json!(false);
-        let (status, started) = prune(router, body).await;
+        let (status, started) = prune_at(router, uri, body).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{started}");
-        let job = wait_for_job(router, started["job_id"].as_str().unwrap()).await;
+        let job = wait_for_job_at(router, uri, started["job_id"].as_str().unwrap()).await;
         assert_eq!(job["state"], "completed", "{job}");
         job
     }
@@ -1356,6 +1501,56 @@ mod tests {
         assert_eq!(plan.kept.len(), 1);
         assert_eq!(plan.kept[0].max_width, 640);
         assert_eq!(plan.formats.len(), 1);
+    }
+
+    /// An animation's JPEG/PNG poster rows are never selected by
+    /// unconfigured-format pruning, and they do not count as configured
+    /// coverage for the animated renditions at the same width.
+    #[test]
+    fn animation_posters_stay_out_of_unconfigured_format_pruning() {
+        let mut animated = inventory(
+            1,
+            vec![
+                row(1, 320, "webp", "w320.webp"),
+                row(1, 320, "avif", "w320.avif"),
+                row(1, 320, "png", "w320.png"),
+            ],
+        );
+        animated.kind = Some(Kind::Animation);
+        let first_plan = plan(&animated, &[], true, &[RenditionFormat::Webp]).unwrap();
+        assert_eq!(
+            first_plan.rows,
+            vec![PruneKey {
+                generation: 1,
+                max_width: 320,
+                width: 320,
+                format: "avif".to_owned(),
+                file_name: "w320.avif".to_owned(),
+            }]
+        );
+        assert_eq!(
+            first_plan.formats,
+            vec![super::PrunedFormat {
+                generation: 1,
+                format: "avif".to_owned(),
+            }]
+        );
+        assert!(first_plan.kept.is_empty());
+
+        // Even with no configured animated format left at the width, the
+        // poster does not make the width look covered.
+        let mut only_unconfigured = inventory(
+            1,
+            vec![
+                row(1, 320, "avif", "w320.avif"),
+                row(1, 320, "png", "w320.png"),
+            ],
+        );
+        only_unconfigured.kind = Some(Kind::Animation);
+        let plan = plan(&only_unconfigured, &[], true, &[RenditionFormat::Webp]).unwrap();
+        assert!(plan.rows.is_empty());
+        assert_eq!(plan.kept.len(), 1);
+        assert_eq!(plan.kept[0].format, "avif");
     }
 
     /// Profiles that share an actual width share a file: removing one row
@@ -1707,6 +1902,100 @@ mod tests {
         );
     }
 
+    /// Animation renditions prune through the animation route; poster rows
+    /// survive unconfigured-format pruning and go only with their generation.
+    #[tokio::test]
+    async fn animation_renditions_prune_without_touching_posters() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = directory.path().join("atlas");
+        let config = with_formats(&data_dir, &[RenditionFormat::Webp, RenditionFormat::Avif]);
+        let router = app(AppState::new(config).await.unwrap());
+        let Some(gif) = gif(directory.path()) else {
+            return;
+        };
+        let id = upload_gif(&router, gif).await;
+        let (status, headers, _) = fetch(&router, &format!("/media/{id}/poster/w320")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/jpeg");
+
+        // Narrow the configured formats to WebP only.
+        let router = app(
+            AppState::new(with_formats(&data_dir, &[RenditionFormat::Webp]))
+                .await
+                .unwrap(),
+        );
+        let (_, refused) = prune(
+            &router,
+            json!({"ids": [id], "prune_unconfigured_formats": true}),
+        )
+        .await;
+        assert_eq!(refused["results"][0]["outcome"], "failed");
+        assert_eq!(refused["results"][0]["error"]["code"], "asset_not_found");
+
+        let body = json!({"ids": [id], "prune_unconfigured_formats": true});
+        let (status, dry) = prune_at(&router, ANIMATION_PRUNE, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{dry}");
+        assert_eq!(dry["results"][0]["outcome"], "would_prune");
+        let formats = dry["results"][0]["formats"].as_array().unwrap();
+        assert!(
+            formats.iter().any(|format| format["format"] == "avif"),
+            "{dry}"
+        );
+        assert!(
+            !formats
+                .iter()
+                .any(|format| matches!(format["format"].as_str(), Some("jpeg" | "png"))),
+            "poster rows are not unconfigured formats: {dry}"
+        );
+
+        let job = apply_at(&router, ANIMATION_PRUNE, body).await;
+        let formats = job["results"][0]["formats"].as_array().unwrap();
+        assert!(formats.iter().any(|format| format["format"] == "avif"));
+        assert!(
+            !formats
+                .iter()
+                .any(|format| matches!(format["format"].as_str(), Some("jpeg" | "png"))),
+            "{job}"
+        );
+        let (status, headers, _) = fetch(&router, &format!("/media/{id}/poster/w320")).await;
+        assert_eq!(status, StatusCode::OK, "the poster survives");
+        assert_eq!(headers["content-type"], "image/jpeg");
+        let (status, _, _) = fetch(&router, &format!("/media/{id}/w320?format=webp")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = fetch(&router, &format!("/media/{id}/w320?format=avif")).await;
+        assert_eq!(
+            status,
+            StatusCode::GONE,
+            "the pruned animated format answers 410"
+        );
+
+        let (status, refreshed) = send(
+            &router,
+            request(
+                "POST",
+                &format!("/api/v1/animations/{id}/renditions"),
+                Some(&json!({"re_encode": true})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{refreshed}");
+        let job = apply_at(
+            &router,
+            ANIMATION_PRUNE,
+            json!({"ids": [id], "generations": [1]}),
+        )
+        .await;
+        assert_eq!(job["results"][0]["generations"], json!([1]));
+        let (status, _, _) = fetch(&router, &format!("/media/{id}/poster/w320?g=1")).await;
+        assert_eq!(
+            status,
+            StatusCode::GONE,
+            "an old generation's poster is pruned"
+        );
+        let (status, _, _) = fetch(&router, &format!("/media/{id}/poster/w320?g=2")).await;
+        assert_eq!(status, StatusCode::OK, "the current poster remains");
+    }
+
     /// A prune job snapshots the configured formats at creation, so a
     /// settings change during the job cannot change which formats later
     /// items treat as unconfigured.
@@ -1742,14 +2031,15 @@ mod tests {
         let job_id = AssetId::generate(18).unwrap().to_string();
         state
             .store
-            .create_prune_job(
-                &job_id,
-                crate::unix_now().unwrap(),
-                "[]",
-                r#"["png","webp"]"#,
-                true,
-                &[AssetId::parse(&id).unwrap()],
-            )
+            .create_prune_job(&NewPruneJob {
+                id: &job_id,
+                created_at: crate::unix_now().unwrap(),
+                kind: Kind::Image,
+                generations: "[]",
+                rendition_formats: r#"["png","webp"]"#,
+                prune_unconfigured_formats: true,
+                items: &[AssetId::parse(&id).unwrap()],
+            })
             .await
             .unwrap();
         super::run_prune_job(state.clone(), job_id.clone()).await;
@@ -1780,14 +2070,15 @@ mod tests {
         let job_id = AssetId::generate(18).unwrap().to_string();
         state
             .store
-            .create_prune_job(
-                &job_id,
-                1,
-                "[]",
-                r#"["png","webp"]"#,
-                true,
-                &[AssetId::generate(18).unwrap()],
-            )
+            .create_prune_job(&NewPruneJob {
+                id: &job_id,
+                created_at: 1,
+                kind: Kind::Image,
+                generations: "[]",
+                rendition_formats: r#"["png","webp"]"#,
+                prune_unconfigured_formats: true,
+                items: &[AssetId::generate(18).unwrap()],
+            })
             .await
             .unwrap();
 
@@ -2123,14 +2414,15 @@ mod tests {
         let job_id = AssetId::generate(18).unwrap().to_string();
         state
             .store
-            .create_prune_job(
-                &job_id,
-                1,
-                "[1]",
-                r#"["png","webp"]"#,
-                false,
-                &[AssetId::parse(&id).unwrap()],
-            )
+            .create_prune_job(&NewPruneJob {
+                id: &job_id,
+                created_at: 1,
+                kind: Kind::Image,
+                generations: "[1]",
+                rendition_formats: r#"["png","webp"]"#,
+                prune_unconfigured_formats: false,
+                items: &[AssetId::parse(&id).unwrap()],
+            })
             .await
             .unwrap();
         drop(router);

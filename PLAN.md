@@ -127,17 +127,21 @@ media files and media metadata only.
   the change is additive and the current generation stays in `renditions`.
   The cost is disk: every generation's files are kept until the asset is
   purged, or until the consumer prunes them.
-  A bulk re-render walks the live images a page per request; the endpoint also
-  accepts explicit ID batches with an optional expected generation, and the
-  same selection may be accepted as an asynchronous job. If an asset is already
+  A bulk re-render walks the live assets of a collection (images or
+  animations) a page per request; each collection's endpoint also accepts
+  explicit ID batches with an optional expected generation, and the same
+  selection may be accepted as an asynchronous job. If an asset is already
   at or above that generation it is reported as skipped, making a repeated
   request safe after a lost response and returning the generation the consumer
   needs for its URLs. A generation still does not record which encoder produced
   it, so Atlas cannot automatically decide which assets need a new encoder; an
   encoder stamp remains a separate possible improvement in `TODO.md`. Walk
-  cursors are opaque, versioned tokens. Conversion concurrency is configurable
-  per instance (default one, bounded at eight), with per-asset serialization
-  to keep staging and generation promotion safe.
+  cursors are opaque, versioned tokens scoped to the collection route that
+  issued them. Conversion concurrency is configurable per instance (default
+  one, bounded at eight), with per-asset serialization to keep staging and
+  generation promotion safe. Images and animations share those conversion
+  permits, so a heavy animation can hold a permit for up to its processing
+  timeout.
 
   A job answers `202` with its id once the selection is validated and written
   to SQLite, then runs detached from the connection that asked for it: a
@@ -396,8 +400,11 @@ carrying the frames — and the rows gain `frame_count` and `duration_ms`.
   the frames, and about 25 megapixels is what fits. Each generation run
   checks that it wrote exactly the paths it named, because ImageMagick
   writes a sequence to a still format as numbered files and still exits 0.
-- **Not yet:** asynchronous animation uploads (`400 async_not_supported`) and
-  animations in the bulk re-render walk, which stays images-only.
+- Async animation uploads use the same detached upload job path and limits as
+  still images, and each collection has its own bulk re-render and prune
+  routes. Upload, re-render, and prune job rows record the asset collection
+  they operate on (migration 0017), while documents have nothing to convert,
+  re-encode, or prune.
 
 ## Configuration
 
@@ -548,30 +555,35 @@ collections.
 - `POST /api/v1/images/{id}/renditions` — authenticated generation of the
   renditions an asset is missing, under the same asset id; with
   `{"re_encode": true}`, a re-encode of every rendition as a new generation.
-- `POST /api/v1/images/re-render` — authenticated explicit-ID batches with
-  optional expected generations for retry-safe re-encoding, or a cursor walk of
-  all live images. Per-item outcomes report re-encoded, skipped and failed
-  assets; walk cursors are opaque and versioned. With `async: true` the same
-  selection is accepted as a job: `202` with a `job_id` and, for a walk, the
-  `next` cursor for the following shard (up to 1000 images per job), polled at
-  `GET /api/v1/images/re-render/{job_id}` for state, progress and per-asset
-  results, surviving restarts and resuming from pending items.
-- `POST /api/v1/images/prune-renditions` — authenticated removal of named
-  superseded generations and of unconfigured formats. A dry run by default;
-  `"dry_run": false` answers `202` with a `job_id`, polled at
-  `GET /api/v1/images/prune-renditions/{job_id}`. Pruned URLs answer `410`
-  `generation_pruned` or `rendition_pruned`. Still images only: animations
-  and documents are refused with `asset_not_found`. Extending it to
-  animations must leave poster rows out of unconfigured-format pruning,
-  because a poster is JPEG or PNG regardless of `rendition_formats`.
-- `POST /api/v1/images?async=true` — the image upload with conversion
-  detached: intake and refusal stay synchronous, the answer is `202` with the
-  reserved `id` and a `job_id`, and `GET /api/v1/uploads/{job_id}` reports
-  `queued`/`running`, `completed` with the asset, `failed` with the structured
-  error, or `cancelled`. A process-wide failure pauses async processing:
-  intake and active upload polls answer `503 upload_processing_paused` without
-  `Retry-After`, `summary.jobs.upload_paused` names the reason category, and a
-  restart clears the pause and resumes queued work.
+- `POST /api/v1/images/re-render` and `POST /api/v1/animations/re-render` —
+  authenticated explicit-ID batches with optional expected generations for
+  retry-safe re-encoding, or a cursor walk of all live assets of that
+  collection. Per-item outcomes report re-encoded, skipped and failed assets;
+  walk cursors are opaque and versioned. With `async: true` the same selection
+  is accepted as a job: `202` with a `job_id` and, for a walk, the `next`
+  cursor for the following shard (up to 1000 assets per job), polled at the
+  matching collection status route for state, progress and per-asset results,
+  surviving restarts and resuming from pending items.
+- `POST /api/v1/images/prune-renditions` and
+  `POST /api/v1/animations/prune-renditions` — authenticated removal of named
+  superseded generations and of unconfigured formats for that collection. A
+  dry run by default; `"dry_run": false` answers `202` with a `job_id`, polled
+  at the matching collection status route. Pruned URLs answer `410`
+  `generation_pruned` or `rendition_pruned`. An asset from the other
+  collection or a document is refused with `asset_not_found`. Poster rows are
+  never selected by unconfigured-format pruning, because a poster is JPEG or
+  PNG regardless of `rendition_formats`; whole-generation pruning removes a
+  generation's poster rows with it.
+- `POST /api/v1/images?async=true` and
+  `POST /api/v1/animations?async=true` — the image or animation upload with
+  conversion detached: intake and refusal stay synchronous, the answer is
+  `202` with the reserved `id` and a `job_id`, and
+  `GET /api/v1/uploads/{job_id}` reports `queued`/`running`, `completed` with
+  the asset, `failed` with the structured error, or `cancelled`. A
+  process-wide failure pauses async processing: intake and active upload polls
+  answer `503 upload_processing_paused` without `Retry-After`,
+  `summary.jobs.upload_paused` names the reason category, and a restart
+  clears the pause and resumes queued work.
 - `GET /api/v1/jobs` / `GET /api/v1/jobs/{job_id}` /
   `POST /api/v1/jobs/{job_id}/cancel` — authenticated unified async job
   listing, summary, and cancellation across upload, re-render, and prune jobs.
@@ -649,12 +661,14 @@ available, so Node.js consumers use JSR's npm compatibility.
   read/write support for JPEG, PNG, WebP, AVIF, and JXL, and that LCMS is built
   in, then proves which animated formats round-trip (see the `animations`
   collection above).
-- Bound uploads to two concurrent requests, image conversions to the configured
-  concurrency (default one, maximum eight), each ImageMagick invocation to 45
-  seconds, and all processing for one image to 120 seconds. Asynchronous
-  re-render, prune and async upload jobs run under exactly those bounds —
-  there is no separate pool and no persistent job queue beyond the accepted
-  work's own SQLite rows. At most 200 jobs per family may be active.
+- Bound uploads to two concurrent requests, image and animation conversions
+  to the configured concurrency (default one, maximum eight), each ImageMagick
+  invocation to 45 seconds, and all processing for one image to 120 seconds.
+  Asynchronous re-render, prune and async upload jobs (images and animations
+  alike) run under exactly those bounds — there is no separate pool and no
+  persistent job queue beyond the accepted work's own SQLite rows. At most
+  200 jobs per family may be active, and async image and animation uploads
+  share the same 200-pending-upload queue.
 - Originals and generated renditions are staged together, then atomically
   promoted before metadata is committed. Startup removes incomplete staging
   data and unindexed asset directories after a crash.
@@ -814,8 +828,6 @@ do with media, and only a consumer with its own content database can answer.
 - Animated HEIC sequences and animated JPEG XL. The `animations` collection
   leaves them out by policy, whatever a build round-trips: ImageMagick loses
   HEIC sequence delays, and animated JPEG XL is outside the first version.
-  Asynchronous animation uploads
-  and animations in the bulk re-render walk are deferred too.
 - Emitting the JPEG XL ISOBMFF container instead of the bare codestream
   ImageMagick writes. Progressive rendering does not depend on it — that is a
   codestream property — but the container carries Exif and XMP, and its `jxlp`

@@ -195,13 +195,13 @@ Placed at `examples/family-album/`.
 
 ### Animations
 
-- [ ] **Asynchronous animation uploads.** `?async=true` on
-      `POST /api/v1/animations` is a `400 async_not_supported`: the async path
-      inspects and converts as an image. Add it when a consumer uploads
-      animations large enough to time out a request. Tracked in #58.
-- [ ] **Animations in the bulk re-render walk.** `POST /api/v1/images/re-render`
-      stays images-only; a single animation re-encodes through
-      `POST /api/v1/animations/{id}/renditions`. Tracked in #58.
+- [x] **Asynchronous animation uploads.** `POST /api/v1/animations?async=true`
+      accepts an animation upload and converts it detached, using animation
+      limits and timeouts. Done in #58.
+- [x] **Animations in the bulk re-render walk.** `POST
+      /api/v1/animations/re-render` re-encodes explicit animation batches and
+      walks live animations, with matching status routes and async jobs. Done
+      in #58.
 - [ ] **The JavaScript client.** `clients/js/` has no animations methods yet,
       and its compatibility marker is unchanged. Tracked in #62.
 
@@ -227,10 +227,10 @@ Placed at `examples/family-album/`.
       #55: `POST /api/v1/images/prune-renditions` removes unconfigured formats
       and named superseded generations when the consumer asks, after a dry
       run, and the pruned URLs answer `410` instead of breaking silently.
-      Still images only; animations and documents are refused.
-- [ ] **Prune animations.** If pruning is extended to animations, poster
-      rows must stay out of unconfigured-format pruning: a poster is JPEG or
-      PNG whatever `rendition_formats` says. Tracked in #58.
+- [x] **Prune animations.** `POST /api/v1/animations/prune-renditions` does the
+      same for live animations. Done in #58: JPEG/PNG poster rows stay out of
+      unconfigured-format pruning, while whole-generation pruning removes them
+      with their generation.
 
 ### Async jobs
 
